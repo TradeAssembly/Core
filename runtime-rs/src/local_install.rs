@@ -129,15 +129,7 @@ pub fn prepare(state_dir: &Path, warden_binary: &Path, port: u16) -> Result<Valu
     } else {
         run_bounded(&mut bootstrap, &[OsString::from("bootstrap")])?;
     }
-    let mut policy_command = base_command(&binary, &warden_database, &key, &peps);
-    run_bounded(
-        &mut policy_command,
-        &[
-            OsString::from("install-policy"),
-            OsString::from("--bundle"),
-            policy.clone().into_os_string(),
-        ],
-    )?;
+    install_policy(&binary, &warden_database, &key, &policy, &peps)?;
 
     let owner = LocalOwnerIdentity::for_database(&database)?;
     let config = RuntimeConfigLayer {
@@ -232,9 +224,26 @@ fn bundled_sandbox_command() -> Option<String> {
     Some(launcher.display().to_string())
 }
 
-/// Build the foreground Warden command after validating the persisted install.
-pub fn policy_command(state_dir: &Path) -> Result<Command, String> {
-    let state = validate_state_root(state_dir)?;
+fn install_policy(
+    binary: &Path,
+    database: &Path,
+    key: &Path,
+    policy: &Path,
+    peps: &Path,
+) -> Result<(), String> {
+    let mut command = base_command(binary, database, key, peps);
+    run_bounded(
+        &mut command,
+        &[
+            OsString::from("install-policy"),
+            OsString::from("--bundle"),
+            policy.as_os_str().to_owned(),
+        ],
+    )?;
+    Ok(())
+}
+
+fn verified_policy_installation(state: &Path) -> Result<Installation, String> {
     let installation = read_installation(&state.join("installation.json"))?;
     if installation.schema_version != SCHEMA
         || installation.service_version != REQUIRED_WARDEN_SERVICE_VERSION
@@ -255,8 +264,49 @@ pub fn policy_command(state_dir: &Path) -> Result<Command, String> {
     }
     validate_private_file(&key, 32)?;
     validate_private_file(&state.join("warden.token"), 64)?;
+    Ok(installation)
+}
+
+/// Stage this runtime's policy without rewriting runtime configuration.
+pub fn prepare_existing_policy(state_dir: &Path) -> Result<Value, String> {
+    let state = validate_state_root(state_dir)?;
+    let installation = verified_policy_installation(&state)?;
+    let _reservation = std::net::TcpListener::bind(("127.0.0.1", installation.port))
+        .map_err(|_| "local_policy_port_in_use")?;
+    let database = state.join("warden.sqlite");
+    if !database.is_file() {
+        return Err("local_installation_incomplete".into());
+    }
+    let (policy, peps) = policy_files(&state, true)?;
+    let key = state.join("signing.seed");
+    install_policy(
+        Path::new(&installation.executable),
+        &database,
+        &key,
+        &policy,
+        &peps,
+    )?;
+    let relative_peps = peps
+        .strip_prefix(&state)
+        .map_err(|_| "local_install_state_invalid")?;
+    Ok(json!({
+        "ok": true,
+        "schemaVersion": "tradeassembly.local-policy-prepare.v1",
+        "pepsPath": relative_peps.to_str().ok_or("local_install_state_invalid")?.replace('\\', "/"),
+    }))
+}
+
+/// Build the foreground Warden command after validating the persisted install.
+pub fn policy_command(state_dir: &Path) -> Result<Command, String> {
+    let state = validate_state_root(state_dir)?;
+    let installation = verified_policy_installation(&state)?;
     let (_, peps) = policy_files(&state, false)?;
-    let mut command = base_command(&binary, &database, &key, &peps);
+    let mut command = base_command(
+        Path::new(&installation.executable),
+        &state.join("warden.sqlite"),
+        &state.join("signing.seed"),
+        &peps,
+    );
     command
         .arg("serve")
         .arg("--bind")

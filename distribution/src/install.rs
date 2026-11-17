@@ -803,6 +803,42 @@ fn transition_mac_authority(root: &Path, old: &Release, new: &Release, port: u16
     )
 }
 
+fn prepare_peps(runtime: &Path, payload: &Path, state: &Path) -> Result<PathBuf> {
+    let manifest: Value = read_json(&payload.join("bundle.json"))?;
+    let capability = &manifest["nativeInputs"]["localPolicyPreparation"];
+    if capability.is_null() {
+        return Ok(state.join("peps.json"));
+    }
+    use crate::native::LOCAL_POLICY_PREPARE_V1;
+    if capability != LOCAL_POLICY_PREPARE_V1 {
+        return Err("runtime_policy_preparation_unsupported".into());
+    }
+    let mut command = Command::new(runtime);
+    command
+        .args(["policy", "prepare", "--state-dir"])
+        .arg(state);
+    let (success, receipt) = bounded_output(&mut command)?;
+    if !success || receipt["ok"] != true || receipt["schemaVersion"] != LOCAL_POLICY_PREPARE_V1 {
+        return Err("runtime_policy_preparation_failed_no_pointer_changed".into());
+    }
+    let relative = Path::new(
+        receipt["pepsPath"]
+            .as_str()
+            .ok_or("runtime_peps_path_invalid")?,
+    );
+    crate::relative(relative)?;
+    let peps = state.join(relative);
+    if relative.file_name().and_then(|name| name.to_str()) != Some("peps.json")
+        || peps
+            .canonicalize()
+            .map_err(|_| "runtime_peps_path_invalid")?
+            != peps
+    {
+        return Err("runtime_peps_path_invalid".into());
+    }
+    Ok(peps)
+}
+
 fn prepare(
     root: &Path,
     release: &Release,
@@ -882,6 +918,7 @@ fn prepare(
     // Offline plugin registration is protected by real Warden. Run only the
     // freshly prepared, digest-bound local authority for this operation. It
     // does not evaluate a strategy and is always reaped, including on failure.
+    let peps = prepare_peps(&runtime, &payload, &state)?;
     let port_number: u16 = port.parse().map_err(|_| "warden_port_invalid")?;
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], port_number));
     let reservation = std::net::TcpListener::bind(address).map_err(|_| "warden_port_in_use")?;
@@ -894,7 +931,7 @@ fn prepare(
             .arg(state.join("signing.seed"))
             .args(["--key-id", "tradeassembly-local-key"])
             .arg("--peps")
-            .arg(state.join("peps.json"))
+            .arg(peps)
             .args(["serve", "--bind", &address.to_string()])
             .arg("--token-file")
             .arg(state.join("warden.token"))

@@ -249,6 +249,11 @@ pub enum WorkspaceCommand {
 
 #[derive(Subcommand)]
 pub enum PolicyCommand {
+    /// Prepare this runtime's policy for an existing stopped installation.
+    Prepare {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
     /// Run in the foreground; does not activate strategies or start an agent.
     Serve {
         #[arg(long)]
@@ -294,6 +299,9 @@ pub fn run_installation_command(cli: &Cli) -> Option<i32> {
             binary
                 .and_then(|binary| crate::local_install::prepare(state_dir, &binary, *warden_port))
         }
+        Command::Policy {
+            command: PolicyCommand::Prepare { state_dir },
+        } => crate::local_install::prepare_existing_policy(state_dir),
         Command::Policy {
             command: PolicyCommand::Launchd { command },
         } => run_policy_launchd(command),

@@ -1,7 +1,7 @@
 {
   "schema_version": "apf.policy_bundle.v1",
   "bundle_id": "tradeassembly-studio-core",
-  "version": "2026-09-11.2",
+  "version": "2026-09-11.3",
   "owner": {
     "kind": "application",
     "id": "tradeassembly-studio-core"

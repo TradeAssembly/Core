@@ -28,6 +28,18 @@ const KEY_ID: &str = "tradeassembly-local-key";
 const SCHEMA: &str = "tradeassembly.local-installation.v1";
 const SETUP_SCHEMA: &str = "tradeassembly.local-setup.v1";
 const TIMEOUT: Duration = Duration::from_secs(30);
+// Approved pre-versioned Studio and Core candidate pairs. Match the complete
+// pair so a partial or edited installation cannot enter the migration lane.
+const LEGACY_POLICY_PAIRS: [(&str, &str); 2] = [
+    (
+        "ac599c47b59424fb547b4377c1bf6ac80f9d405739d1931c1f8faba7718b7f27",
+        "2acf8cbf90ef7540f5aa4210322dcfd66bc36e91341864f8342e3f56c2be9cc5",
+    ),
+    (
+        "10c3440ed6211bd9543daf73191b9f685c530b2d4d9f4cfbd13ddab0dde70be9",
+        "a8035e1480cf4008e5cd71d136efedb0e6c140a59e3c3340c42a88a11ae86dd8",
+    ),
+];
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -106,13 +118,10 @@ pub fn prepare(state_dir: &Path, warden_binary: &Path, port: u16) -> Result<Valu
     let warden_database = state.join("warden.sqlite");
     let key = state.join("signing.seed");
     let token = state.join("warden.token");
-    let policy = state.join("policy-bundle.json");
-    let peps = state.join("peps.json");
     let runtime = state.join("runtime.json");
+    let (policy, peps) = policy_files(&state, true)?;
     private_bytes(&key, 32)?;
     private_token(&token)?;
-    publish_or_verify_text(&policy, TRADEASSEMBLY_POLICY_BUNDLE)?;
-    publish_or_verify_text(&peps, TRADEASSEMBLY_PEP_MANIFEST)?;
 
     let mut bootstrap = base_command(&binary, &warden_database, &key, &peps);
     if warden_database.is_file() {
@@ -241,17 +250,12 @@ pub fn policy_command(state_dir: &Path) -> Result<Command, String> {
     let database = state.join("warden.sqlite");
     reject_symlinks(&database)?;
     let key = state.join("signing.seed");
-    let peps = state.join("peps.json");
-    if !key.is_file() || !state.join("warden.token").is_file() || !peps.is_file() {
+    if !key.is_file() || !state.join("warden.token").is_file() {
         return Err("local_installation_incomplete".into());
     }
     validate_private_file(&key, 32)?;
     validate_private_file(&state.join("warden.token"), 64)?;
-    publish_or_verify_text(&peps, TRADEASSEMBLY_PEP_MANIFEST)?;
-    publish_or_verify_text(
-        &state.join("policy-bundle.json"),
-        TRADEASSEMBLY_POLICY_BUNDLE,
-    )?;
+    let (_, peps) = policy_files(&state, false)?;
     let mut command = base_command(&binary, &database, &key, &peps);
     command
         .arg("serve")
@@ -260,6 +264,90 @@ pub fn policy_command(state_dir: &Path) -> Result<Command, String> {
         .arg("--token-file")
         .arg(absolute(&state.join("warden.token"))?);
     Ok(command)
+}
+
+fn policy_files(state: &Path, prepare: bool) -> Result<(PathBuf, PathBuf), String> {
+    let legacy_policy = state.join("policy-bundle.json");
+    let legacy_peps = state.join("peps.json");
+    let current_policy = hex_encode(&Sha256::digest(TRADEASSEMBLY_POLICY_BUNDLE));
+    let current_peps = hex_encode(&Sha256::digest(TRADEASSEMBLY_PEP_MANIFEST));
+    let saved_policy = policy_file_hash(&legacy_policy)?;
+    let saved_peps = policy_file_hash(&legacy_peps)?;
+    let (policy, peps) = if saved_policy
+        .as_ref()
+        .is_none_or(|hash| hash == &current_policy)
+        && saved_peps.as_ref().is_none_or(|hash| hash == &current_peps)
+    {
+        (legacy_policy, legacy_peps)
+    } else if saved_policy
+        .as_deref()
+        .zip(saved_peps.as_deref())
+        .is_some_and(|pair| LEGACY_POLICY_PAIRS.contains(&pair))
+    {
+        // Keep the old entry points usable by the previous app. No runtime
+        // uses the preserved policy files with the newly compiled policy.
+        let legal = state.join("legal");
+        let versions = legal.join("warden-policies");
+        let selected = versions.join(format!("{current_policy}-{current_peps}"));
+        for directory in [&legal, &versions, &selected] {
+            reject_symlinks(directory)?;
+            if prepare {
+                create_private_directory(directory)?;
+            }
+            validate_state_root(directory)?;
+        }
+        (
+            selected.join("policy-bundle.json"),
+            selected.join("peps.json"),
+        )
+    } else {
+        return Err("local_install_policy_integrity_failed".into());
+    };
+    for (path, text, hash) in [
+        (&policy, TRADEASSEMBLY_POLICY_BUNDLE, &current_policy),
+        (&peps, TRADEASSEMBLY_PEP_MANIFEST, &current_peps),
+    ] {
+        if prepare {
+            publish_or_verify_text(path, text)?;
+        } else if policy_file_hash(path)?.as_deref() != Some(hash.as_str()) {
+            return Err("local_install_policy_integrity_failed".into());
+        }
+    }
+    Ok((policy, peps))
+}
+
+fn policy_file_hash(path: &Path) -> Result<Option<String>, String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("local_install_policy_integrity_failed".into()),
+    };
+    if metadata.len() > 1024 * 1024 {
+        return Err("local_install_policy_integrity_failed".into());
+    }
+    validate_private_file(path, metadata.len())?;
+    let bytes = read_private_bytes(path).map_err(|_| "local_install_policy_integrity_failed")?;
+    Ok(Some(hex_encode(&Sha256::digest(bytes))))
+}
+
+fn create_private_directory(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    crate::windows_private::ensure_directory(path).map_err(|_| "local_install_state_insecure")?;
+    #[cfg(not(windows))]
+    {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(_) => return Err("local_install_state_unavailable".into()),
+        }
+    }
+    Ok(())
 }
 
 fn base_command(binary: &Path, database: &Path, key: &Path, peps: &Path) -> Command {
@@ -397,6 +485,17 @@ fn prepare_state_root(path: &Path) -> Result<PathBuf, String> {
         {
             return Err("local_install_state_symlink".into());
         }
+        if name == "credentials" {
+            // Existing local provider custody stays in place through setup.
+            validate_state_root(&entry.path())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if symlink_metadata(&entry.path())?.uid() != unsafe { libc::geteuid() } {
+                    return Err("local_install_state_insecure".into());
+                }
+            }
+        }
         if !recognized(name.to_string_lossy().as_ref()) {
             return Err("local_install_state_unrecognized".into());
         }
@@ -465,6 +564,7 @@ fn recognized(name: &str) -> bool {
             | "agent-runner.out.log"
             | "agent-runner.err.log"
             | "artifacts"
+            | "credentials"
             | "legal"
             | ".local-owner"
             | "runtime.db.local-owner"

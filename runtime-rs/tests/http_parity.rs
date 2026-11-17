@@ -250,8 +250,11 @@ async fn documented_http_routes_are_served_by_rust_axum_api() {
             continue;
         }
         if route == "POST /product/strategies/share-snapshots/create" {
-            assert_eq!(status.as_u16(), 501);
-            assert_eq!(body["error"]["code"], "durable_share_snapshots_unavailable");
+            assert_eq!(status.as_u16(), 400, "{route}: {body:#}");
+            assert_eq!(
+                body["error"]["code"], "snapshot_idempotency_key_required",
+                "{route}: {body:#}"
+            );
             assert_eq!(body["error"]["retryable"], false);
             assert!(body.get("snapshot").is_none());
             continue;

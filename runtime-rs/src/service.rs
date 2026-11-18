@@ -410,12 +410,19 @@ impl TradeAssemblyService {
         Self::test_local_with_config(RuntimeConfig::local(db), false)
     }
 
-    /// Use the explicit driver with a fixture that has a custom runtime or adapter.
+    /// Register an owned fixture before configuring its explicit driver and adapters.
     #[doc(hidden)]
-    pub fn with_explicit_test_execution_driver(mut self) -> Self {
-        assert_test_database_is_owned(&self.db);
-        self.automatic_execution_worker = false;
-        self
+    pub fn test_local_with_explicit_execution_adapter(
+        db: impl Into<String>,
+        configure: impl FnOnce(&mut ServiceRuntime),
+    ) -> Self {
+        let db = db.into();
+        assert_test_database_is_owned(&db);
+        let mut runtime = crate::adapters::local::test_runtime(db.clone());
+        configure(&mut runtime);
+        let mut service = Self::from_runtime(db, runtime);
+        service.automatic_execution_worker = false;
+        service
     }
 
     /// Mint a bounded cross-process fixture handoff for an already-owned test

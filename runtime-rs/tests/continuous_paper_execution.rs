@@ -328,66 +328,57 @@ fn service_with_one_broker_failure(
     db: &str,
     failure_point: BrokerFailurePoint,
 ) -> (TradeAssemblyService, Arc<AtomicUsize>) {
-    let mut runtime = tradeassembly_runtime::adapters::local::test_runtime(db.to_string());
     let broker_calls = Arc::new(AtomicUsize::new(0));
-    runtime.plugin_operations = Arc::new(FailOncePluginOperations {
-        delegate: LocalPluginOperations::new(Arc::clone(&runtime.storage)),
-        failure_point,
-        failed: AtomicBool::new(false),
-        broker_calls: Arc::clone(&broker_calls),
+    let service = TradeAssemblyService::test_local_with_explicit_execution_adapter(db, |runtime| {
+        runtime.plugin_operations = Arc::new(FailOncePluginOperations {
+            delegate: LocalPluginOperations::new(Arc::clone(&runtime.storage)),
+            failure_point,
+            failed: AtomicBool::new(false),
+            broker_calls: Arc::clone(&broker_calls),
+        });
     });
-    (
-        TradeAssemblyService::from_runtime(db.to_string(), runtime)
-            .with_explicit_test_execution_driver(),
-        broker_calls,
-    )
+    (service, broker_calls)
 }
 
 fn service_with_market_corruption(
     db: &str,
     corruption: MarketEvidenceCorruption,
 ) -> TradeAssemblyService {
-    let mut runtime = tradeassembly_runtime::adapters::local::test_runtime(db.to_string());
-    runtime.plugin_operations = Arc::new(InvalidMarketEvidencePluginOperations {
-        delegate: LocalPluginOperations::new(Arc::clone(&runtime.storage)),
-        corruption,
-    });
-    TradeAssemblyService::from_runtime(db.to_string(), runtime)
-        .with_explicit_test_execution_driver()
+    TradeAssemblyService::test_local_with_explicit_execution_adapter(db, |runtime| {
+        runtime.plugin_operations = Arc::new(InvalidMarketEvidencePluginOperations {
+            delegate: LocalPluginOperations::new(Arc::clone(&runtime.storage)),
+            corruption,
+        });
+    })
 }
 
 fn service_with_risk_ordering_assertion(db: &str) -> (TradeAssemblyService, Arc<AtomicBool>) {
-    let mut runtime = tradeassembly_runtime::adapters::local::test_runtime(db.to_string());
     let observed = Arc::new(AtomicBool::new(false));
-    runtime.plugin_operations = Arc::new(RiskOrderingPluginOperations {
-        delegate: LocalPluginOperations::new(Arc::clone(&runtime.storage)),
-        storage: Arc::clone(&runtime.storage),
-        observed_pre_submission_reservation: Arc::clone(&observed),
+    let service = TradeAssemblyService::test_local_with_explicit_execution_adapter(db, |runtime| {
+        runtime.plugin_operations = Arc::new(RiskOrderingPluginOperations {
+            delegate: LocalPluginOperations::new(Arc::clone(&runtime.storage)),
+            storage: Arc::clone(&runtime.storage),
+            observed_pre_submission_reservation: Arc::clone(&observed),
+        });
     });
-    (
-        TradeAssemblyService::from_runtime(db.to_string(), runtime)
-            .with_explicit_test_execution_driver(),
-        observed,
-    )
+    (service, observed)
 }
 
 fn service_with_reconciliation_required_order(db: &str) -> TradeAssemblyService {
-    let mut runtime = tradeassembly_runtime::adapters::local::test_runtime(db.to_string());
-    runtime.plugin_operations = Arc::new(ReconciliationRequiredPluginOperations {
-        delegate: LocalPluginOperations::new(Arc::clone(&runtime.storage)),
-    });
-    TradeAssemblyService::from_runtime(db.to_string(), runtime)
-        .with_explicit_test_execution_driver()
+    TradeAssemblyService::test_local_with_explicit_execution_adapter(db, |runtime| {
+        runtime.plugin_operations = Arc::new(ReconciliationRequiredPluginOperations {
+            delegate: LocalPluginOperations::new(Arc::clone(&runtime.storage)),
+        });
+    })
 }
 
 fn service_with_legacy_receipt_until_rekey(db: &str) -> TradeAssemblyService {
-    let mut runtime = tradeassembly_runtime::adapters::local::test_runtime(db.to_string());
-    runtime.plugin_operations = Arc::new(LegacyReceiptUntilRekeyPluginOperations {
-        delegate: LocalPluginOperations::new(Arc::clone(&runtime.storage)),
-        original_key: Mutex::new(None),
-    });
-    TradeAssemblyService::from_runtime(db.to_string(), runtime)
-        .with_explicit_test_execution_driver()
+    TradeAssemblyService::test_local_with_explicit_execution_adapter(db, |runtime| {
+        runtime.plugin_operations = Arc::new(LegacyReceiptUntilRekeyPluginOperations {
+            delegate: LocalPluginOperations::new(Arc::clone(&runtime.storage)),
+            original_key: Mutex::new(None),
+        });
+    })
 }
 
 fn execution_event_hash(event: &Value) -> String {

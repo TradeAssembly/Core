@@ -56,7 +56,27 @@ fn non_strategy_events_bind_full_owner_and_export_recomputable_digest() {
             Sha256::digest(serde_json_canonicalizer::to_vec(&export.body["events"]).unwrap())
         );
         assert_eq!(export.body["eventsSha256"], digest);
+        let owner = service.runtime().journal_owner.clone().unwrap();
+        assert_eq!(
+            export.body["ownerSha256"],
+            format!(
+                "{:x}",
+                Sha256::digest(
+                    serde_json_canonicalizer::to_vec(&("journal-owner-v1", owner)).unwrap()
+                )
+            )
+        );
     }
+    let alice_export = alice.handle_http("GET", "/journal/export", json!({}));
+    let bob_export = bob.handle_http("GET", "/journal/export", json!({}));
+    assert_ne!(
+        alice_export.body["ownerSha256"],
+        bob_export.body["ownerSha256"]
+    );
+    assert_eq!(
+        base.handle_http("GET", "/journal/export", json!({})).status,
+        401
+    );
     drop(alice);
     drop(bob);
     drop(base);

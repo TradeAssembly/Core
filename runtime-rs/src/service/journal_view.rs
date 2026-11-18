@@ -64,6 +64,9 @@ fn row(event: crate::ports::journal::JournalEvent) -> Value {
 }
 
 pub(super) fn export(service: &TradeAssemblyService) -> ServiceResponse {
+    let Some(owner) = service.invocation_owner() else {
+        return ServiceResponse::error(401, "journal_owner_required", false);
+    };
     let events = match events(service) {
         Ok(events) => events,
         Err(error) => return error,
@@ -72,9 +75,14 @@ pub(super) fn export(service: &TradeAssemblyService) -> ServiceResponse {
         Ok(bytes) => bytes,
         Err(_) => return ServiceResponse::error(503, "journal_export_unavailable", true),
     };
+    let binding = match serde_json_canonicalizer::to_vec(&("journal-owner-v1", owner)) {
+        Ok(bytes) => bytes,
+        Err(_) => return ServiceResponse::error(503, "journal_export_unavailable", true),
+    };
     ServiceResponse::ok(json!({
         "schemaVersion": 1, "scope": "authenticated_owner",
         "legacyProjection": "owned_strategy_events_only",
+        "ownerSha256": format!("{:x}", Sha256::digest(binding)),
         "eventsSha256": format!("{:x}", Sha256::digest(canonical)),
         "events": events,
     }))

@@ -4788,7 +4788,7 @@ fn start_local_scheduler_worker(
             if schedule["running"] != true {
                 break;
             }
-            let due = schedule["nextEvaluationAt"].as_i64();
+            let due = scheduler_worker_due_at(&service, &activation_id, &schedule);
             let delay = crate::schedule_observation::execution_wait(
                 due,
                 service.runtime().clock.now_ms(),
@@ -4809,8 +4809,8 @@ fn start_local_scheduler_worker(
             if current_activation != activation_id {
                 break;
             }
-            let due =
-                scheduler_for_activation(&service, &activation_id)["nextEvaluationAt"].as_i64();
+            let schedule = scheduler_for_activation(&service, &activation_id);
+            let due = scheduler_worker_due_at(&service, &activation_id, &schedule);
             if due.is_some_and(|at| at > service.runtime().clock.now_ms()) {
                 continue;
             }
@@ -5143,6 +5143,36 @@ fn next_execution_due(previous_due_at_ms: i64, interval_seconds: u64) -> i64 {
     previous_due_at_ms.saturating_add(interval_ms)
 }
 
+fn pending_checkpoint_delivery(
+    service: &TradeAssemblyService,
+    activation_id: &str,
+    completed_cycle: u64,
+) -> Result<Option<(String, i64)>, String> {
+    if completed_cycle == 0 {
+        return Ok(None);
+    }
+    let key = execution_schedule_key(activation_id, completed_cycle);
+    let due = service
+        .runtime()
+        .scheduler
+        .observe(&key)?
+        .and_then(|schedule| schedule.next_due_at_ms());
+    Ok(due.map(|due| (key, due)))
+}
+
+fn scheduler_worker_due_at(
+    service: &TradeAssemblyService,
+    activation_id: &str,
+    schedule: &Value,
+) -> Option<i64> {
+    get(service, RUNS_NS, &run_id_for_activation(activation_id))
+        .and_then(|run| {
+            pending_checkpoint_delivery(service, activation_id, run["cycle"].as_u64()?).ok()?
+        })
+        .map(|(_, due)| due)
+        .or_else(|| schedule["nextEvaluationAt"].as_i64())
+}
+
 fn claim_execution_ticks(
     service: &TradeAssemblyService,
     target_activation: Option<&str>,
@@ -5159,9 +5189,21 @@ fn claim_execution_ticks(
             return Ok(Vec::new());
         }
         let completed_cycle = run["cycle"].as_u64().unwrap_or(0);
+        let scheduler = &service.runtime().scheduler;
+        if let Some((previous_key, _)) =
+            pending_checkpoint_delivery(service, activation_id, completed_cycle)?
+        {
+            if completed_checkpoint(service, activation_id, completed_cycle).is_none() {
+                return Err("previous_execution_checkpoint_unavailable".into());
+            }
+            // Recover its completion and acknowledgement before claiming a
+            // newer occurrence. The checkpoint prevents another evaluation.
+            return scheduler
+                .claim_key(&previous_key, worker_id, now_ms, lease_ms)
+                .map(|work| work.into_iter().collect());
+        }
         let cycle = completed_cycle + 1;
         let key = execution_schedule_key(activation_id, cycle);
-        let scheduler = &service.runtime().scheduler;
         if scheduler.observe(&key)?.is_none() {
             let due_at_ms = if completed_cycle == 0 {
                 now_ms

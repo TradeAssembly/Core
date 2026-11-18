@@ -7,7 +7,10 @@ use tradeassembly_runtime::ports::{
 };
 use tradeassembly_runtime::service::TradeAssemblyService;
 
-struct RecoveryClock(i64);
+struct RecoveryClock {
+    now_ms: i64,
+    driver: std::thread::ThreadId,
+}
 
 impl VersionedPort for RecoveryClock {
     fn descriptors(&self) -> Vec<PortDescriptor> {
@@ -17,7 +20,13 @@ impl VersionedPort for RecoveryClock {
 
 impl ClockPort for RecoveryClock {
     fn now_ms(&self) -> i64 {
-        self.0
+        if std::thread::current().id() == self.driver {
+            self.now_ms
+        } else {
+            // Only the fixture driver advances claims while building the
+            // interrupted checkpoint state. The worker's clock stays earlier.
+            self.now_ms - 300_000
+        }
     }
 }
 
@@ -146,14 +155,31 @@ fn schedule_observation_survives_restart_without_claiming_or_advancing_work() {
 
 #[test]
 fn checkpoint_before_ack_recovers_without_repeating_the_tick() {
-    let db = db("checkpoint-recovery");
+    prove_checkpoint_recovery(false);
+}
+
+#[test]
+fn advanced_run_recovers_the_unacknowledged_occurrence_before_the_next() {
+    prove_checkpoint_recovery(true);
+}
+
+fn prove_checkpoint_recovery(advanced_run: bool) {
+    let scenario = if advanced_run {
+        "advanced-checkpoint"
+    } else {
+        "checkpoint-recovery"
+    };
+    let db = db(scenario);
     let _ = std::fs::remove_file(&db);
     let service = TradeAssemblyService::test_local(&db);
     // Recovery tests lease ownership, not elapsed wall time under parallel load.
     let mut runtime = (*service.runtime()).clone();
-    runtime.clock = Arc::new(RecoveryClock(runtime.clock.now_ms()));
+    runtime.clock = Arc::new(RecoveryClock {
+        now_ms: runtime.clock.now_ms(),
+        driver: std::thread::current().id(),
+    });
     let service = TradeAssemblyService::from_runtime(&db, runtime);
-    let (activation_id, run) = activate(&service, "checkpoint");
+    let (activation_id, mut run) = activate(&service, scenario);
     let checkpoint_id = format!("checkpoint_{}_1", activation_id.replace('-', "_"));
     let checkpoint_state = json!({
         "activeWatches": ["BTC/USD"],
@@ -213,28 +239,44 @@ fn checkpoint_before_ack_recovers_without_repeating_the_tick() {
         .claim_key(&schedule_key, "crashed-worker", due_at_ms, 0)
         .expect("claim crash schedule")
         .expect("crashed worker owns schedule");
-    service
-        .runtime()
-        .events
-        .append(EventAppend {
-            stream: format!("execution-scheduler:{activation_id}"),
-            event_type: "execution.tick.completed".to_string(),
-            aggregate_id: activation_id.clone(),
-            payload: json!({
-                "activationId": first_claim.payload["activationId"],
-                "cycle": first_claim.payload["cycle"],
-                "scheduleKey": first_claim.schedule_key,
-                "checkpointId": checkpoint_id,
-                "checkpointHash": checkpoint_hash,
-            }),
-            idempotency_key: IdempotencyKey::new(format!(
-                "execution-tick:{activation_id}:1:complete"
-            ))
-            .expect("completion idempotency key"),
-            occurred_at_ms: first_claim.due_at_ms,
-            retention_until_ms: None,
-        })
-        .expect("persist crash finalization event");
+    if advanced_run {
+        run["cycle"] = json!(1);
+        run["checkpointId"] = json!(checkpoint_id);
+        run["checkpointHash"] = json!(checkpoint_hash);
+        service
+            .runtime()
+            .storage
+            .put_json(
+                "execution_runs",
+                &format!("run_{activation_id}"),
+                run,
+                &storage_context("gc14-run-advanced-before-delivery"),
+            )
+            .expect("persist the run as it stood when its process exited");
+    } else {
+        service
+            .runtime()
+            .events
+            .append(EventAppend {
+                stream: format!("execution-scheduler:{activation_id}"),
+                event_type: "execution.tick.completed".to_string(),
+                aggregate_id: activation_id.clone(),
+                payload: json!({
+                    "activationId": first_claim.payload["activationId"],
+                    "cycle": first_claim.payload["cycle"],
+                    "scheduleKey": first_claim.schedule_key,
+                    "checkpointId": checkpoint_id,
+                    "checkpointHash": checkpoint_hash,
+                }),
+                idempotency_key: IdempotencyKey::new(format!(
+                    "execution-tick:{activation_id}:1:complete"
+                ))
+                .expect("completion idempotency key"),
+                occurred_at_ms: first_claim.due_at_ms,
+                retention_until_ms: None,
+            })
+            .expect("persist crash finalization event");
+    }
 
     let recovered = service.handle_http_from_source(
         "scheduler",
@@ -257,6 +299,20 @@ fn checkpoint_before_ack_recovers_without_repeating_the_tick() {
     assert_eq!(
         recovered.body["body"]["ticks"][0]["reason"],
         "checkpoint_already_completed"
+    );
+    let scheduler = &service.runtime().scheduler;
+    assert_eq!(
+        scheduler.observe(&schedule_key).unwrap().unwrap().state,
+        "complete"
+    );
+    let next_key = format!("execution:{activation_id}:cycle:2");
+    assert_eq!(
+        scheduler
+            .observe(&next_key)
+            .unwrap()
+            .unwrap()
+            .next_due_at_ms(),
+        Some(due_at_ms + 300_000)
     );
 
     let reopened = TradeAssemblyService::test_local(&db);

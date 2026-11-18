@@ -479,7 +479,7 @@ fn namespace_count(service: &TradeAssemblyService, namespace: &str) -> usize {
 fn dashboard_uses_compact_audit_reference_while_replay_keeps_complete_evidence() {
     let db = test_db("compact-audit-reference");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let _ = activate(&service, "compact-audit-reference");
     put(
         &service,
@@ -646,7 +646,7 @@ fn execution_workspace_orders_saved_configs_by_durable_recency() {
 fn activation_replay_is_config_bound_and_initial_ledger_has_no_sample_evidence() {
     let db = test_db("activation-binding");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let first = activate(&service, "binding-first");
     let activation_id = first["activationId"].as_str().expect("activation id");
     let ledger = &first["run"]["ledger"];
@@ -1267,7 +1267,7 @@ fn audited_cancel_and_liquidate_are_idempotent_durable_and_activation_scoped() {
 fn external_plugin_cancel_and_liquidate_fail_closed_with_affected_refs() {
     let db = test_db("external-control-fail-closed");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let activation = activate(&service, "external-controls");
     let activation_id = activation["activationId"].as_str().expect("activation id");
     put(
@@ -1345,7 +1345,7 @@ fn external_plugin_cancel_and_liquidate_fail_closed_with_affected_refs() {
 fn stop_and_emergency_stop_do_not_silently_cancel_or_liquidate() {
     let db = test_db("stop-semantics");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let normal = activate(&service, "normal-stop");
     let emergency = activate(&service, "emergency-stop");
     let normal_id = normal["activationId"].as_str().expect("normal activation");

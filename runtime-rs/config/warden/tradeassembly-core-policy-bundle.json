@@ -1,7 +1,7 @@
 {
   "schema_version": "apf.policy_bundle.v1",
   "bundle_id": "tradeassembly-studio-core",
-  "version": "2026-09-11.3",
+  "version": "2026-09-11.4",
   "owner": {
     "kind": "application",
     "id": "tradeassembly-studio-core"
@@ -274,6 +274,60 @@
       "rule_id": "tradeassembly-20-research-monte_carlo-run",
       "action": "research.monte_carlo.run",
       "resource_kind": "research_run",
+      "side_effect_class": "write",
+      "min_pep_coverage": "c3",
+      "required_decision": "allow",
+      "requires_receipt": true
+    },
+    {
+      "rule_id": "tradeassembly-research-robustness-run",
+      "action": "research.robustness.run",
+      "resource_kind": "robustness_run",
+      "side_effect_class": "write",
+      "min_pep_coverage": "c3",
+      "required_decision": "allow",
+      "requires_receipt": true
+    },
+    {
+      "rule_id": "tradeassembly-research-robustness-read",
+      "action": "research.robustness.read",
+      "resource_kind": "robustness_run",
+      "side_effect_class": "write",
+      "min_pep_coverage": "c3",
+      "required_decision": "allow",
+      "requires_receipt": true
+    },
+    {
+      "rule_id": "tradeassembly-research-derivatives-run",
+      "action": "research.derivatives.run",
+      "resource_kind": "derivatives_analysis",
+      "side_effect_class": "write",
+      "min_pep_coverage": "c3",
+      "required_decision": "allow",
+      "requires_receipt": true
+    },
+    {
+      "rule_id": "tradeassembly-research-derivatives-read",
+      "action": "research.derivatives.read",
+      "resource_kind": "derivatives_analysis",
+      "side_effect_class": "write",
+      "min_pep_coverage": "c3",
+      "required_decision": "allow",
+      "requires_receipt": true
+    },
+    {
+      "rule_id": "tradeassembly-research-comparison-run",
+      "action": "research.comparison.run",
+      "resource_kind": "research_comparison",
+      "side_effect_class": "write",
+      "min_pep_coverage": "c3",
+      "required_decision": "allow",
+      "requires_receipt": true
+    },
+    {
+      "rule_id": "tradeassembly-research-comparison-read",
+      "action": "research.comparison.read",
+      "resource_kind": "research_comparison",
       "side_effect_class": "write",
       "min_pep_coverage": "c3",
       "required_decision": "allow",

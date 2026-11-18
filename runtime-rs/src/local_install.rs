@@ -34,13 +34,17 @@ const STUDIO_PATCHED_WARDEN: &str =
     "7b4476a979f0b740606c42ed81423d0ff491c26c48ac093ea12d2b4bfb36505c";
 // Approved pre-versioned Studio and Core candidate pairs. Match the complete
 // pair so a partial or edited installation cannot enter the migration lane.
-const LEGACY_POLICY_PAIRS: [(&str, &str); 2] = [
+const LEGACY_POLICY_PAIRS: [(&str, &str); 3] = [
     (
         "ac599c47b59424fb547b4377c1bf6ac80f9d405739d1931c1f8faba7718b7f27",
         "2acf8cbf90ef7540f5aa4210322dcfd66bc36e91341864f8342e3f56c2be9cc5",
     ),
     (
         "10c3440ed6211bd9543daf73191b9f685c530b2d4d9f4cfbd13ddab0dde70be9",
+        "a8035e1480cf4008e5cd71d136efedb0e6c140a59e3c3340c42a88a11ae86dd8",
+    ),
+    (
+        "e0232bc01e6d19757f4ffaed9294a26ac46de4650e7d021e9e92d8287b53a863",
         "a8035e1480cf4008e5cd71d136efedb0e6c140a59e3c3340c42a88a11ae86dd8",
     ),
 ];

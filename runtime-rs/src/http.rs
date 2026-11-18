@@ -395,6 +395,7 @@ const HTTP_ROUTE_REGISTRY: &[&str] = &[
     "POST /product/strategies/share-snapshots/revoke",
     "POST /product/strategies/share-workspace",
     "POST /product/strategies/validate-draft",
+    "POST /product/strategies/preview-import",
     "POST /product/strategies/validate-expression",
     "POST /product/strategies/version-history",
     "POST /product/strategy-execution-activations/activate",

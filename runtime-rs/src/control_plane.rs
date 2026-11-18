@@ -361,6 +361,7 @@ fn http_command_name(method: &str, path: &str) -> String {
         ("POST", "/strategies") | ("POST", "/product/strategies/create") => {
             "strategy.create".to_string()
         }
+        ("POST", "/product/strategies/preview-import") => "strategy.import.preview".to_string(),
         ("POST", "/strategies/draft") | ("POST", "/product/strategies/save-draft") => {
             "strategy.draft.save".to_string()
         }
@@ -1081,6 +1082,7 @@ fn mcp_route_path(name: &str, command_name: &str) -> String {
 fn graphql_command_name(operation: &str) -> String {
     match operation {
         "CreateStrategy" => "strategy.create".to_string(),
+        "PreviewStrategyImport" => "strategy.import.preview".to_string(),
         "CreateStrategyAiDraft" => "strategy.draft.patch.propose".to_string(),
         "SaveBuilderDraft" => "strategy.draft.save".to_string(),
         "SelectStrategySemanticNode" => "strategy.semantic.select".to_string(),
@@ -1209,6 +1211,7 @@ fn graphql_command_name(operation: &str) -> String {
 fn graphql_operation_route(operation: &str) -> &str {
     match operation {
         "CreateStrategy" => "/product/strategies/create",
+        "PreviewStrategyImport" => "/product/strategies/preview-import",
         "CreateStrategyAiDraft" => "/product/strategies/ai-draft",
         "SaveBuilderDraft" => "/product/strategies/save-draft",
         "SelectStrategySemanticNode" => "/product/strategies/semantic-selection",
@@ -1548,6 +1551,7 @@ fn is_read_http_route(method: &str, path: &str) -> bool {
             | "/product/share-snapshots/view"
             | "/product/share-snapshots/export"
             | "/product/strategies/validate-draft"
+            | "/product/strategies/preview-import"
             | "/product/strategies/validate-expression"
             | "/providers/broker-conformance"
             | "/strategy/contracts/capability:resolve"
@@ -2016,6 +2020,46 @@ mod tests {
         assert!(!serde_json::to_string(&envelope)
             .unwrap()
             .contains("SHOULD_NOT_LEAK"));
+    }
+
+    #[test]
+    fn strategy_import_review_only_audits_the_source_binding() {
+        let payload = json!({"strategyImportSource": "private uploaded strategy"});
+        let preview = http_envelope(
+            "http",
+            "POST",
+            "/product/strategies/preview-import",
+            &payload,
+        )
+        .expect("preview envelope");
+        assert_eq!(preview.command_name, "strategy.import.preview");
+        assert_eq!(preview.side_effect_class, "read");
+        assert_eq!(
+            preview.payload_preview["strategyImportSource"],
+            "[REDACTED]"
+        );
+        let graphql = graphql_envelope(&json!({
+            "operationName": "PreviewStrategyImport",
+            "query": "query PreviewStrategyImport { previewStrategyImport }",
+            "variables": payload,
+        }))
+        .expect("GraphQL preview envelope");
+        assert_eq!(graphql.command_name, preview.command_name);
+        assert_eq!(graphql.side_effect_class, "read");
+        assert!(!graphql
+            .payload_preview
+            .to_string()
+            .contains("private uploaded strategy"));
+        let replacement = http_envelope(
+            "http",
+            "POST",
+            "/product/strategies/preview-import",
+            &json!({
+                "strategyImportSource": "a different upload"
+            }),
+        )
+        .expect("replacement envelope");
+        assert_ne!(preview.payload_hash, replacement.payload_hash);
     }
 
     #[test]

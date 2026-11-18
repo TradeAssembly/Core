@@ -1654,11 +1654,16 @@ impl TradeAssemblyService {
                 }
             }
             ("GET", "/strategies") => ServiceResponse::ok(json!(self.strategies())),
+            ("POST", "/product/strategies/preview-import") => strategy::preview_import(&body),
             ("POST", "/strategies") | ("POST", "/product/strategies/create") => {
                 let result = self.create_strategy(body);
                 if result["ok"].as_bool() == Some(false) {
+                    let code = result["error"]["code"]
+                        .as_str()
+                        .filter(|code| code.starts_with("strategy_import_"))
+                        .unwrap_or("strategy_draft_invalid");
                     ServiceResponse::bad_request_with_details(
-                        "strategy_draft_invalid",
+                        code,
                         json!({
                             "validation": result["body"]["validation"],
                             "persistenceViolations": result["body"]["persistenceViolations"],
@@ -2928,6 +2933,10 @@ impl TradeAssemblyService {
                     variables,
                 )
                 .body
+            }
+            "PreviewStrategyImport" => {
+                self.dispatch_http("POST", "/product/strategies/preview-import", variables)
+                    .body
             }
             "CreateStrategy" => {
                 self.dispatch_http("POST", "/product/strategies/create", variables)
@@ -5316,6 +5325,7 @@ fn validate_mcp_publish_arguments(name: &str, arguments: &Value) -> Option<Value
 pub const GRAPHQL_OPERATIONS: &[&str] = &[
     "LocalWorkspace",
     "StrategyLibrary",
+    "PreviewStrategyImport",
     "StrategyHome",
     "StrategyDetail",
     "StrategyInstrumentContext",
@@ -6459,6 +6469,7 @@ fn graphql_field(operation: &str) -> &'static str {
     match operation {
         "LocalWorkspace" => "localWorkspace",
         "StrategyLibrary" => "strategyLibrary",
+        "PreviewStrategyImport" => "previewStrategyImport",
         "StrategyHome" => "strategyHome",
         "StrategyDetail" => "strategyDetail",
         "StrategyInstrumentContext" => "strategyInstrumentContext",

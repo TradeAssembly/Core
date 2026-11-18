@@ -21,6 +21,11 @@ impl Query {
         schema_payload("strategyLibrary")
     }
 
+    async fn preview_strategy_import(&self, strategy_import_source: String) -> Value {
+        let _ = strategy_import_source;
+        schema_payload("previewStrategyImport")
+    }
+
     async fn strategy_home(&self) -> Value {
         schema_payload("strategyHome")
     }

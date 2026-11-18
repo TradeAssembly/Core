@@ -1,8 +1,8 @@
 // Copyright (c) 2026 OptionLab LLC. All rights reserved.
 
 use super::{
-    api_result, evidence, strategy_id_from, workspace_evidence, TradeAssemblyService,
-    LEGAL_BOUNDARY,
+    api_result, evidence, strategy_id_from, workspace_evidence, ServiceResponse,
+    TradeAssemblyService, LEGAL_BOUNDARY,
 };
 use crate::ports::{AuthorityContext, CapabilityBinding, IdempotencyKey, SideEffectContext};
 use crate::spec;
@@ -51,7 +51,70 @@ pub(crate) fn strategies(service: &TradeAssemblyService) -> Vec<Value> {
     service.filter_visible_values("strategy", stored, &["id", "strategyId", "strategy_id"])
 }
 
+fn import_source(body: &Value) -> Result<spec::MigrationResult, &'static str> {
+    let source = body["strategyImportSource"]
+        .as_str()
+        .ok_or("strategy_import_source_required")?;
+    spec::migrate_bytes(source.as_bytes()).map_err(|_| "strategy_import_json_invalid")
+}
+
+pub(crate) fn preview_import(body: &Value) -> ServiceResponse {
+    match import_source(body) {
+        Ok(review) => ServiceResponse::ok(json!({
+            "schema": "tradeassembly.strategy-import-preview.v1",
+            "sourceSchemaId": review.source_schema_id,
+            "originalHash": review.original_hash,
+            "sourceCanonicalHash": review.source_canonical_hash,
+            "requiresReview": review.requires_review,
+            "questions": review.questions,
+            "diagnostics": review.diagnostics,
+            "fieldMappings": review.diff.iter().filter(|entry| entry.disposition != "extract_for_review").collect::<Vec<_>>(),
+            "executionConfigFieldCount": review.execution_config_proposal.len(),
+        })),
+        Err(code) => ServiceResponse::bad_request(code),
+    }
+}
+
+fn import_refused(code: &str) -> Value {
+    json!({"ok": false, "body": {}, "error": {"code": code}})
+}
+
 pub(crate) fn create_strategy(service: &TradeAssemblyService, body: Value) -> Value {
+    let creation_mode = body
+        .get("creationMode")
+        .or_else(|| body.get("creation_mode"))
+        .or_else(|| body.get("mode"))
+        .and_then(Value::as_str);
+    let import_mode = creation_mode == Some("import");
+    let reviewed_import = creation_mode == Some("reviewed_import");
+    if import_mode && body["spec"]["spec_version"].as_str() == Some("2.0") {
+        return import_refused("strategy_import_review_required");
+    }
+    let import_review = if reviewed_import {
+        if body["reviewed"].as_bool() != Some(true)
+            || actor_context(&body)["kind"].as_str() == Some("agent")
+            || body["spec"]["spec_version"].as_str() != Some("3.0")
+        {
+            return import_refused("strategy_import_review_required");
+        }
+        let review = match import_source(&body) {
+            Ok(review) => review,
+            Err(code) => return import_refused(code),
+        };
+        if !matches!(
+            review.source_family,
+            spec::StrategySpecSourceFamily::PredecessorV2
+                | spec::StrategySpecSourceFamily::SkeletalTradeAssemblyV2
+        ) {
+            return import_refused("strategy_import_source_unsupported");
+        }
+        if body["expectedOriginalHash"].as_str() != Some(review.original_hash.as_str()) {
+            return import_refused("strategy_import_source_changed");
+        }
+        Some(review)
+    } else {
+        None
+    };
     let name = body
         .get("name")
         .and_then(Value::as_str)
@@ -69,35 +132,26 @@ pub(crate) fn create_strategy(service: &TradeAssemblyService, body: Value) -> Va
             spec::strategy_template_spec_payload(template_id(&body))
         }
     });
-    let strategy = strategy_record(
+    let mut strategy = strategy_record(
         &id,
         name,
         body.get("symbol")
             .and_then(Value::as_str)
-            .unwrap_or(if blank { "" } else { "BTC/USD" }),
+            .unwrap_or(if blank || reviewed_import {
+                ""
+            } else {
+                "BTC/USD"
+            }),
         body.get("providerRef")
             .or_else(|| body.get("provider_ref"))
             .and_then(Value::as_str)
-            .unwrap_or(if blank { "" } else { "sim" }),
+            .unwrap_or(if blank || reviewed_import { "" } else { "sim" }),
         "draft",
         0,
         spec,
     );
-    if service.bind_owned_object("strategy", &id).is_err() {
-        return json!({
-            "ok": false,
-            "body": {},
-            "error": {"code": "object_authorization_unavailable"}
-        });
-    }
     let mut draft = draft_record(&strategy, strategy["latestSpec"].clone(), 1, None);
     let validation = validate_draft_report(&draft);
-    let import_mode = body
-        .get("creationMode")
-        .or_else(|| body.get("creation_mode"))
-        .or_else(|| body.get("mode"))
-        .and_then(Value::as_str)
-        == Some("import");
     let persistence_violations = draft_persistence_violations(&draft);
     if !persistence_violations.is_empty()
         || (!import_mode && !blank && !validation["ok"].as_bool().unwrap_or(false))
@@ -111,6 +165,16 @@ pub(crate) fn create_strategy(service: &TradeAssemblyService, body: Value) -> Va
                 "persistenceViolations": persistence_violations,
             },
             "error": {"code": "strategy_draft_invalid"}
+        });
+    }
+    if service.bind_owned_object("strategy", &id).is_err() {
+        return import_refused("object_authorization_unavailable");
+    }
+    if let Some(review) = import_review {
+        strategy["importReview"] = json!({
+            "sourceSchemaId": review.source_schema_id,
+            "originalHash": review.original_hash,
+            "reviewedDraftHash": draft["draftHash"],
         });
     }
     draft["status"] = json!(draft_status(&validation));

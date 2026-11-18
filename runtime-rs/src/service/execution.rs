@@ -4777,22 +4777,24 @@ fn start_local_scheduler_worker(
                 state,
             );
         };
+        let interval = Duration::from_secs(interval_seconds);
+        let mut last_attempted_due = None;
         loop {
             observe("waiting");
             let wake = service.runtime().scheduler_wake.clone();
             let observed = wake.generation();
-            let (_, changed) = wake.wait(observed, Duration::from_secs(interval_seconds));
-            if changed {
-                let state = scheduler_status(&service);
-                let current_activation = state["activationId"]
-                    .as_str()
-                    .or_else(|| state["activation_id"].as_str())
-                    .unwrap_or("");
-                if !state["running"].as_bool().unwrap_or(false)
-                    || current_activation != activation_id
-                {
-                    break;
-                }
+            let schedule = scheduler_for_activation(&service, &activation_id);
+            if schedule["running"] != true {
+                break;
+            }
+            let due = schedule["nextEvaluationAt"].as_i64();
+            let delay = crate::schedule_observation::execution_wait(
+                due,
+                service.runtime().clock.now_ms(),
+                interval,
+                last_attempted_due,
+            );
+            if wake.wait(observed, delay).1 {
                 continue;
             }
             let state = scheduler_status(&service);
@@ -4806,6 +4808,12 @@ fn start_local_scheduler_worker(
             if current_activation != activation_id {
                 break;
             }
+            let due =
+                scheduler_for_activation(&service, &activation_id)["nextEvaluationAt"].as_i64();
+            if due.is_some_and(|at| at > service.runtime().clock.now_ms()) {
+                continue;
+            }
+            last_attempted_due = due;
             observe("evaluating");
             let _ = service.handle_http_from_source(
                 "scheduler",

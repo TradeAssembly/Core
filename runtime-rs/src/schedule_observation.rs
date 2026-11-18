@@ -25,6 +25,23 @@ pub enum ExecutionTiming {
     Unavailable,
 }
 
+pub(crate) fn execution_wait(
+    next_due_at_ms: Option<i64>,
+    now_ms: i64,
+    interval: std::time::Duration,
+    last_attempted_due: Option<i64>,
+) -> std::time::Duration {
+    let Some(due) = next_due_at_ms else {
+        return interval;
+    };
+    if due <= now_ms && last_attempted_due == Some(due) {
+        // Another worker may hold this occurrence, or an effect may require
+        // reconciliation. Keep retrying without spinning on one old due time.
+        return std::time::Duration::from_secs(1).min(interval);
+    }
+    std::time::Duration::from_millis(due.saturating_sub(now_ms).max(0) as u64).min(interval)
+}
+
 /// Project timing from durable evidence; never create or claim work to read it.
 pub fn execution_timing(
     state: &str,
@@ -62,6 +79,34 @@ pub fn execution_timing(
 #[cfg(test)]
 mod tests {
     use super::{execution_timing, ExecutionTiming, ScheduleObservation};
+
+    #[test]
+    fn owner_waits_on_durable_due_time_with_bounded_retries() {
+        use super::execution_wait;
+        use std::time::Duration;
+        let interval = Duration::from_secs(30);
+        assert_eq!(
+            execution_wait(Some(15_000), 10_000, interval, None),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            execution_wait(Some(15_000), 15_001, interval, None),
+            Duration::ZERO
+        );
+        assert_eq!(
+            execution_wait(Some(15_000), 15_001, interval, Some(15_000)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            execution_wait(Some(16_000), 16_001, interval, Some(15_000)),
+            Duration::ZERO
+        );
+        assert_eq!(execution_wait(None, 10_000, interval, None), interval);
+        assert_eq!(
+            execution_wait(Some(60_000), 10_000, interval, None),
+            interval
+        );
+    }
 
     #[test]
     fn external_and_stopped_executions_do_not_consult_a_deterministic_schedule() {

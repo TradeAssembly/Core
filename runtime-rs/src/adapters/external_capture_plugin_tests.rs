@@ -2157,6 +2157,21 @@ fn session_calendar_process_fixture(closed:bool){
  let occurrence=response.body["schedule"]["occurrence"]["occurrenceId"].as_str().unwrap();
  let receipt=schedules::current(&service,occurrence).unwrap();assert_eq!(receipt.occurrence.status,if closed{crate::session_schedule::SessionOccurrenceStatus::Closed}else{crate::session_schedule::SessionOccurrenceStatus::Scheduled});
  let retry=service.handle_http("POST","/product/strategies/session-schedules/prepare",body.clone());assert_eq!(retry.status,200,"{}",retry.body);assert_eq!(retry.body["schedule"],response.body["schedule"]);
+ let mut schedule_variables = body.clone();
+ schedule_variables["idempotencyKey"] = json!("calendar-plan-graphql");
+ let graphql_prepare = json!({
+     "operationName": "PrepareSessionSchedule",
+     "query": "mutation PrepareSessionSchedule { prepareSessionSchedule }",
+     "variables": schedule_variables,
+ });
+ let graphql_get = json!({
+     "operationName": "SessionSchedule",
+     "query": "query SessionSchedule { sessionSchedule }",
+     "variables": {"occurrenceId": occurrence},
+ });
+ assert_eq!(service.execute_graphql(graphql_prepare.clone())["data"]["prepareSessionSchedule"], response.body);
+ assert_eq!(service.execute_graphql(graphql_prepare.clone())["data"]["prepareSessionSchedule"], response.body);
+ assert_eq!(service.execute_graphql(graphql_get.clone())["data"]["sessionSchedule"], response.body);
  let mcp=service.call_mcp_tool("tradeassembly.strategy.session_schedule.get",json!({"occurrenceId":occurrence}));assert_ne!(mcp["isError"],true,"{mcp}");assert_eq!(mcp["structuredContent"]["schedule"],response.body["schedule"]);write_screen_interface_evidence(case,"get-mcp.json",&mcp);
  use crate::service::data_runner::{DataRunnerCommand,DataRunnerMode,DataRunnerOperation,DataRunnerState,DurableCoreDataRunner};
  let runner_command=DataRunnerCommand{schema_version:crate::service::data_runner::DATA_RUNNER_SCHEMA.into(),core_release:"fixture.release".into(),workspace_id:"fixture.workspace".into(),command_id:"fixture.command".into(),authority_ref:"provenance.only".into(),idempotency_key:IdempotencyKey::new("fixture.command").unwrap(),mode:DataRunnerMode::Paper,submitted_at_ms:service.runtime().clock.now_ms(),operation:DataRunnerOperation::PrepareSession{schedule:command.clone()}};
@@ -2192,10 +2207,14 @@ fn session_calendar_process_fixture(closed:bool){
 
  let mut runtime=(*service.runtime()).clone();runtime.clock=Arc::new(AdvancedClock{base:service.runtime().clock.clone(),advance:Arc::new(std::sync::atomic::AtomicI64::new(86400001))});let expired=crate::service::TradeAssemblyService::from_runtime(dir.path().join("service.db").to_str().unwrap(),runtime);
  let expired_http=expired.handle_http("POST","/product/strategies/session-schedules/prepare",body.clone());assert_eq!(expired_http.status,409);let expired_mcp=expired.call_mcp_tool("tradeassembly.strategy.session_schedule.get",json!({"occurrenceId":occurrence}));assert_eq!(expired_mcp["isError"],true);write_screen_interface_evidence(case,"expired-http.json",&json!({"status":expired_http.status,"body":expired_http.body}));write_screen_interface_evidence(case,"expired-mcp.json",&expired_mcp);
+ let expired_graphql = expired.execute_graphql(graphql_prepare);
+ assert_eq!(expired_graphql["errors"][0]["message"], expired_http.body["error"]["code"]);
+ assert_eq!(expired.execute_graphql(graphql_get.clone())["errors"][0]["message"], "session_schedule_not_available");
 
  assert_eq!(service.runtime().storage.list_json("session_occurrence_plans_v1").unwrap().len(),1);
  assert_eq!(service.runtime().storage.list_json("plugin_operation_receipts").unwrap().len(),1);
  let mut instance=service.runtime().plugins.get_instance(&source.plugin_ref).unwrap().unwrap();instance["enabled"]=json!(false);service.runtime().plugins.put_instance(&source.plugin_ref,instance,&ctx("calendar-revoke")).unwrap();assert_eq!(service.call_mcp_tool("tradeassembly.strategy.session_schedule.get",json!({"occurrenceId":occurrence}))["isError"],true);
+ assert_eq!(service.execute_graphql(graphql_get)["errors"][0]["message"], "session_schedule_not_available");
 
 }
 

@@ -50,6 +50,10 @@ impl Query {
         schema_payload_with_request("instrumentScreen", json!({"selectionId": selection_id}))
     }
 
+    async fn session_schedule(&self, occurrence_id: String) -> Value {
+        schema_payload_with_request("sessionSchedule", json!({"occurrenceId": occurrence_id}))
+    }
+
     async fn strategy_contract_metadata(&self) -> Value {
         schema_payload("strategyContractMetadata")
     }
@@ -113,6 +117,13 @@ impl Mutation {
         schema_payload_with_request(
             "createInstrumentScreen",
             json!({"screen": screen, "idempotencyKey": idempotency_key}),
+        )
+    }
+
+    async fn prepare_session_schedule(&self, schedule: Value, idempotency_key: String) -> Value {
+        schema_payload_with_request(
+            "prepareSessionSchedule",
+            json!({"schedule": schedule, "idempotencyKey": idempotency_key}),
         )
     }
     async fn noop(&self) -> bool {

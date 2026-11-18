@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 use tradeassembly_plugin_sdk::session_calendar::{self, SessionCalendar};
 use tradeassembly_strategy::spec::{SessionCalendarBinding, SessionTrigger, StrategySpec};
 const RECEIPTS: &str = "session_occurrence_plans_v1";
+pub(crate) const PREPARE_PATH: &str = "/product/strategies/session-schedules/prepare";
+pub(crate) const GET_PATH: &str = "/product/strategies/session-schedules/get";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ScheduleCommand {
@@ -314,7 +316,7 @@ pub fn prepare_response(s: &TradeAssemblyService, body: Value) -> super::Service
         let e = crate::control_plane::http_envelope(
             "http",
             "POST",
-            "/product/strategies/session-schedules/prepare",
+            PREPARE_PATH,
             &body,
         );
         let e = e?;
@@ -351,7 +353,7 @@ pub(crate) fn preflight(
     body: &Value,
 ) -> Option<super::ServiceResponse> {
     let result: Result<(), String> = (|| {
-        if path == "/product/strategies/session-schedules/prepare" {
+        if path == PREPARE_PATH {
             let c: ScheduleCommand = serde_json::from_value(body["schedule"].clone())
                 .map_err(|_| "session_schedule_command_invalid")?;
             let e = crate::control_plane::http_envelope("http", "POST", path, body)?;
@@ -369,7 +371,7 @@ pub(crate) fn preflight(
                     return Err("session_schedule_occurrence_conflict".into());
                 }
             }
-        } else if path == "/product/strategies/session-schedules/get" {
+        } else if path == GET_PATH {
             current(
                 s,
                 body["occurrenceId"]

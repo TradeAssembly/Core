@@ -80,7 +80,10 @@ pub fn graphql_envelope(request: &Value) -> Result<ControlPlaneCommandEnvelope, 
     let command_name = graphql_command_name(&operation);
     let route_path = graphql_operation_route(&operation);
     let effective_payload = graphql_effective_payload(request, &operation);
-    let side_effect_class = if operation == "CreateInstrumentScreen" || graphql_is_mutation(request)
+    let side_effect_class = if matches!(
+        operation.as_str(),
+        "CreateInstrumentScreen" | "PrepareSessionSchedule"
+    ) || graphql_is_mutation(request)
     {
         classify_side_effect("POST", route_path, &effective_payload)
     } else {
@@ -1086,6 +1089,8 @@ fn graphql_command_name(operation: &str) -> String {
         "PreviewStrategyImport" => "strategy.import.preview".to_string(),
         "CreateInstrumentScreen" => "strategy.instrument_screen.create".to_string(),
         "InstrumentScreen" => "strategy.instrument_screen.get".to_string(),
+        "PrepareSessionSchedule" => "strategy.session_schedule.prepare".to_string(),
+        "SessionSchedule" => "strategy.session_schedule.get".to_string(),
         "CreateStrategyAiDraft" => "strategy.draft.patch.propose".to_string(),
         "SaveBuilderDraft" => "strategy.draft.save".to_string(),
         "SelectStrategySemanticNode" => "strategy.semantic.select".to_string(),
@@ -1217,6 +1222,8 @@ fn graphql_operation_route(operation: &str) -> &str {
         "PreviewStrategyImport" => "/product/strategies/preview-import",
         "CreateInstrumentScreen" => crate::service::instrument_screens::CREATE_PATH,
         "InstrumentScreen" => crate::service::instrument_screens::GET_PATH,
+        "PrepareSessionSchedule" => crate::service::session_schedules::PREPARE_PATH,
+        "SessionSchedule" => crate::service::session_schedules::GET_PATH,
         "CreateStrategyAiDraft" => "/product/strategies/ai-draft",
         "SaveBuilderDraft" => "/product/strategies/save-draft",
         "SelectStrategySemanticNode" => "/product/strategies/semantic-selection",
@@ -1591,6 +1598,19 @@ fn command_group(command_name: &str) -> &str {
 }
 
 fn target_object(path: &str, body: &Value) -> Option<String> {
+    if path == crate::service::session_schedules::PREPARE_PATH {
+        return nested_value(body, "schedule")
+            .and_then(|schedule| schedule.pointer("/scope/strategyId"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+    }
+    if path == crate::service::session_schedules::GET_PATH {
+        return nested_value(body, "occurrenceId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+    }
     if path == crate::service::instrument_screens::CREATE_PATH {
         return nested_value(body, "screen")
             .and_then(|screen| screen.pointer("/scope/strategyId"))
@@ -2062,6 +2082,32 @@ mod tests {
         assert_eq!(read.command_name, "strategy.instrument_screen.get");
         assert_eq!(read.side_effect_class, "read");
         assert_eq!(read.target_object.as_deref(), Some("selection-screen"));
+    }
+
+    #[test]
+    fn session_schedule_graphql_preserves_command_class_and_target() {
+        let prepare = graphql_envelope(&json!({
+            "operationName": "PrepareSessionSchedule",
+            "query": "mutation PrepareSessionSchedule { prepareSessionSchedule }",
+            "variables": {
+                "schedule": {"scope": {"strategyId": "strategy-schedule"}},
+                "idempotencyKey": "session-receipt",
+            },
+        }))
+        .expect("schedule prepare envelope");
+        assert_eq!(prepare.command_name, "strategy.session_schedule.prepare");
+        assert_eq!(prepare.side_effect_class, "research");
+        assert_eq!(prepare.target_object.as_deref(), Some("strategy-schedule"));
+
+        let read = graphql_envelope(&json!({
+            "operationName": "SessionSchedule",
+            "query": "query SessionSchedule { sessionSchedule }",
+            "variables": {"occurrenceId": "occurrence-calendar"},
+        }))
+        .expect("schedule read envelope");
+        assert_eq!(read.command_name, "strategy.session_schedule.get");
+        assert_eq!(read.side_effect_class, "read");
+        assert_eq!(read.target_object.as_deref(), Some("occurrence-calendar"));
     }
 
     #[test]

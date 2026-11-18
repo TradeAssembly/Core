@@ -1587,10 +1587,10 @@ impl TradeAssemblyService {
             ("POST", "/product/strategies/management-windows/prepare") => {
                 management_windows::prepare_response(self, body)
             }
-            ("POST", "/product/strategies/session-schedules/prepare") => {
+            ("POST", session_schedules::PREPARE_PATH) => {
                 session_schedules::prepare_response(self, body)
             }
-            ("POST", "/product/strategies/session-schedules/get") => {
+            ("POST", session_schedules::GET_PATH) => {
                 session_schedules::get_response(self, body)
             }
             ("POST", instrument_screens::CREATE_PATH) => {
@@ -2568,15 +2568,19 @@ impl TradeAssemblyService {
         }
         let current_envelope = control_plane::graphql_envelope(&request)
             .map(|envelope| inherit_trusted_graphql_correlation(envelope, &request));
-        if let Some(path @ (instrument_screens::CREATE_PATH | instrument_screens::GET_PATH)) =
-            graphql_control_route(&op)
+        if let Some(path @ (
+            instrument_screens::CREATE_PATH | instrument_screens::GET_PATH
+            | session_schedules::PREPARE_PATH | session_schedules::GET_PATH
+        )) = graphql_control_route(&op)
         {
             let Ok(envelope) = &current_envelope else {
-                return json!({"errors": [{"message": "instrument_screen_command_invalid"}]});
+                return json!({"errors": [{"message": "command_envelope_invalid"}]});
             };
             let variables = with_control_plane_metadata(request["variables"].clone(), envelope);
-            // Check the bound screen before the GraphQL command cache can replay a result.
-            if let Some(response) = instrument_screens::preflight(self, path, &variables) {
+            // Both receipt families recheck currentness before replaying a cached response.
+            if let Some(response) = instrument_screens::preflight(self, path, &variables)
+                .or_else(|| session_schedules::preflight(self, path, &variables))
+            {
                 return json!({"errors": [{"message": graphql_error_code(&response.body)}]});
             }
         }
@@ -2687,6 +2691,14 @@ impl TradeAssemblyService {
             }
             "CreateInstrumentScreen" => {
                 self.dispatch_http("POST", instrument_screens::CREATE_PATH, variables)
+                    .body
+            }
+            "SessionSchedule" => {
+                self.dispatch_http("POST", session_schedules::GET_PATH, variables)
+                    .body
+            }
+            "PrepareSessionSchedule" => {
+                self.dispatch_http("POST", session_schedules::PREPARE_PATH, variables)
                     .body
             }
             "StrategyContractMetadata" => json!({
@@ -5352,6 +5364,7 @@ pub const GRAPHQL_OPERATIONS: &[&str] = &[
     "StrategyVersionHistory",
     "StrategyBuilder",
     "InstrumentScreen",
+    "SessionSchedule",
     "StrategyContractMetadata",
     "StrategyResearch",
     "StrategyResearchWorkspace",
@@ -5410,6 +5423,7 @@ pub const GRAPHQL_OPERATIONS: &[&str] = &[
     "CreateStrategyAiDraft",
     "SaveBuilderDraft",
     "CreateInstrumentScreen",
+    "PrepareSessionSchedule",
     "SelectStrategySemanticNode",
     "ProposeStrategyPatch",
     "ReviewStrategyPatch",
@@ -5624,6 +5638,7 @@ type Query {
   strategyVersionHistory(strategyId: String!): JSON!
   strategyBuilder(strategyId: String!): JSON!
   instrumentScreen(selectionId: String!): JSON!
+  sessionSchedule(occurrenceId: String!): JSON!
   strategyContractMetadata: JSON!
   strategyResearchWorkspace(strategyId: String!): JSON!
   strategyExecutionWorkspace(strategyId: String!): JSON!
@@ -5687,6 +5702,7 @@ type Mutation {
   createStrategyAiDraft(strategyId: String, brief: String!, market: String, horizon: String): JSON!
   saveBuilderDraft(strategyId: String!, name: String!, spec: JSON, capabilityBindings: JSON): JSON!
   createInstrumentScreen(screen: JSON!, idempotencyKey: String!): JSON!
+  prepareSessionSchedule(schedule: JSON!, idempotencyKey: String!): JSON!
   selectStrategySemanticNode(strategyId: String!, nodeRef: String!): JSON!
   proposeStrategyPatch(strategyId: String!, expectedDraftHash: String, selectionRef: String, specPatch: JSON, summary: String, actor: JSON, purpose: String, evidenceRefs: JSON): JSON!
   reviewStrategyPatch(strategyId: String!, proposalId: String!, decision: String!, actor: JSON): JSON!
@@ -5852,6 +5868,8 @@ fn graphql_control_route(operation: &str) -> Option<&'static str> {
     match operation {
         "InstrumentScreen" => Some(instrument_screens::GET_PATH),
         "CreateInstrumentScreen" => Some(instrument_screens::CREATE_PATH),
+        "SessionSchedule" => Some(session_schedules::GET_PATH),
+        "PrepareSessionSchedule" => Some(session_schedules::PREPARE_PATH),
         "CreateDatasetIngestion" => Some("/dataset-ingestions"),
         "CancelDatasetIngestion" => Some("/dataset-ingestions/{ingestion_id}/cancel"),
         "InstallPluginManifest" => Some("/plugins/manifests"),
@@ -6503,6 +6521,8 @@ fn graphql_field(operation: &str) -> &'static str {
         "StrategyBuilder" => "strategyBuilder",
         "InstrumentScreen" => "instrumentScreen",
         "CreateInstrumentScreen" => "createInstrumentScreen",
+        "SessionSchedule" => "sessionSchedule",
+        "PrepareSessionSchedule" => "prepareSessionSchedule",
         "StrategyContractMetadata" => "strategyContractMetadata",
         "StrategyResearch" | "StrategyResearchWorkspace" => "strategyResearchWorkspace",
         "StrategyExecution" | "StrategyExecutionWorkspace" => "strategyExecutionWorkspace",

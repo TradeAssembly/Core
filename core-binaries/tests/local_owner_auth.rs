@@ -1,8 +1,15 @@
 use serde_json::{json, Value};
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tradeassembly_runtime::cli_identity::CliIdentityManager;
 use tradeassembly_runtime::runtime_config::RuntimeConfig;
+
+fn executable() -> PathBuf {
+    std::env::var_os("F2_TEST_TRADEASSEMBLY_BINARY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_tradeassembly").into())
+}
 
 #[tokio::test]
 async fn explicit_local_owner_is_stable_without_hosted_configuration() {
@@ -62,7 +69,7 @@ fn existing_database_without_owner_record_does_not_switch_identity() {
         state.join("tradeassembly.db").display().to_string(),
     );
     drop(service);
-    let output = Command::new(env!("CARGO_BIN_EXE_tradeassembly"))
+    let output = Command::new(executable())
         .current_dir(root.path())
         .env_clear()
         .env(
@@ -92,8 +99,8 @@ fn local_missing_runtime_dependency_requests_setup_not_hosted_signin() {
     run_mcp(root.path(), false, false);
 }
 
-fn run_mcp(root: &std::path::Path, explicit: bool, with_policy_token: bool) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tradeassembly"));
+fn run_mcp(root: &Path, explicit: bool, with_policy_token: bool) {
+    let mut command = Command::new(executable());
     command
         .current_dir(root)
         .env_clear()

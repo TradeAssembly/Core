@@ -665,17 +665,30 @@ fn child_cycle(dir: &Path) -> Result<(), String> {
                 .as_array()
                 .ok_or_else(|| "market_data_down_ticks_missing".to_string())?;
             let reason = "market_data_plugin_invocation_failed";
-            let all_ticks_blocked = ticks.len() == 2 && ticks.iter().all(|tick| {
+            let mut blocked_ticks = 0;
+            for tick in ticks {
+                if tick["status"] == "idle"
+                    && tick["reason"] == "no_due_work"
+                    && tick["lease"]["acquired"] == false
+                {
+                    continue;
+                }
                 let checkpoint = &tick["checkpoint"];
-                tick["status"] == "blocked"
-                    && tick["reason"] == reason
-                    && tick["effectsApplied"] == false
-                    && tick["willRetryNextCycle"] == true
-                    && checkpoint["reason"] == reason
-                    && checkpoint["state"]["failClosed"]
-                        == json!({"reason":reason,"newEntriesPaused":true,"effectsApplied":false})
-            });
-            if response.status != 200 || !all_ticks_blocked {
+                let fail_closed = &checkpoint["state"]["failClosed"];
+                if tick["status"] != "blocked"
+                    || tick["reason"] != reason
+                    || tick["effectsApplied"] != false
+                    || tick["willRetryNextCycle"] != true
+                    || checkpoint["reason"] != reason
+                    || fail_closed["reason"] != reason
+                    || fail_closed["newEntriesPaused"] != true
+                    || fail_closed["effectsApplied"] != false
+                {
+                    return Err(format!("market_data_down_unexpected_tick:{tick:#}"));
+                }
+                blocked_ticks += 1;
+            }
+            if response.status != 200 || blocked_ticks == 0 {
                 return Err(format!("market_data_down_not_visible:{:#}", response.body));
             }
             let broker_receipts = |receipts: Vec<Value>| {

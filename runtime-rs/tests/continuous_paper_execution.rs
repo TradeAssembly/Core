@@ -2322,7 +2322,7 @@ fn unverifiable_legacy_receipt_stays_paused_without_a_rekeyed_submission() {
         .expect("read run")
         .expect("execution run");
     assert_eq!(run["state"], "active");
-    assert_eq!(run["paperPositionMicros"], 0);
+    assert!(namespace_values(&service, "positions").is_empty());
     let orders = orders_for_activation(&service, activation_id);
     assert_eq!(orders.len(), 1, "{orders:#?}");
     assert_eq!(orders[0]["status"], "submission_failed");

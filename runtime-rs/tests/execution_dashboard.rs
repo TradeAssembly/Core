@@ -94,7 +94,10 @@ fn scheduler_handoff_retains_owner_capture_and_tracks_terminal_and_external_acti
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let capture = loop {
         let capture = scheduler_handoff(&owner);
-        if capture["workerStatus"] == "observed" {
+        if capture["workerStatus"] == "observed"
+            && capture["checkpointId"].is_string()
+            && capture["checkpointId"] != started["run"]["checkpointId"]
+        {
             break capture;
         }
         assert!(std::time::Instant::now() < deadline, "{capture}");
@@ -720,7 +723,7 @@ fn activation_replay_is_config_bound_and_initial_ledger_has_no_sample_evidence()
 fn dashboard_query_is_pure_activation_scoped_and_evidence_derived() {
     let db = test_db("scope-and-truth");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let left = activate(&service, "left");
     let right = activate(&service, "right");
     let left_id = left["activationId"].as_str().expect("left activation");
@@ -948,7 +951,7 @@ fn dashboard_query_is_pure_activation_scoped_and_evidence_derived() {
 fn dashboard_selection_and_cursor_are_consistent_across_interfaces() {
     let db = test_db("interface-parity");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let activation = activate(&service, "interfaces");
     let activation_id = activation["activationId"]
         .as_str()
@@ -1064,7 +1067,7 @@ fn explicit_unknown_activation_does_not_fall_back_to_another_run() {
 fn audited_cancel_and_liquidate_are_idempotent_durable_and_activation_scoped() {
     let db = test_db("audited-controls");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let left = activate(&service, "controls-left");
     let right = activate(&service, "controls-right");
     let left_id = left["activationId"].as_str().expect("left activation");
@@ -1235,7 +1238,7 @@ fn audited_cancel_and_liquidate_are_idempotent_durable_and_activation_scoped() {
         "user_requested_paper_liquidation"
     );
 
-    let restarted = TradeAssemblyService::test_local(&db);
+    let restarted = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     assert_eq!(namespace_count(&restarted, "execution_control_outcomes"), 2);
     let workspace = restarted.handle_http(
         "POST",

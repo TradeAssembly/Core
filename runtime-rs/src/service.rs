@@ -297,6 +297,7 @@ pub struct TradeAssemblyService {
     graph_metadata: Option<Arc<graph_metadata::GraphMetadata>>,
     // Restrictive, in-memory worker provenance; never caller supplied or stored.
     background_worker_job: Option<String>,
+    automatic_execution_worker: bool,
 }
 
 impl fmt::Debug for TradeAssemblyService {
@@ -387,6 +388,7 @@ impl TradeAssemblyService {
             package_validation_round: false,
             graph_metadata: None,
             background_worker_job: None,
+            automatic_execution_worker: true,
         };
         execution::resume_local_scheduler_workers(&service);
         session_dispatch::resume_local_workers(&service);
@@ -397,7 +399,23 @@ impl TradeAssemblyService {
     pub fn test_local(db: impl Into<String>) -> Self {
         let db = db.into();
         assert_test_database_is_owned(&db);
-        Self::test_local_with_config(RuntimeConfig::local(db))
+        Self::test_local_with_config(RuntimeConfig::local(db), true)
+    }
+
+    /// Construct an owned fixture that drives scheduler notices and observations explicitly.
+    #[doc(hidden)]
+    pub fn test_local_with_explicit_execution_driver(db: impl Into<String>) -> Self {
+        let db = db.into();
+        assert_test_database_is_owned(&db);
+        Self::test_local_with_config(RuntimeConfig::local(db), false)
+    }
+
+    /// Use the explicit driver with a fixture that has a custom runtime or adapter.
+    #[doc(hidden)]
+    pub fn with_explicit_test_execution_driver(mut self) -> Self {
+        assert_test_database_is_owned(&self.db);
+        self.automatic_execution_worker = false;
+        self
     }
 
     /// Mint a bounded cross-process fixture handoff for an already-owned test
@@ -489,10 +507,10 @@ impl TradeAssemblyService {
         assert_test_database_is_owned(&db);
         let mut config = RuntimeConfig::local(db);
         config.plugin_sandbox_allow_local_egress = true;
-        Self::test_local_with_config(config)
+        Self::test_local_with_config(config, true)
     }
 
-    fn test_local_with_config(config: RuntimeConfig) -> Self {
+    fn test_local_with_config(config: RuntimeConfig, automatic_execution_worker: bool) -> Self {
         broker_onboarding::initialize_process_observation();
         let mut config = config;
         config.oidc_profile = "oidc_test".to_string();
@@ -529,6 +547,7 @@ impl TradeAssemblyService {
             package_validation_round: false,
             graph_metadata: None,
             background_worker_job: None,
+            automatic_execution_worker,
         };
         execution::resume_local_scheduler_workers(&service);
         service
@@ -572,6 +591,7 @@ impl TradeAssemblyService {
             package_validation_round: false,
             graph_metadata: None,
             background_worker_job: None,
+            automatic_execution_worker: true,
         })
     }
 
@@ -602,6 +622,7 @@ impl TradeAssemblyService {
             package_validation_round: false,
             graph_metadata: None,
             background_worker_job: None,
+            automatic_execution_worker: true,
         }
     }
 

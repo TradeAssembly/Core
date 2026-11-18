@@ -19,6 +19,7 @@ use crate::strategy_kernel::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -68,6 +69,15 @@ pub(crate) fn evaluate_tick_response(
     service: &TradeAssemblyService,
     path: &str,
     body: Value,
+) -> ServiceResponse {
+    evaluate_tick(service, path, body, None)
+}
+
+fn evaluate_tick(
+    service: &TradeAssemblyService,
+    path: &str,
+    mut body: Value,
+    scheduled_lease: Option<&LeaseClaim>,
 ) -> ServiceResponse {
     let Some(activation_id) = evaluation_activation_id(path) else {
         return ServiceResponse::bad_request_with_details(
@@ -153,6 +163,27 @@ pub(crate) fn evaluate_tick_response(
     }
     if body["strategyVersionId"] != run["strategyVersionId"] {
         return invalid_plugin_evidence("strategy_version_mismatch");
+    }
+    let explicit_lease = if scheduled_lease.is_none() {
+        if let Some(fields) = body.as_object_mut() {
+            for field in ["attemptId", "attempt_id", "fencingToken"] {
+                fields.remove(field);
+            }
+        }
+        match ExplicitEvaluationLease::acquire(service, activation_id, sequence) {
+            Ok(lease) => Some(lease),
+            Err(response) => return response,
+        }
+    } else {
+        None
+    };
+    let lease = scheduled_lease
+        .or_else(|| explicit_lease.as_ref().map(|guard| &guard.claim))
+        .expect("evaluation has an owning lease");
+    if !evaluation_lease_current(service, lease)
+        || get(service, RUNS_NS, &run_id_for_activation(activation_id)).as_ref() != Some(&run)
+    {
+        return ServiceResponse::conflict("execution_occurrence_changed");
     }
     if let Some(currentness) = capability_revision_blocker(service, &run) {
         pause_for_runtime_uncertainty(
@@ -592,6 +623,9 @@ pub(crate) fn evaluate_tick_response(
                     )
                 }
             }
+            if !evaluation_lease_current(service, lease) {
+                return ServiceResponse::conflict("execution_lease_lost");
+            }
             order_result = orders::run_once(service, order_request.clone());
             if order_result["status"].as_str() == Some("failed") {
                 let ambiguity = json!({
@@ -622,6 +656,9 @@ pub(crate) fn evaluate_tick_response(
                 });
             }
         }
+    }
+    if !evaluation_lease_current(service, lease) {
+        return ServiceResponse::conflict("execution_lease_lost");
     }
     let decision_event_id = append_event(
         service,
@@ -1034,6 +1071,58 @@ fn invalid_plugin_evidence(reason: &str) -> ServiceResponse {
         "plugin_evidence_invalid",
         json!({"failClosed": true, "reason": reason}),
     )
+}
+
+struct ExplicitEvaluationLease<'a> {
+    service: &'a TradeAssemblyService,
+    claim: LeaseClaim,
+}
+
+impl<'a> ExplicitEvaluationLease<'a> {
+    fn acquire(
+        service: &'a TradeAssemblyService,
+        activation_id: &str,
+        sequence: u64,
+    ) -> Result<Self, ServiceResponse> {
+        static INVOCATION: AtomicU64 = AtomicU64::new(0);
+        let owner = format!(
+            "direct-evaluation:{}:{}",
+            super::broker_onboarding::process_boot_id(),
+            INVOCATION.fetch_add(1, Ordering::Relaxed),
+        );
+        let now_ms = service.runtime().clock.now_ms();
+        let resource = execution_lease_resource(activation_id, sequence);
+        match service
+            .runtime()
+            .leases
+            .acquire(&resource, &owner, now_ms, 30_000)
+        {
+            Ok(Some(claim)) => Ok(Self { service, claim }),
+            Ok(None) => Err(ServiceResponse::error(
+                503,
+                "execution_occurrence_contended",
+                true,
+            )),
+            Err(_) => Err(ServiceResponse::bad_gateway("execution_lease_unavailable")),
+        }
+    }
+}
+
+impl Drop for ExplicitEvaluationLease<'_> {
+    fn drop(&mut self) {
+        let _ = self.service.runtime().leases.release(&self.claim);
+    }
+}
+
+fn evaluation_lease_current(service: &TradeAssemblyService, claim: &LeaseClaim) -> bool {
+    service
+        .runtime()
+        .leases
+        .current(&claim.resource)
+        .is_ok_and(|current| {
+            current.as_ref() == Some(claim)
+                && claim.expires_at_ms > service.runtime().clock.now_ms()
+        })
 }
 
 fn evaluation_activation_id(path: &str) -> Option<&str> {
@@ -4094,7 +4183,13 @@ fn live_preflight_report(
     })
 }
 
-fn run_tick(service: &TradeAssemblyService, run: &mut Value, cycle: u64, lease: &Value) -> Value {
+fn run_tick(
+    service: &TradeAssemblyService,
+    run: &mut Value,
+    cycle: u64,
+    lease: &Value,
+    claim: &LeaseClaim,
+) -> Value {
     let activation_id = run["activationId"]
         .as_str()
         .unwrap_or("activation")
@@ -4255,7 +4350,7 @@ fn run_tick(service: &TradeAssemblyService, run: &mut Value, cycle: u64, lease: 
             });
         }
     };
-    let response = evaluate_tick_response(
+    let response = evaluate_tick(
         service,
         &format!("/product/strategy-execution-activations/{activation_id}/ticks/evaluate"),
         json!({
@@ -4274,6 +4369,7 @@ fn run_tick(service: &TradeAssemblyService, run: &mut Value, cycle: u64, lease: 
             },
             "fencingToken": lease["fencingToken"],
         }),
+        Some(claim),
     );
     if response.status >= 400 {
         return json!({
@@ -4695,6 +4791,9 @@ fn active_runs(service: &TradeAssemblyService) -> Vec<Value> {
 }
 
 pub(crate) fn resume_local_scheduler_workers(service: &TradeAssemblyService) {
+    if !service.automatic_execution_worker {
+        return;
+    }
     let state = scheduler_status(service);
     if !state["running"].as_bool().unwrap_or(false) {
         return;
@@ -4736,9 +4835,10 @@ fn start_local_scheduler_worker(
     worker_id: String,
     interval_seconds: u64,
 ) {
-    if get(&service, RUNS_NS, &run_id_for_activation(&activation_id))
-        .as_ref()
-        .is_some_and(external_agent)
+    if !service.automatic_execution_worker
+        || get(&service, RUNS_NS, &run_id_for_activation(&activation_id))
+            .as_ref()
+            .is_some_and(external_agent)
     {
         return;
     }
@@ -5367,7 +5467,10 @@ fn process_execution_tick(
     );
     let mut lease_json = lease_json(&lease);
     lease_json["attemptId"] = json!(attempt_id);
-    let mut tick = run_tick(service, &mut run, cycle, &lease_json);
+    let mut tick = run_tick(service, &mut run, cycle, &lease_json, &lease);
+    if !evaluation_lease_current(service, &lease) {
+        return Err("execution_lease_lost".into());
+    }
     if tick["status"].as_str() == Some("failed") {
         let failure_reason = tick["reason"].as_str().unwrap_or("tick_processing_failed");
         let mut detail = json!({"sourceStatus": "failed", "sourceReason": failure_reason});

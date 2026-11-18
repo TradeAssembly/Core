@@ -5938,11 +5938,9 @@ fn reconcile_ambiguous_actions(
             .map(|_| action["orderRequest"].clone())
             .ok_or_else(|| "reconciliation_order_request_missing".to_string())?;
         validate_reconciliation_order_request(run, &activation_id, &order_request)?;
-        let mut outcome = orders::run_once(service, order_request.clone());
-        if outcome["status"].as_str() != Some("completed") {
-            let recovery_request = recovery_order_request(service, &order_request)?;
-            outcome = orders::run_once(service, recovery_request);
-        }
+        // The original key binds the durable dispatch claim and provider receipt.
+        // A conflicting binding or a missing receipt must keep effects paused.
+        let outcome = orders::run_once(service, order_request.clone());
         if outcome["status"].as_str() != Some("completed") {
             return Err("reconciliation_provider_outcome_unresolved".to_string());
         }
@@ -6015,56 +6013,6 @@ fn reconcile_ambiguous_actions(
         json!({"resolvedActions": resolved}),
     );
     Ok(())
-}
-
-fn recovery_order_request(
-    service: &TradeAssemblyService,
-    order_request: &Value,
-) -> Result<Value, String> {
-    let mut recovered = order_request.clone();
-    let plugin_request = recovered
-        .get_mut("pluginOperationRequest")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| "reconciliation_order_request_missing".to_string())?;
-    let instance_ref = plugin_request
-        .get("pluginInstanceRef")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "reconciliation_plugin_binding_missing".to_string())?;
-    let plugin_ref = plugin_request
-        .get("pluginRef")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "reconciliation_plugin_binding_missing".to_string())?;
-    let operation_id = plugin_request
-        .get("operationId")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "reconciliation_plugin_binding_missing".to_string())?;
-    let capability = plugin_request
-        .get("capability")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "reconciliation_plugin_binding_missing".to_string())?;
-    let current = super::providers::plugin_catalog(service)
-        .into_iter()
-        .find(|plugin| {
-            plugin.instance_ref == instance_ref
-                && plugin.plugin_ref == plugin_ref
-                && plugin.operations.iter().any(|operation| {
-                    operation.id == operation_id && operation.capability == capability
-                })
-        })
-        .ok_or_else(|| "reconciliation_plugin_binding_unavailable".to_string())?;
-    let recovery_key = format!(
-        "{}:reconcile:{}",
-        order_request["idempotencyKey"]
-            .as_str()
-            .ok_or_else(|| "reconciliation_idempotency_key_missing".to_string())?,
-        short_hash(&current.manifest_fingerprint)
-    );
-    plugin_request.insert(
-        "manifestFingerprint".to_string(),
-        json!(current.manifest_fingerprint),
-    );
-    recovered["idempotencyKey"] = json!(recovery_key);
-    Ok(recovered)
 }
 
 fn pause_for_runtime_uncertainty(

@@ -674,6 +674,11 @@ const F2_MAC_BASELINE_WARDEN: &str =
     "84738d401b7442c743de7fe736d61199a82fe1f89c405a0e0135cc1bd915acce";
 const F2_MAC_GITHUB_WARDEN: &str =
     "1fb42d13f2ef46f3232daddfa6358553218978832501df9c8299aa3ee02878f8";
+const F2_MAC_PUBLIC_WARDEN: &str =
+    "2006a69e1d78165a9c022498214d396a7cbe8fe922993321e534ed7e3eb9c4c8";
+// This exact development binary passed a bidirectional authority-state check.
+const F2_MAC_SECURITY_CANDIDATE_WARDEN: &str =
+    "7b4476a979f0b740606c42ed81423d0ff491c26c48ac093ea12d2b4bfb36505c";
 
 fn f2_mac_authority_transition(old: &Release, new: &Release) -> bool {
     old.target == "aarch64-apple-darwin"
@@ -681,6 +686,8 @@ fn f2_mac_authority_transition(old: &Release, new: &Release) -> bool {
         && [
             (F2_MAC_BASELINE_WARDEN, F2_MAC_GITHUB_WARDEN),
             (F2_MAC_GITHUB_WARDEN, F2_MAC_BASELINE_WARDEN),
+            (F2_MAC_PUBLIC_WARDEN, F2_MAC_SECURITY_CANDIDATE_WARDEN),
+            (F2_MAC_SECURITY_CANDIDATE_WARDEN, F2_MAC_PUBLIC_WARDEN),
         ]
         .contains(&(old.warden_sha256.as_str(), new.warden_sha256.as_str()))
 }
@@ -1460,6 +1467,20 @@ mod tests {
         new.warden_sha256 = F2_MAC_GITHUB_WARDEN.into();
         assert!(compatible(&old, &new).is_ok());
         assert!(compatible(&new, &old).is_ok());
+        let baseline_warden = old.warden_sha256.clone();
+        old.warden_sha256 = F2_MAC_PUBLIC_WARDEN.into();
+        new.warden_sha256 = F2_MAC_SECURITY_CANDIDATE_WARDEN.into();
+        assert!(compatible(&old, &new).is_ok());
+        assert!(compatible(&new, &old).is_ok());
+        assert!(compatible(
+            &old,
+            &Release {
+                warden_sha256: baseline_warden.clone(),
+                ..new.clone()
+            }
+        )
+        .is_err());
+        old.warden_sha256 = baseline_warden;
         new.warden_sha256 = "b".repeat(64);
         assert!(compatible(&old, &new).is_err());
         new.warden_sha256 = F2_MAC_GITHUB_WARDEN.into();

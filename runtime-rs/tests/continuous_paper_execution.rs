@@ -2261,7 +2261,7 @@ fn broker_failures_before_and_after_submission_recover_the_same_order_by_reconci
 }
 
 #[test]
-fn active_activation_reconciles_a_legacy_receipt_without_operator_intervention() {
+fn unverifiable_legacy_receipt_stays_paused_without_a_rekeyed_submission() {
     let db = test_db("legacy-receipt-reconciliation");
     let _ = std::fs::remove_file(&db);
     let service = service_with_legacy_receipt_until_rekey(&db);
@@ -2288,7 +2288,7 @@ fn active_activation_reconciles_a_legacy_receipt_without_operator_intervention()
         .expect("required reconciliation state");
     assert_eq!(required["state"], "required");
 
-    let recovered = service.handle_http_from_source(
+    let repolled = service.handle_http_from_source(
         "scheduler",
         "POST",
         "/scheduler/run",
@@ -2299,9 +2299,13 @@ fn active_activation_reconciles_a_legacy_receipt_without_operator_intervention()
             "leaseTtlSeconds": 30,
         }),
     );
-    assert_eq!(recovered.status, 200, "{:#}", recovered.body);
-    assert_eq!(recovered.body["body"]["ticks"][0]["status"], "idle");
-    assert_eq!(recovered.body["body"]["ticks"][1]["status"], "complete");
+    assert_eq!(repolled.status, 200, "{:#}", repolled.body);
+    assert_eq!(repolled.body["body"]["ticks"][0]["status"], "idle");
+    assert_eq!(
+        repolled.body["body"]["ticks"][1]["reason"], "broker_reconciliation_failed",
+        "{:#}",
+        repolled.body
+    );
 
     let reconciliation = service
         .runtime()
@@ -2309,8 +2313,8 @@ fn active_activation_reconciles_a_legacy_receipt_without_operator_intervention()
         .get_json("execution_reconciliation", activation_id)
         .expect("read reconciliation")
         .expect("reconciliation state");
-    assert_eq!(reconciliation["state"], "clear");
-    assert_eq!(reconciliation["newEntriesPaused"], false);
+    assert_eq!(reconciliation["state"], "required");
+    assert_eq!(reconciliation["newEntriesPaused"], true);
     let run = service
         .runtime()
         .storage
@@ -2318,10 +2322,15 @@ fn active_activation_reconciles_a_legacy_receipt_without_operator_intervention()
         .expect("read run")
         .expect("execution run");
     assert_eq!(run["state"], "active");
-    assert_eq!(run["paperPositionMicros"], 170);
-    assert!(namespace_values(&service, "plugin_operation_receipts")
-        .iter()
-        .any(|receipt| receipt["schemaRef"] == "schema://broker/order-receipt@1"));
+    assert_eq!(run["paperPositionMicros"], 0);
+    let orders = orders_for_activation(&service, activation_id);
+    assert_eq!(orders.len(), 1, "{orders:#?}");
+    assert_eq!(orders[0]["status"], "submission_failed");
+    let receipts = namespace_values(&service, "plugin_operation_receipts")
+        .into_iter()
+        .filter(|receipt| receipt["schemaRef"] == "schema://broker/order-receipt@1")
+        .collect::<Vec<_>>();
+    assert_eq!(receipts.len(), 1, "{receipts:#?}");
 }
 
 #[test]

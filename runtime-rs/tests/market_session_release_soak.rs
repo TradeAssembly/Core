@@ -1137,7 +1137,12 @@ fn verify_final(dir: &Path, state: &SoakState) -> Result<Value, String> {
             return Err(format!("required_phase_count_invalid:{required}"));
         }
     }
-    let reopened = TradeAssemblyService::test_local(&state.database);
+    let fixture_db = dir.join("runtime.sqlite");
+    let metadata = fs::symlink_metadata(&fixture_db).map_err(|error| error.to_string())?;
+    if Path::new(&state.database) != fixture_db || !metadata.is_file() {
+        return Err("final_fixture_database_binding_mismatch".to_string());
+    }
+    let reopened = service(&state.database, Arc::new(AtomicU8::new(Fault::None as u8)));
     let activations = reopened
         .runtime()
         .storage

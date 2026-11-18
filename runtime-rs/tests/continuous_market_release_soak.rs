@@ -659,16 +659,34 @@ fn child_cycle(dir: &Path) -> Result<(), String> {
             json!({"responseStatus":response.status,"tickStatuses":tick_statuses(&response),"reconciliation":"clear"})
         }
         "market_data_down" => {
+            let before = namespace_values(&service, "plugin_operation_receipts")?;
             let response = scheduler_run(&service, &state.activation_id, "soak-data-down", 2);
             let ticks = response.body["body"]["ticks"]
                 .as_array()
                 .ok_or_else(|| "market_data_down_ticks_missing".to_string())?;
-            if response.status != 200
-                || !ticks
-                    .iter()
-                    .any(|tick| tick["reason"].as_str() == Some("tick_processing_failed"))
-            {
+            let reason = "market_data_plugin_invocation_failed";
+            let all_ticks_blocked = ticks.len() == 2 && ticks.iter().all(|tick| {
+                let checkpoint = &tick["checkpoint"];
+                tick["status"] == "blocked"
+                    && tick["reason"] == reason
+                    && tick["effectsApplied"] == false
+                    && tick["willRetryNextCycle"] == true
+                    && checkpoint["reason"] == reason
+                    && checkpoint["state"]["failClosed"]
+                        == json!({"reason":reason,"newEntriesPaused":true,"effectsApplied":false})
+            });
+            if response.status != 200 || !all_ticks_blocked {
                 return Err(format!("market_data_down_not_visible:{:#}", response.body));
+            }
+            let broker_receipts = |receipts: Vec<Value>| {
+                receipts
+                    .into_iter()
+                    .filter(|receipt| receipt["schemaRef"] == "schema://broker/order-receipt@1")
+                    .collect::<Vec<_>>()
+            };
+            let after = namespace_values(&service, "plugin_operation_receipts")?;
+            if broker_receipts(before) != broker_receipts(after) {
+                return Err("market_data_down_created_broker_effect".to_string());
             }
             json!({"responseStatus":response.status,"tickStatuses":tick_statuses(&response),"failure":"market_data_unavailable"})
         }

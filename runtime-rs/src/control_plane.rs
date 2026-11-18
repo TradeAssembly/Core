@@ -80,7 +80,8 @@ pub fn graphql_envelope(request: &Value) -> Result<ControlPlaneCommandEnvelope, 
     let command_name = graphql_command_name(&operation);
     let route_path = graphql_operation_route(&operation);
     let effective_payload = graphql_effective_payload(request, &operation);
-    let side_effect_class = if graphql_is_mutation(request) {
+    let side_effect_class = if operation == "CreateInstrumentScreen" || graphql_is_mutation(request)
+    {
         classify_side_effect("POST", route_path, &effective_payload)
     } else {
         "read".to_string()
@@ -1083,6 +1084,8 @@ fn graphql_command_name(operation: &str) -> String {
     match operation {
         "CreateStrategy" => "strategy.create".to_string(),
         "PreviewStrategyImport" => "strategy.import.preview".to_string(),
+        "CreateInstrumentScreen" => "strategy.instrument_screen.create".to_string(),
+        "InstrumentScreen" => "strategy.instrument_screen.get".to_string(),
         "CreateStrategyAiDraft" => "strategy.draft.patch.propose".to_string(),
         "SaveBuilderDraft" => "strategy.draft.save".to_string(),
         "SelectStrategySemanticNode" => "strategy.semantic.select".to_string(),
@@ -1212,6 +1215,8 @@ fn graphql_operation_route(operation: &str) -> &str {
     match operation {
         "CreateStrategy" => "/product/strategies/create",
         "PreviewStrategyImport" => "/product/strategies/preview-import",
+        "CreateInstrumentScreen" => crate::service::instrument_screens::CREATE_PATH,
+        "InstrumentScreen" => crate::service::instrument_screens::GET_PATH,
         "CreateStrategyAiDraft" => "/product/strategies/ai-draft",
         "SaveBuilderDraft" => "/product/strategies/save-draft",
         "SelectStrategySemanticNode" => "/product/strategies/semantic-selection",
@@ -1586,6 +1591,19 @@ fn command_group(command_name: &str) -> &str {
 }
 
 fn target_object(path: &str, body: &Value) -> Option<String> {
+    if path == crate::service::instrument_screens::CREATE_PATH {
+        return nested_value(body, "screen")
+            .and_then(|screen| screen.pointer("/scope/strategyId"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+    }
+    if path == crate::service::instrument_screens::GET_PATH {
+        return nested_value(body, "selectionId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+    }
     if path == "/dataset-projections" {
         return body
             .pointer("/projection/scope/strategyId")
@@ -2020,6 +2038,30 @@ mod tests {
         assert!(!serde_json::to_string(&envelope)
             .unwrap()
             .contains("SHOULD_NOT_LEAK"));
+    }
+
+    #[test]
+    fn instrument_screen_graphql_preserves_command_class_and_target() {
+        let create = graphql_envelope(&json!({
+            "operationName": "CreateInstrumentScreen",
+            "query": "mutation CreateInstrumentScreen { createInstrumentScreen }",
+            "variables": {
+                "screen": {"scope": {"strategyId": "strategy-screen"}},
+                "idempotencyKey": "screen-selection",
+            },
+        })).expect("screen create envelope");
+        assert_eq!(create.command_name, "strategy.instrument_screen.create");
+        assert_eq!(create.side_effect_class, "research");
+        assert_eq!(create.target_object.as_deref(), Some("strategy-screen"));
+
+        let read = graphql_envelope(&json!({
+            "operationName": "InstrumentScreen",
+            "query": "query InstrumentScreen { instrumentScreen }",
+            "variables": {"selectionId": "selection-screen"},
+        })).expect("screen read envelope");
+        assert_eq!(read.command_name, "strategy.instrument_screen.get");
+        assert_eq!(read.side_effect_class, "read");
+        assert_eq!(read.target_object.as_deref(), Some("selection-screen"));
     }
 
     #[test]

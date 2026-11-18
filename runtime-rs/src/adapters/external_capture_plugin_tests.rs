@@ -780,6 +780,27 @@ fn screen_process_fixture(case:&str) {
     if matches!(case,"selected_eval"|"selected_empty"|"session_eval"|"session_empty"|"session_partial"|"session_background"|"session_resume"|"session_process"|"session_remote"|"session_closed"|"session_missed") {exercise_selected_evaluation_fixture(&service,&selection,case);return;}
     let duplicate=service.handle_http("POST","/product/strategies/instrument-screens/create",body.clone());
     assert_eq!(duplicate.body["selection"],response.body["selection"]);assert_eq!(duplicate.body["instrumentSet"],response.body["instrumentSet"]);
+    let mut screen_variables = body.clone();
+    screen_variables["idempotencyKey"] = json!("screen-select-graphql");
+    let graphql_create = json!({
+        "operationName": "CreateInstrumentScreen",
+        "query": "mutation CreateInstrumentScreen { createInstrumentScreen }",
+        "variables": screen_variables,
+    });
+    let graphql_response = service.execute_graphql(graphql_create.clone());
+    let graphql_selection = &graphql_response["data"]["createInstrumentScreen"];
+    assert_eq!(graphql_selection["executionAuthorityGranted"], false, "{graphql_response}");
+    assert_eq!(graphql_selection["instrumentSet"]["members"], response.body["instrumentSet"]["members"]);
+    let graphql_get = json!({
+        "operationName": "InstrumentScreen",
+        "query": "query InstrumentScreen { instrumentScreen }",
+        "variables": {"selectionId": graphql_selection["selection"]["selectionId"]},
+    });
+    assert_eq!(service.execute_graphql(graphql_get.clone())["data"]["instrumentScreen"], *graphql_selection);
+    assert_eq!(
+        service.execute_graphql(graphql_create.clone())["data"]["createInstrumentScreen"],
+        *graphql_selection
+    );
     let mcp=service.call_mcp_tool("tradeassembly.strategy.instrument_screen.get",json!({"selectionId":selection.selection_id}));assert_eq!(mcp["structuredContent"]["instrumentSet"],response.body["instrumentSet"]);
     write_screen_interface_evidence(case,"get-mcp.json",&mcp);
 
@@ -798,6 +819,10 @@ fn screen_process_fixture(case:&str) {
     let expired_http=reopened.handle_http("POST","/product/strategies/instrument-screens/create",body.clone());
     assert_eq!(expired_http.body["error"]["code"],"instrument_screen_stale");
     let expired_mcp=reopened.call_mcp_tool("tradeassembly.strategy.instrument_screen.create",body.clone());assert_eq!(expired_mcp["isError"],true);
+    let expired_graphql = reopened.execute_graphql(graphql_create);
+    assert_eq!(expired_graphql["errors"][0]["message"], "instrument_screen_stale");
+    let expired_graphql_read = reopened.execute_graphql(graphql_get.clone());
+    assert_eq!(expired_graphql_read["errors"][0]["message"], "instrument_screen_not_available");
     write_screen_interface_evidence(case,"expired-http.json",&json!({"status":expired_http.status,"body":expired_http.body}));
     write_screen_interface_evidence(case,"expired-mcp.json",&expired_mcp);
     assert_eq!(reopened.runtime().storage.list_json("plugin_operation_receipts").unwrap().len(),operation_count);
@@ -807,6 +832,8 @@ fn screen_process_fixture(case:&str) {
     for instance in reopened.runtime().plugins.list_instances().unwrap() {alice.bind_owned_object("plugin_instance",instance["instanceRef"].as_str().unwrap()).unwrap();}
     let bob=reopened.for_authenticated_invocation("test","bob",None,None);
     assert_eq!(bob.call_mcp_tool("tradeassembly.strategy.instrument_screen.get",json!({"selectionId":selection.selection_id}))["isError"],true);
+    let foreign_read = bob.execute_graphql(graphql_get);
+    assert_eq!(foreign_read["errors"][0]["message"], "instrument_screen_not_available");
     let mut instance=reopened.runtime().plugins.get_instance(&calculator.plugin_ref).unwrap().unwrap();instance["enabled"]=json!(false);reopened.runtime().plugins.put_instance(&calculator.plugin_ref,instance,&ctx("screen-revoke")).unwrap();
     assert_ne!(reopened.handle_http("POST","/product/strategies/instrument-screens/create",body).status,200);
 

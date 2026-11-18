@@ -46,6 +46,10 @@ impl Query {
         schema_payload("strategyBuilder")
     }
 
+    async fn instrument_screen(&self, selection_id: String) -> Value {
+        schema_payload_with_request("instrumentScreen", json!({"selectionId": selection_id}))
+    }
+
     async fn strategy_contract_metadata(&self) -> Value {
         schema_payload("strategyContractMetadata")
     }
@@ -105,6 +109,12 @@ impl Query {
 
 #[Object]
 impl Mutation {
+    async fn create_instrument_screen(&self, screen: Value, idempotency_key: String) -> Value {
+        schema_payload_with_request(
+            "createInstrumentScreen",
+            json!({"screen": screen, "idempotencyKey": idempotency_key}),
+        )
+    }
     async fn noop(&self) -> bool {
         true
     }

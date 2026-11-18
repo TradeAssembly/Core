@@ -86,6 +86,8 @@ pub fn graphql_envelope(request: &Value) -> Result<ControlPlaneCommandEnvelope, 
             | "PrepareSessionSchedule"
             | "DenyEntitlementOverride"
             | "RevokeEntitlementOverride"
+            | "ControlManagedPosition"
+            | "PreviewManagedPositionReassignment"
     ) || graphql_is_mutation(request)
     {
         classify_side_effect("POST", route_path, &effective_payload)
@@ -419,6 +421,8 @@ fn http_command_name(method: &str, path: &str) -> String {
         ) => "strategy.position.inspect".into(),
         ("POST", "/product/strategies/positions/register") => "strategy.position.register".into(),
         ("POST", "/product/strategies/positions/advance") => "strategy.position.advance".into(),
+        ("POST", "/product/strategies/positions/control") => "execution.position_lifecycle.manage".into(),
+        ("POST", "/product/strategies/positions/reassignment-preview") => "strategy.data_collection.create".into(),
         ("POST", "/product/strategies/order-plans/prepare") => "strategy.order_plan.prepare".into(),
         ("POST", "/product/strategies/order-plans/reserve") => "strategy.order_plan.reserve".into(),
         ("POST", "/product/strategies/order-plans/release") => "strategy.order_plan.release".into(),
@@ -1131,6 +1135,8 @@ fn graphql_command_name(operation: &str) -> String {
         "ActivationReadiness" => "execution.activation.preflight".to_string(),
         "ActivateExecution" => "execution.activate".to_string(),
         "ControlStrategyExecution" => "execution.control".to_string(),
+        "ControlManagedPosition" => "execution.position_lifecycle.manage".into(),
+        "PreviewManagedPositionReassignment" => "strategy.data_collection.create".into(),
         "DeactivateStrategyExecution" => "execution.deactivate".to_string(),
         "ReconcileOrders" => "orders.reconcile".to_string(),
         "StoreCredentials" => "credential.store".to_string(),
@@ -1224,6 +1230,8 @@ fn graphql_command_name(operation: &str) -> String {
 
 fn graphql_operation_route(operation: &str) -> &str {
     match operation {
+        "ControlManagedPosition" => "/product/strategies/positions/control",
+        "PreviewManagedPositionReassignment" => "/product/strategies/positions/reassignment-preview",
         "CreateStrategy" => "/product/strategies/create",
         "PreviewStrategyImport" => "/product/strategies/preview-import",
         "CreateInstrumentScreen" => crate::service::instrument_screens::CREATE_PATH,
@@ -1419,6 +1427,12 @@ fn classify_side_effect(method: &str, path: &str, body: &Value) -> String {
     if path.starts_with("/entitlements/") {
         return "admin".to_string();
     }
+    if path == "/product/strategies/positions/control" {
+        return "write".to_string();
+    }
+    if path == "/product/strategies/positions/reassignment-preview" {
+        return "research".to_string();
+    }
     if path == "/product/strategies/positions/inspect"
         || path == "/product/strategies/provider-positions/inspect"
         || path == "/product/strategies/session-schedules/get"
@@ -1608,6 +1622,9 @@ fn command_group(command_name: &str) -> &str {
 }
 
 fn target_object(path: &str, body: &Value) -> Option<String> {
+    if matches!(path, "/product/strategies/positions/control" | "/product/strategies/positions/reassignment-preview") {
+        return nested_value(body, "control")?.get("positionId")?.as_str().map(str::to_string);
+    }
     if path == "/entitlements/overrides/deny" {
         return nested_value(body, "pluginInstanceRef")
             .and_then(Value::as_str)

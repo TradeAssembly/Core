@@ -1225,6 +1225,9 @@ impl TradeAssemblyService {
         if let Some(response) = order_plans::management::preflight(self, &normalized_path, &body) {
             return response;
         }
+        if let Some(response) = order_plans::management::ownership::preflight(self, &normalized_path, &body) {
+            return response;
+        }
         if let Some(response) = order_plans::preflight(self, &normalized_path, &body) {
             return response;
         }
@@ -1531,6 +1534,10 @@ impl TradeAssemblyService {
             ("POST", "/product/strategies/positions/inspect") => {
                 order_plans::management::remote::inspect_response(self, &body)
             }
+            ("POST", control @ (
+                order_plans::management::ownership::CONTROL
+                | order_plans::management::ownership::PREVIEW
+            )) => order_plans::management::ownership::response(self, control, body),
             (
                 "POST",
                 "/product/strategies/positions/register" | "/product/strategies/positions/advance",
@@ -2536,6 +2543,11 @@ impl TradeAssemblyService {
     ) -> Value {
         let op = graphql_operation_name(&request);
         let request = self.enrich_graphql_request(&request, &op);
+        if let Some(response) = graphql_control_route(&op).and_then(|path|
+            order_plans::management::ownership::preflight(self, path, &request["variables"]))
+        {
+            return json!({"errors": [{"message": graphql_error_code(&response.body)}]});
+        }
         let entitlement_refusal = match op.as_str() {
             "DenyEntitlementOverride" => providers::entitlement_preflight(
                 self,
@@ -3563,6 +3575,9 @@ impl TradeAssemblyService {
                     variables,
                 )
                 .body
+            }
+            "ControlManagedPosition" | "PreviewManagedPositionReassignment" => {
+                self.dispatch_http("POST", graphql_control_route(&op).unwrap_or_default(), variables).body
             }
             "ControlStrategyExecution" => {
                 self.dispatch_http(
@@ -5520,6 +5535,8 @@ pub const GRAPHQL_OPERATIONS: &[&str] = &[
     "SaveExecutionConfig",
     "ActivationReadiness",
     "ActivateExecution",
+    "ControlManagedPosition",
+    "PreviewManagedPositionReassignment",
     "ControlStrategyExecution",
     "DeactivateStrategyExecution",
     "UpdateProviderInstance",
@@ -5804,6 +5821,8 @@ type Mutation {
   activationReadiness(configId: String!): JSON!
   activateExecution(configId: String, strategyId: String, acknowledgementIds: [String!]): JSON!
   controlStrategyExecution(activationId: String!, action: String!, idempotencyKey: String): JSON!
+  controlManagedPosition(control: JSON!, idempotencyKey: String!): JSON!
+  previewManagedPositionReassignment(control: JSON!, idempotencyKey: String!): JSON!
   deactivateStrategyExecution(activationId: String!): JSON!
   schedulerRun(activationId: String, intervalSeconds: Int, maxCycles: Int): JSON!
 }
@@ -5901,6 +5920,8 @@ fn control_plane_needs_execution_context(path: &str) -> bool {
 
 fn graphql_control_route(operation: &str) -> Option<&'static str> {
     match operation {
+        "ControlManagedPosition" => Some(order_plans::management::ownership::CONTROL),
+        "PreviewManagedPositionReassignment" => Some(order_plans::management::ownership::PREVIEW),
         "InstrumentScreen" => Some(instrument_screens::GET_PATH),
         "CreateInstrumentScreen" => Some(instrument_screens::CREATE_PATH),
         "SessionSchedule" => Some(session_schedules::GET_PATH),
@@ -6676,6 +6697,8 @@ fn graphql_field(operation: &str) -> &'static str {
         "SaveExecutionConfig" => "saveExecutionConfig",
         "ActivationReadiness" => "activationReadiness",
         "ActivateExecution" => "activateExecution",
+        "ControlManagedPosition" => "controlManagedPosition",
+        "PreviewManagedPositionReassignment" => "previewManagedPositionReassignment",
         "ControlStrategyExecution" => "controlStrategyExecution",
         "DeactivateStrategyExecution" => "deactivateStrategyExecution",
         "UpdateProviderInstance" => "updateProviderInstance",

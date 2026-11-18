@@ -3177,6 +3177,10 @@ pub(crate) fn workspace(service: &TradeAssemblyService, strategy_id: &str, query
         "items": scoped_positions.clone(),
         "summary": {"openPositions": scoped_open_positions.len()},
     });
+    execution["managedPositions"] = match super::order_plans::management::ownership::list(service, selected_activation_id) {
+        Ok(items) => json!({"available": true, "items": items}),
+        Err(_) => json!({"available": false, "items": []}),
+    };
     execution["risk"] = scoped_risk.clone();
     execution["ledger"] = scoped_ledger.clone();
     execution["journal"] = json!({"rows": events.clone(), "totals": scoped_ledger["totals"]});

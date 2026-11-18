@@ -9,6 +9,7 @@ use rules::ExitRules;
 const POSITIONS: &str = "execution_managed_positions_v1";
 const TRIGGERS: &str = "execution_managed_exit_triggers_v1";
 const JOURNAL: &str = "execution_managed_position_journal_v1";
+pub(crate) mod ownership;
 pub const REGISTER: &str = "/product/strategies/positions/register";
 pub const ADVANCE: &str = "/product/strategies/positions/advance";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -57,6 +58,8 @@ struct Position {
     reservations: BTreeMap<String, Decimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provisional_closes: Option<BTreeMap<String, AppliedClose>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operator_control: Option<ownership::Record>,
     generation: u64,
     state_sha256: String,
 }
@@ -78,6 +81,8 @@ struct Trigger {
     high_water: Decimal,
     reason: rules::Trigger,
     known_at_ms: i64,
+    #[serde(default, skip_serializing_if = "ownership::is_initial_generation")]
+    ownership_generation: u64,
     trigger_sha256: String,
 }
 #[derive(Clone, Debug, Deserialize)]
@@ -93,6 +98,8 @@ pub struct AdvanceCommand {
     pub observation_only: Option<ReversalObservationMode>,
     pub execution_occurrence_id: String,
     pub position_id: String,
+    #[serde(default, skip_serializing_if = "ownership::is_initial_generation")]
+    pub expected_ownership_generation: u64,
     pub account_collection_id: String,
     pub metadata_collection_id: String,
     pub quote_collection_id: String,
@@ -534,6 +541,7 @@ pub fn register(
         last_quote_receipt: None,
         reservations: BTreeMap::new(),
         provisional_closes: None,
+        operator_control: None,
         generation: 0,
         state_sha256: String::new(),
     };
@@ -1176,6 +1184,7 @@ pub fn advance(
         return Err("managed_paper_required".into());
     }
     let (old, mut pos) = load(s, &c.position_id)?;
+    ownership::require_current(&pos, c.expected_ownership_generation)?;
     assert_provisional_close_evidence(s, &pos)?;
     let entry = read_owned(s, &pos.entry_plan_id)?;
     verify_entry(s, &entry, &pos)?;
@@ -1284,6 +1293,7 @@ pub fn advance(
             high_water: outcome.next_high_water,
             reason,
             known_at_ms: now,
+            ownership_generation: ownership::generation(&pos),
             trigger_sha256: String::new(),
         };
         trigger.trigger_sha256 = hash(&trigger)?;
@@ -1599,6 +1609,9 @@ pub(crate) fn snapshot(s: &TradeAssemblyService, p: &OrderPlan) -> Result<OrderP
 fn snapshot_in_round(s: &TradeAssemblyService, p: &OrderPlan) -> Result<OrderPlan, String> {
     let b = p.management.as_ref().ok_or("managed_close_required")?;
     let (_, pos) = load(s, &b.position_id)?;
+    if !ownership::strategy_controls(&pos) {
+        return Err("managed_position_unmanaged".into());
+    }
     assert_provisional_close_evidence(s, &pos)?;
     let entry = read_owned(s, &b.original_entry_plan_id)?;
     verify_entry(s, &entry, &pos)?;
@@ -1628,6 +1641,7 @@ fn snapshot_in_round(s: &TradeAssemblyService, p: &OrderPlan) -> Result<OrderPla
     check.trigger_sha256.clear();
     if t.trigger_sha256 != hash(&check)?
         || t.position_id != pos.position_id
+        || t.ownership_generation != ownership::generation(&pos)
         || t.policy_sha256 != b.exit_policy_sha256
         || p.entry_id != t.trigger_sha256
         || p.calculation_response_sha256 != t.trigger_sha256
@@ -2431,6 +2445,7 @@ pub(crate) fn preflight(
             let c: AdvanceCommand = serde_json::from_value(body["advance"].clone())
                 .map_err(|_| "managed_advance_invalid")?;
             let (_, p) = load(s, &c.position_id)?;
+            ownership::require_current(&p, c.expected_ownership_generation)?;
             read_owned(s, &p.entry_plan_id)?
         };
         let e = crate::control_plane::http_envelope("http", "POST", path, body)?;

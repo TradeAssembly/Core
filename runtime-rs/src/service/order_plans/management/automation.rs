@@ -141,7 +141,7 @@ impl Config {
         }
         Ok(())
     }
-    fn input(&self, role: &str, instrument: &str) -> Result<Value, String> {
+    pub(super) fn input(&self, role: &str, instrument: &str) -> Result<Value, String> {
         Ok(Value::Object(
             self.source_inputs
                 .get(role)
@@ -282,6 +282,8 @@ enum Kind {
 struct Work {
     kind: Kind,
     id: String,
+    #[serde(default, skip_serializing_if = "ownership::is_initial_generation")]
+    ownership_generation: u64,
     collections: BTreeMap<String, String>,
     submission: Option<Value>,
     reconciled: bool,
@@ -295,6 +297,7 @@ impl Work {
         Self {
             kind,
             id,
+            ownership_generation: 0,
             collections: BTreeMap::new(),
             submission: None,
             reconciled: false,
@@ -667,11 +670,9 @@ fn position_ids(
         }
         let (_, position) = load(s, &id)?;
         check_plan(&read_owned(s, &position.entry_plan_id)?, b, job)?;
-        if position
-            .quantity
-            .checked_subtract(position.closed_quantity)?
-            .positive()
-            || !position.reservations.is_empty()
+        if ownership::strategy_controls(&position)
+            && (position.quantity.checked_subtract(position.closed_quantity)?.positive()
+                || !position.reservations.is_empty())
         {
             ids.push(id);
         }
@@ -868,6 +869,7 @@ fn advance_child(
         ADVANCE,
         json!({"scope":plan.command.scope,"advance":{
         "executionOccurrenceId":occurrence,"positionId":position.position_id,
+        "expectedOwnershipGeneration":ownership::generation(position),
         "accountCollectionId":collections[0],"metadataCollectionId":collections[1],
         "quoteCollectionId":collections[2],"reversalSignalReceiptSha256":reversal_receipt}}),
         Action::Advance {},
@@ -1174,6 +1176,9 @@ fn next_child(
     if position.activation_id != b.activation {
         return Err("management_automation_position_binding_invalid".into());
     }
+    if ownership::require_current(&position, work.ownership_generation).is_err() {
+        return Ok(PlannedChild::Complete);
+    }
     let entry = read_owned(s, &position.entry_plan_id)?;
     check_plan(&entry, b, job)?;
     if !position.reservations.is_empty() {
@@ -1338,6 +1343,7 @@ fn next_child(
                 // cannot price an exit, reserve cash or submit an order.
                 return child(state, ADVANCE, json!({"scope":entry.command.scope,"advance":{
                     "executionOccurrenceId":occurrence,"positionId":position.position_id,
+                    "expectedOwnershipGeneration":ownership::generation(&position),
                     "accountCollectionId":"","metadataCollectionId":"","quoteCollectionId":"",
                     "reversalSignalReceiptSha256":receipt,"observationOnly":"reversal_false_only_v1"
                 }}), Action::Advance {}).map(PlannedChild::Child);
@@ -1655,9 +1661,12 @@ pub(crate) fn advance(
                 b.config.max_positions_per_round,
             );
             state.position_cursor = selected.last().cloned().or(state.position_cursor);
-            state
-                .work
-                .extend(selected.into_iter().map(|id| Work::new(Kind::Position, id)));
+            for id in selected {
+                let (_, position) = load(s, &id)?;
+                let mut work = Work::new(Kind::Position, id);
+                work.ownership_generation = ownership::generation(&position);
+                state.work.push(work);
+            }
             state.cursor = 0;
             state.round = state
                 .round
@@ -1669,6 +1678,15 @@ pub(crate) fn advance(
             }
             if state.work.is_empty() {
                 state.next_due_ms = now.saturating_add(b.config.cadence_ms);
+                save(s, &b, old, &mut state, None)?;
+                return Ok(summary(&state));
+            }
+        }
+        if let Some(work) = state.work.get(state.cursor).filter(|work| work.kind == Kind::Position) {
+            let (_, position) = load(s, &work.id)?;
+            if ownership::require_current(&position, work.ownership_generation).is_err() {
+                complete_work(&mut state);
+                state.next_due_ms = now;
                 save(s, &b, old, &mut state, None)?;
                 return Ok(summary(&state));
             }

@@ -38,6 +38,7 @@ mod dataset_projections;
 mod default_free_plugins;
 mod derivatives;
 mod execution;
+pub(crate) use execution::read_scheduler_handoff;
 mod external_agent_session;
 mod external_broker_evidence;
 mod fill_quality;

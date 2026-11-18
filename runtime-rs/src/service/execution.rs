@@ -38,6 +38,8 @@ const HEALTH_NS: &str = "execution_health";
 const STATE_NS: &str = "scheduler_state";
 const WORKER_OBSERVATIONS_NS: &str = "execution_worker_observations_v1";
 const WORKER_LATEST_NS: &str = "execution_worker_latest_v1";
+const SCHEDULER_HANDOFF_NS: &str = "execution_scheduler_handoff_v1";
+const SCHEDULER_HANDOFF_SCHEMA: &str = "tradeassembly.core.scheduler-observation/v1";
 const EXECUTION_TICK_QUEUE: &str = "execution-ticks";
 const EXECUTION_TICK_STREAM: &str = "execution-scheduler";
 const PLUGIN_OPERATION_RECEIPTS_NS: &str = "plugin_operation_receipts";
@@ -2904,6 +2906,13 @@ pub(crate) fn scheduler_run(service: &TradeAssemblyService, body: Value) -> Valu
     })
 }
 
+fn default_workspace_run(runs: &[Value]) -> Option<&Value> {
+    runs.iter()
+        .rev()
+        .find(|run| matches!(run["state"].as_str(), Some("active" | "paused")))
+        .or_else(|| runs.last())
+}
+
 pub(crate) fn workspace(service: &TradeAssemblyService, strategy_id: &str, query: &Value) -> Value {
     if let Err(response) = service.require_object("strategy", strategy_id) {
         return object_unavailable(response);
@@ -2921,11 +2930,7 @@ pub(crate) fn workspace(service: &TradeAssemblyService, strategy_id: &str, query
             .find(|run| run["activationId"].as_str() == Some(activation_id))
             .cloned()
     } else {
-        runs.iter()
-            .rev()
-            .find(|run| matches!(run["state"].as_str(), Some("active" | "paused")))
-            .cloned()
-            .or_else(|| runs.last().cloned())
+        default_workspace_run(&runs).cloned()
     };
     let activation_id = active
         .as_ref()
@@ -4714,6 +4719,8 @@ pub(crate) fn resume_local_scheduler_workers(service: &TradeAssemblyService) {
         .unwrap_or("worker-local-recovered")
         .to_string();
     let interval_seconds = state["intervalSeconds"].as_u64().unwrap_or(60).max(1);
+    // Overwrite a previous boot's capture before the recovered worker starts.
+    let _ = capture_scheduler_handoff(service, activation_id, None);
     start_local_scheduler_worker(
         service.clone(),
         activation_id.to_string(),
@@ -4869,7 +4876,126 @@ fn record_worker_observation(
     service
         .runtime()
         .record_side_effect("execution.worker.observed", value, &context)?;
-    Ok(())
+    capture_scheduler_handoff(service, activation_id, Some(&observation_id))
+}
+
+fn capture_scheduler_handoff(
+    service: &TradeAssemblyService,
+    activation_id: &str,
+    observation_id: Option<&str>,
+) -> Result<(), String> {
+    let Some(run) = get(service, RUNS_NS, &run_id_for_activation(activation_id)) else {
+        return Ok(());
+    };
+    let scheduler = scheduler_for_activation(service, activation_id);
+    let worker = &scheduler["workerObservation"];
+    let Some(status) = worker["status"].as_str() else {
+        return Ok(());
+    };
+    if let Some(id) = worker["observationId"].as_str() {
+        if Some(id) != observation_id
+            || worker["processBootId"].as_str() != Some(super::broker_onboarding::process_boot_id())
+        {
+            return Ok(());
+        }
+    }
+    let captured_at = service.runtime().clock.now_ms();
+    let worker = match status {
+        "observed" | "evaluating" | "stale" | "stopped" if worker["observationId"].is_string() => {
+            json!({
+                "observationId": worker["observationId"],
+                "observedAtMs": worker["observedAtMs"],
+                "expiresAtMs": worker["expiresAtMs"],
+                "evaluationLeaseExpiresAtMs": if status == "evaluating" {
+                    worker["evaluationLease"]["expiresAtMs"].clone()
+                } else {
+                    Value::Null
+                },
+            })
+        }
+        _ => Value::Null,
+    };
+    let value = json!({
+        "schemaVersion": SCHEDULER_HANDOFF_SCHEMA,
+        "strategyId": run["strategyId"],
+        "activationId": activation_id,
+        "capturedAtMs": captured_at,
+        "workerStatus": status,
+        "worker": worker,
+        "nextDueAtMs": scheduler["nextEvaluationAt"],
+        "checkpointId": run["checkpointId"],
+    });
+    let context = SideEffectContext::new(
+        AuthorityContext::local_cli(),
+        IdempotencyKey::new(format!("scheduler-handoff:{activation_id}:{captured_at}"))?,
+    );
+    service
+        .runtime()
+        .storage
+        .put_json(SCHEDULER_HANDOFF_NS, activation_id, value, &context)
+}
+
+/// Export the owner-process capture without evaluating or extending its liveness
+/// from the short-lived CLI process. The terminal and exclusion facts are
+/// projected from the current durable run even when the owner worker is gone.
+pub(crate) fn read_scheduler_handoff(
+    service: &TradeAssemblyService,
+    strategy_id: &str,
+) -> Result<Value, String> {
+    if service.invocation_owner().is_none() {
+        return Err("scheduler_observation_owner_required".into());
+    }
+    service
+        .require_object("strategy", strategy_id)
+        .map_err(|_| "object_not_available".to_string())?;
+    let runs = sorted_execution_runs(service, Some(strategy_id));
+    let run = default_workspace_run(&runs).ok_or("scheduler_activation_unavailable")?;
+    let activation_id = run["activationId"]
+        .as_str()
+        .ok_or("scheduler_activation_unavailable")?;
+    service
+        .require_object("execution_activation", activation_id)
+        .map_err(|_| "object_not_available".to_string())?;
+    let scheduler = scheduler_status(service);
+    let selected = scheduler["activationId"].as_str() == Some(activation_id)
+        || scheduler["activation_id"].as_str() == Some(activation_id);
+    let status = if external_agent(run) {
+        "not_applicable"
+    } else if matches!(
+        run["state"].as_str(),
+        Some("stopped" | "failed" | "emergency_stopped")
+    ) || (selected && scheduler["running"] == false)
+    {
+        "stopped"
+    } else {
+        let latest = get(service, WORKER_LATEST_NS, activation_id);
+        if selected {
+            if let Some(capture) =
+                get(service, SCHEDULER_HANDOFF_NS, activation_id).filter(|capture| {
+                    capture["strategyId"] == strategy_id
+                        && capture["activationId"] == activation_id
+                        && capture["checkpointId"] == run["checkpointId"]
+                        && (!capture["worker"].is_object()
+                            || latest.as_ref().is_some_and(|latest| {
+                                latest["observationId"] == capture["worker"]["observationId"]
+                            }))
+                })
+            {
+                return Ok(capture);
+            }
+        }
+        "unavailable"
+    };
+    Ok(json!({
+        "schemaVersion": SCHEDULER_HANDOFF_SCHEMA,
+        "strategyId": strategy_id,
+        "activationId": activation_id,
+        "capturedAtMs": service.runtime().clock.now_ms(),
+        "workerStatus": status,
+        "worker": null,
+        "nextDueAtMs": null,
+        "checkpointId": if status == "not_applicable" { Value::Null } else { run["checkpointId"].clone() },
+    }))
 }
 
 fn worker_for_activation(

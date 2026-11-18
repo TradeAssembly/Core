@@ -77,6 +77,11 @@ pub enum Command {
         #[arg(long)]
         strategy_id: String,
     },
+    /// Read bounded scheduler evidence from the selected local strategy.
+    SchedulerObservation {
+        #[arg(long)]
+        strategy_id: String,
+    },
     Journal {
         #[command(subcommand)]
         command: JournalCommand,
@@ -2133,6 +2138,10 @@ fn execute_command_with_agent(
             crate::service::public_workspace::result_summary(service, &strategy_id)
                 .unwrap_or_else(|code| json!({"ok":false,"error":{"code":code}}))
         }
+        Command::SchedulerObservation { strategy_id } => {
+            crate::service::read_scheduler_handoff(service, &strategy_id)
+                .unwrap_or_else(|code| json!({"ok":false,"error":{"code":code}}))
+        }
         Command::Strategy { command } => match command {
             StrategyCommand::List => {
                 service
@@ -3788,6 +3797,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Journal { .. } => "journal",
         Command::Workspace { .. } => "workspace",
         Command::ResultSummary { .. } => "result-summary",
+        Command::SchedulerObservation { .. } => "scheduler-observation",
         Command::Providers { .. } => "providers",
         Command::Credentials { .. } => "credentials",
         Command::Account { .. } => "account",

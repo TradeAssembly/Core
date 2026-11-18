@@ -39,6 +39,7 @@
       "id": "core.results",
       "version": "1.0.0",
       "capabilities": [
+        "owner-process-scheduler-observation",
         "strategy-summary",
         "completeness"
       ]

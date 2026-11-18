@@ -69,6 +69,75 @@ fn activate_with_orchestrator(
     activated.body["body"].clone()
 }
 
+fn scheduler_handoff(service: &TradeAssemblyService) -> Value {
+    execute_command(
+        service,
+        Cli::try_parse_from([
+            "tradeassembly",
+            "scheduler-observation",
+            "--strategy-id",
+            "strat_local_btc_demo",
+        ])
+        .unwrap()
+        .command,
+    )
+}
+
+#[test]
+fn scheduler_handoff_retains_owner_capture_and_tracks_terminal_and_external_activation() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = TradeAssemblyService::test_local(temp.path().join("handoff.db").to_string_lossy());
+    let owner = base.for_authenticated_invocation("test", "handoff-owner", None, None);
+    let other = base.for_authenticated_invocation("test", "other-owner", None, None);
+    let started = activate(&owner, "handoff-owner");
+    assert_eq!(started["status"], "active");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let capture = loop {
+        let capture = scheduler_handoff(&owner);
+        if capture["workerStatus"] == "observed" {
+            break capture;
+        }
+        assert!(std::time::Instant::now() < deadline, "{capture}");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    assert_eq!(
+        capture["schemaVersion"],
+        "tradeassembly.core.scheduler-observation/v1"
+    );
+    assert_eq!(capture["activationId"], started["activationId"]);
+    assert!(capture["nextDueAtMs"].is_i64());
+    let observation_id = capture["worker"]["observationId"].as_str().unwrap();
+    assert!(observation_id.len() <= 160, "{observation_id}");
+    assert!(capture["worker"]["processBootId"].is_null());
+    assert_eq!(scheduler_handoff(&owner), capture);
+    assert_eq!(
+        scheduler_handoff(&base)["error"]["code"],
+        "scheduler_observation_owner_required"
+    );
+    assert_eq!(
+        scheduler_handoff(&other)["error"]["code"],
+        "object_not_available"
+    );
+
+    owner.handle_http(
+        "POST",
+        "/product/strategy-execution-activations/deactivate",
+        json!({"activationId":started["activationId"]}),
+    );
+    let stopped = scheduler_handoff(&owner);
+    assert_eq!(stopped["workerStatus"], "stopped");
+    assert!(stopped["worker"].is_null());
+    assert!(stopped["nextDueAtMs"].is_null());
+
+    let external = activate_with_orchestrator(&owner, "handoff-external", "external_agent");
+    let excluded = scheduler_handoff(&owner);
+    assert_eq!(excluded["activationId"], external["activationId"]);
+    assert_eq!(excluded["workerStatus"], "not_applicable");
+    assert!(excluded["worker"].is_null());
+    assert!(excluded["nextDueAtMs"].is_null());
+    assert!(excluded["checkpointId"].is_null());
+}
+
 #[test]
 fn authenticated_external_session_attaches_to_real_activation_and_rejects_other_owner() {
     let temp = tempfile::tempdir().unwrap();

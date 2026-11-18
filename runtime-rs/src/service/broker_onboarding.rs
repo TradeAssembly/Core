@@ -1020,6 +1020,7 @@ mod tests {
             package_validation_round: false,
             graph_metadata: None,
             background_worker_job: None,
+            automatic_execution_worker: true,
         })
     }
 

@@ -189,11 +189,30 @@ pub(crate) fn publish_studio_surface(service: &TradeAssemblyService, body: Value
         Ok(descriptor) => descriptor,
         Err(code) => return sightline_route_error(code),
     };
-    let surface_id = studio_surface_id(&descriptor);
+    let window_id = match body.get("windowId") {
+        None => None,
+        Some(Value::String(id))
+            if id.len() == 32
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')) =>
+        {
+            Some(id)
+        }
+        _ => return sightline_route_error("sightline_window_id_invalid"),
+    };
+    let route_surface_id = studio_surface_id(&descriptor);
+    let surface_id = if let Some(id) = window_id {
+        let identity = hash_value(&json!([route_surface_id, id]));
+        let suffix = &identity.trim_start_matches("sha256:")[..32];
+        format!("surface_{}_window_{suffix}", descriptor.kind.id())
+    } else {
+        route_surface_id
+    };
     let active_object = studio_object_ref(&descriptor);
     let root_node_id = format!("{}.root", surface_id);
     let snapshot_id = format!("snap_{surface_id}");
-    let surface = require_contract(sightline_contracts::conform_surface(&json!({
+    let mut surface_fields = json!({
         "surface_id": surface_id,
         "surfaceId": surface_id,
         "room_id": ROOM_ID,
@@ -221,7 +240,12 @@ pub(crate) fn publish_studio_surface(service: &TradeAssemblyService, body: Value
         "followMode": "independent",
         "last_seen_at": LOCAL_TIMESTAMP,
         "lastSeenAt": LOCAL_TIMESTAMP,
-    })));
+    });
+    if let Some(id) = window_id {
+        surface_fields["window_id"] = json!(id);
+        surface_fields["windowId"] = json!(id);
+    }
+    let surface = require_contract(sightline_contracts::conform_surface(&surface_fields));
     let nodes = studio_surface_nodes(service, &descriptor, &surface_id);
     let snapshot = studio_context_snapshot(&surface, &descriptor, &nodes);
     let content_hash = hash_value(&json!({
@@ -2647,6 +2671,52 @@ mod tests {
         assert_eq!(first["body"]["changed"], true);
         assert_eq!(second["body"]["changed"], false);
         assert_eq!(list_values(&service, EVENTS_NS).len(), event_count);
+    }
+
+    #[test]
+    fn studio_same_route_windows_publish_distinct_idempotent_navigation_targets() {
+        let service = test_service("window_navigation_scope");
+        let route = "/app/strategies/strat_local_btc_demo/builder";
+        let left_window = "1".repeat(32);
+        let right_window = "2".repeat(32);
+        let publish = |window: &str| {
+            publish_studio_surface(&service, json!({"route": route, "windowId": window}))
+        };
+        let left = publish(&left_window);
+        let right = publish(&right_window);
+        assert_eq!(left["ok"], true, "{left}");
+        assert_eq!(right["ok"], true, "{right}");
+        let left_surface = &left["body"]["surface"];
+        let right_surface = &right["body"]["surface"];
+        assert_ne!(left_surface["surfaceId"], right_surface["surfaceId"]);
+        assert_eq!(left_surface["windowId"], left_window);
+        assert_eq!(right_surface["windowId"], right_window);
+        let replay = publish(&left_window);
+        assert_eq!(
+            replay["body"]["surface"]["surfaceId"],
+            left_surface["surfaceId"]
+        );
+        assert_eq!(replay["body"]["changed"], false);
+        assert_eq!(publish("invalid")["ok"], false);
+        let legacy = publish_studio_surface(&service, json!({"route": route}));
+        assert_eq!(
+            legacy["body"]["surface"]["surfaceId"],
+            "surface_strategy_editor_strat_local_btc_demo"
+        );
+
+        let command = request_navigation(
+            &service,
+            json!({
+                "surfaceId": left_surface["surfaceId"],
+                "route": "/app/strategies/strat_local_btc_demo/research?view=backtest",
+                "idempotencyKey": "window:test:targeted-navigation",
+            }),
+        );
+        assert_eq!(command["ok"], true, "{command}");
+        assert_eq!(
+            command["body"]["command"]["target"]["surface_id"],
+            left_surface["surfaceId"]
+        );
     }
 
     #[test]

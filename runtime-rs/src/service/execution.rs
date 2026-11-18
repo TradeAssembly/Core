@@ -2844,6 +2844,7 @@ pub(crate) fn scheduler_run(service: &TradeAssemblyService, body: Value) -> Valu
             &worker_id,
             claim_now_ms,
             lease_ms,
+            interval_seconds,
         ) {
             Ok(claimed) => claimed,
             Err(error) => return scheduler_failure("claim_failed", error),
@@ -5135,12 +5136,20 @@ fn schedule_execution_tick(
     })
 }
 
+fn next_execution_due(previous_due_at_ms: i64, interval_seconds: u64) -> i64 {
+    let interval_ms = i64::try_from(interval_seconds)
+        .unwrap_or(i64::MAX / 1_000)
+        .saturating_mul(1_000);
+    previous_due_at_ms.saturating_add(interval_ms)
+}
+
 fn claim_execution_ticks(
     service: &TradeAssemblyService,
     target_activation: Option<&str>,
     worker_id: &str,
     now_ms: i64,
     lease_ms: i64,
+    interval_seconds: u64,
 ) -> Result<Vec<ScheduledWork>, String> {
     if let Some(activation_id) = target_activation {
         let Some(run) = get(service, RUNS_NS, &run_id_for_activation(activation_id)) else {
@@ -5151,16 +5160,21 @@ fn claim_execution_ticks(
         }
         let completed_cycle = run["cycle"].as_u64().unwrap_or(0);
         let cycle = completed_cycle + 1;
-        schedule_execution_tick(service, activation_id, cycle, now_ms)?;
-        return service
-            .runtime()
-            .scheduler
-            .claim_key(
-                &execution_schedule_key(activation_id, cycle),
-                worker_id,
-                now_ms,
-                lease_ms,
-            )
+        let key = execution_schedule_key(activation_id, cycle);
+        let scheduler = &service.runtime().scheduler;
+        if scheduler.observe(&key)?.is_none() {
+            let due_at_ms = if completed_cycle == 0 {
+                now_ms
+            } else {
+                let previous = scheduler
+                    .observe(&execution_schedule_key(activation_id, completed_cycle))?
+                    .ok_or("previous_execution_occurrence_unavailable")?;
+                next_execution_due(previous.due_at_ms, interval_seconds)
+            };
+            schedule_execution_tick(service, activation_id, cycle, due_at_ms)?;
+        }
+        return scheduler
+            .claim_key(&key, worker_id, now_ms, lease_ms)
             .map(|work| work.into_iter().collect());
     }
     service
@@ -5404,14 +5418,11 @@ fn finalize_scheduled_tick(
     )?;
 
     let next_cycle = cycle + 1;
-    let interval_ms = i64::try_from(interval_seconds)
-        .unwrap_or(i64::MAX / 1_000)
-        .saturating_mul(1_000);
     schedule_execution_tick(
         service,
         activation_id,
         next_cycle,
-        work.due_at_ms.saturating_add(interval_ms),
+        next_execution_due(work.due_at_ms, interval_seconds),
     )?;
     let mut state = scheduler_status(service);
     if state["activationId"].as_str() == Some(activation_id)

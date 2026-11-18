@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -134,11 +135,15 @@ fn durable_robustness_run_executes_real_backtest_evidence_and_survives_restart()
         assert_eq!(exported.status, 200, "{exported:#?}");
         assert_eq!(exported.body["format"], format);
         assert_eq!(exported.body["resultHash"], completed.body["resultHash"]);
-        assert!(exported.body["artifact"]["sha256"]
+        let content = exported.body["content"]
             .as_str()
-            .is_some_and(
-                |value| value.len() == 64 && value.chars().all(|ch| ch.is_ascii_hexdigit())
-            ));
+            .expect("downloadable export bytes");
+        assert!(!content.is_empty());
+        assert_eq!(exported.body["artifact"]["sizeBytes"], content.len());
+        assert_eq!(
+            exported.body["artifact"]["sha256"],
+            format!("{:x}", Sha256::digest(content.as_bytes()))
+        );
         assert!(exported.body["artifact"]["artifactRef"]
             .as_str()
             .is_some_and(|value| value.starts_with("sha256/")));
@@ -181,6 +186,14 @@ fn durable_robustness_run_executes_real_backtest_evidence_and_survives_restart()
     assert_eq!(
         graphql_export["data"]["exportRobustnessRun"]["resultHash"],
         completed.body["resultHash"]
+    );
+    let graphql_download = &graphql_export["data"]["exportRobustnessRun"];
+    let content = graphql_download["content"]
+        .as_str()
+        .expect("GraphQL export bytes");
+    assert_eq!(
+        graphql_download["artifact"]["sha256"],
+        format!("{:x}", Sha256::digest(content.as_bytes()))
     );
     let replayed_process = reopened.handle_http(
         "POST",

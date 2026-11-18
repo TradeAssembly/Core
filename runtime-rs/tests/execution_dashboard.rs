@@ -1342,6 +1342,65 @@ fn external_plugin_cancel_and_liquidate_fail_closed_with_affected_refs() {
 }
 
 #[test]
+fn activation_only_manual_override_cannot_claim_item_handoff() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("item-handoff.db");
+    let db = db.to_str().unwrap();
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(db);
+    let activation = activate(&service, "manual-handoff");
+    let activation_id = activation["activationId"].as_str().expect("activation");
+    put(
+        &service,
+        "execution_orders",
+        "handoff-order",
+        json!({
+            "id": "handoff-order", "activation_id": activation_id, "status": "submitted",
+            "brokerExecution": "local-simulated",
+        }),
+    );
+    put(
+        &service,
+        "positions",
+        "handoff-position",
+        json!({
+            "id": "handoff-position", "activation_id": activation_id, "status": "open",
+        }),
+    );
+    let runtime = service.runtime();
+    let store = runtime.storage.as_ref();
+    let controls_before = store.list_json("execution_controls").unwrap();
+    let orders_before = store.list_json("execution_orders").unwrap();
+    let positions_before = store.list_json("positions").unwrap();
+    let request = json!({
+        "activationId": activation_id,
+        "action": "manual_override",
+        "idempotencyKey": "controls-durable-item-required",
+    });
+    let control_path = "/product/strategy-execution-activations/control";
+    let response = service.handle_http("POST", control_path, request.clone());
+    let outcome = &response.body["body"]["outcome"];
+    assert_eq!(outcome["status"], "rejected", "{:#}", response.body);
+    assert_eq!(
+        outcome["failureReason"],
+        "execution_item_handoff_unavailable"
+    );
+    assert_eq!(outcome["affected"]["orderRefs"], json!([]));
+    assert_eq!(outcome["affected"]["positionRefs"], json!([]));
+    assert_eq!(outcome["affected"]["generatedOrderRefs"], json!([]));
+    assert_eq!(
+        store.list_json("execution_controls").unwrap(),
+        controls_before
+    );
+    assert_eq!(store.list_json("execution_orders").unwrap(), orders_before);
+    assert_eq!(store.list_json("positions").unwrap(), positions_before);
+    let restart = TradeAssemblyService::test_local_with_explicit_execution_driver(db);
+    let replay = restart.handle_http("POST", control_path, request);
+    assert_eq!(replay.body["duplicate"], true, "{:#}", replay.body);
+    assert_eq!(replay.body["body"]["outcome"], *outcome);
+    assert_eq!(namespace_count(&restart, "execution_control_outcomes"), 1);
+}
+
+#[test]
 fn stop_and_emergency_stop_do_not_silently_cancel_or_liquidate() {
     let db = test_db("stop-semantics");
     let _ = std::fs::remove_file(&db);

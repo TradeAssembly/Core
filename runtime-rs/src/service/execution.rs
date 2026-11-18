@@ -2191,7 +2191,16 @@ pub(crate) fn control(service: &TradeAssemblyService, body: Value) -> Value {
         "stop_after_flat" => ("armed", "runtime_control"),
         "cancel_orders" => ("completed", "order_control"),
         "liquidate" => ("completed", "position_control"),
-        "manual_override" => ("requested", "manual_control"),
+        "manual_override" => {
+            return rejected_control_outcome(
+                service,
+                &body,
+                Some(&activation_id),
+                Some(action),
+                requested_at_ms,
+                "execution_item_handoff_unavailable",
+            )
+        }
         "emergency_stop" => ("engaged", "emergency_control"),
         "stop" => ("stopped", "runtime_control"),
         "pause_entries" => ("paused", "runtime_control"),
@@ -5815,7 +5824,7 @@ fn controls_default(activation_id: &str) -> Value {
         "stop": "available",
         "cancelOrders": "available",
         "liquidate": "available",
-        "manualOverride": "available",
+        "manualOverride": "unavailable",
         "emergencyStop": "available",
         "lastControl": null,
     })
@@ -5828,7 +5837,6 @@ fn action_key(action: &str) -> &'static str {
         "stop" => "stop",
         "cancel_orders" => "cancelOrders",
         "liquidate" => "liquidate",
-        "manual_override" => "manualOverride",
         "emergency_stop" => "emergencyStop",
         _ => "pauseEntries",
     }

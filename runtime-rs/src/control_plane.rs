@@ -82,7 +82,10 @@ pub fn graphql_envelope(request: &Value) -> Result<ControlPlaneCommandEnvelope, 
     let effective_payload = graphql_effective_payload(request, &operation);
     let side_effect_class = if matches!(
         operation.as_str(),
-        "CreateInstrumentScreen" | "PrepareSessionSchedule"
+        "CreateInstrumentScreen"
+            | "PrepareSessionSchedule"
+            | "DenyEntitlementOverride"
+            | "RevokeEntitlementOverride"
     ) || graphql_is_mutation(request)
     {
         classify_side_effect("POST", route_path, &effective_payload)
@@ -615,7 +618,9 @@ fn http_command_name(method: &str, path: &str) -> String {
         ("POST", "/product/strategies/ai-draft") => "strategy.draft.patch.propose".to_string(),
         ("PUT", "/providers/policy") => "provider.policy.update".to_string(),
         ("POST", "/entitlements/grant") => "entitlement.grant".to_string(),
-        ("POST", "/entitlements/deny") => "entitlement.deny".to_string(),
+        ("POST", "/entitlements/deny" | "/entitlements/overrides/deny") => {
+            "entitlement.deny".to_string()
+        }
         ("DELETE", path) if path.starts_with("/entitlements/") => "entitlement.revoke".to_string(),
         ("POST", "/plugins/manifests") => "plugin.manifest.install".to_string(),
         ("POST", "/plugins/packages") => "plugin.package.install".to_string(),
@@ -1144,6 +1149,7 @@ fn graphql_command_name(operation: &str) -> String {
         "DisconnectPluginOAuth" => "credential.revoke".to_string(),
         "RevokePluginCredentials" => "credential.revoke".to_string(),
         "RefreshPluginHealth" => "plugin.instance.health.refresh".to_string(),
+        "DenyEntitlementOverride" => "entitlement.deny".to_string(),
         "RevokeEntitlementOverride" => "entitlement.revoke".to_string(),
         "RunBacktest" => "backtest.run.execute".to_string(),
         "CancelBacktest" | "RetryBacktest" | "ProcessBacktest" => {
@@ -1259,6 +1265,7 @@ fn graphql_operation_route(operation: &str) -> &str {
         "DisconnectPluginOAuth" => "/plugins/oauth/disconnect",
         "RevokePluginCredentials" => "/plugins/instances/{instance_ref}/credentials",
         "RefreshPluginHealth" => "/plugins/instances/{instance_ref}/health:refresh",
+        "DenyEntitlementOverride" => "/entitlements/overrides/deny",
         "RevokeEntitlementOverride" => "/entitlements/{grant_id}",
         "SightlineSessionState" => "/product/sightline/session-state",
         "PublishSightlineStrategyEditorSurface" => "/product/sightline/strategy-editor/publish",
@@ -1408,6 +1415,9 @@ fn mcp_is_read(name: &str) -> bool {
 fn classify_side_effect(method: &str, path: &str, body: &Value) -> String {
     if is_read_http_route(method, path) {
         return "read".to_string();
+    }
+    if path.starts_with("/entitlements/") {
+        return "admin".to_string();
     }
     if path == "/product/strategies/positions/inspect"
         || path == "/product/strategies/provider-positions/inspect"
@@ -1598,6 +1608,22 @@ fn command_group(command_name: &str) -> &str {
 }
 
 fn target_object(path: &str, body: &Value) -> Option<String> {
+    if path == "/entitlements/overrides/deny" {
+        return nested_value(body, "pluginInstanceRef")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+    }
+    if let Some(grant_id) = path.strip_prefix("/entitlements/") {
+        return match grant_id {
+            "{grant_id}" => nested_value(body, "grantId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
+            "deny" | "grant" => None,
+            value => Some(value.to_string()),
+        };
+    }
     if path == crate::service::session_schedules::PREPARE_PATH {
         return nested_value(body, "schedule")
             .and_then(|schedule| schedule.pointer("/scope/strategyId"))
@@ -2082,6 +2108,34 @@ mod tests {
         assert_eq!(read.command_name, "strategy.instrument_screen.get");
         assert_eq!(read.side_effect_class, "read");
         assert_eq!(read.target_object.as_deref(), Some("selection-screen"));
+    }
+
+    #[test]
+    fn scoped_entitlement_commands_remain_admin_and_keep_the_target() {
+        for (operation, target, variables, command) in [
+            (
+                "DenyEntitlementOverride",
+                "local-data",
+                json!({"pluginInstanceRef": "local-data", "capability": "marketdata.bars"}),
+                "entitlement.deny",
+            ),
+            (
+                "RevokeEntitlementOverride",
+                "grant:owned-deny",
+                json!({"grantId": "grant:owned-deny"}),
+                "entitlement.revoke",
+            ),
+        ] {
+            let request = json!({
+                "operationName": operation,
+                "query": format!("query {operation} {{ __typename }}"),
+                "variables": variables,
+            });
+            let envelope = graphql_envelope(&request).unwrap();
+            assert_eq!(envelope.command_name, command);
+            assert_eq!(envelope.side_effect_class, "admin");
+            assert_eq!(envelope.target_object.as_deref(), Some(target));
+        }
     }
 
     #[test]

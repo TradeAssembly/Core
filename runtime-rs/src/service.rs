@@ -1209,6 +1209,11 @@ impl TradeAssemblyService {
         {
             return response;
         }
+        if let Some(refusal) =
+            providers::entitlement_preflight(self, &normalized_method, &normalized_path, &body)
+        {
+            return ServiceResponse::ok(refusal);
+        }
         if let Some(response) =
             backtest::preflight(self, &normalized_method, &normalized_path, &body)
         {
@@ -1788,9 +1793,12 @@ impl TradeAssemblyService {
             ("POST", "/entitlements/deny") => {
                 ServiceResponse::ok(providers::deny_entitlement(self, body))
             }
+            ("POST", providers::SCOPED_DENY_PATH) => {
+                ServiceResponse::ok(providers::deny_instance_entitlement(self, body))
+            }
             ("GET", "/entitlements") => ServiceResponse::ok(providers::list_entitlements(self)),
             ("DELETE", path) if path.starts_with("/entitlements/") => {
-                ServiceResponse::ok(providers::revoke_entitlement(self, path_id(path)))
+                ServiceResponse::ok(providers::revoke_entitlement(self, path_id(path), &body))
             }
             ("POST", "/entitlements/grant") => {
                 ServiceResponse::ok(providers::grant_entitlement(self, body))
@@ -2528,6 +2536,27 @@ impl TradeAssemblyService {
     ) -> Value {
         let op = graphql_operation_name(&request);
         let request = self.enrich_graphql_request(&request, &op);
+        let entitlement_refusal = match op.as_str() {
+            "DenyEntitlementOverride" => providers::entitlement_preflight(
+                self,
+                "POST",
+                providers::SCOPED_DENY_PATH,
+                &request["variables"],
+            ),
+            "RevokeEntitlementOverride" => providers::entitlement_preflight(
+                self,
+                "DELETE",
+                &format!(
+                    "/entitlements/{}",
+                    request["variables"]["grantId"].as_str().unwrap_or_default()
+                ),
+                &request["variables"],
+            ),
+            _ => None,
+        };
+        if let Some(refusal) = entitlement_refusal {
+            return json!({"data": {graphql_field(&op): refusal}});
+        }
         if let Some(path) = graphql_object_authorization_route(&op) {
             let variables = request
                 .get("variables")
@@ -2954,6 +2983,10 @@ impl TradeAssemblyService {
                     variables,
                 )
                 .body
+            }
+            "DenyEntitlementOverride" => {
+                self.dispatch_http("POST", providers::SCOPED_DENY_PATH, variables)
+                    .body
             }
             "RevokeEntitlementOverride" => {
                 self.dispatch_http(
@@ -5418,6 +5451,7 @@ pub const GRAPHQL_OPERATIONS: &[&str] = &[
     "DisconnectPluginOAuth",
     "RevokePluginCredentials",
     "RefreshPluginHealth",
+    "DenyEntitlementOverride",
     "RevokeEntitlementOverride",
     "CreateStrategy",
     "CreateStrategyAiDraft",
@@ -5697,6 +5731,7 @@ type Mutation {
   disconnectPluginOAuth(instanceRef: String!, idempotencyKey: String): JSON!
   revokePluginCredentials(instanceRef: String!, idempotencyKey: String): JSON!
   refreshPluginHealth(instanceRef: String!, idempotencyKey: String): JSON!
+  denyEntitlementOverride(pluginInstanceRef: String!, capability: String!, expiresAt: String): JSON!
   revokeEntitlementOverride(grantId: String!): JSON!
   createStrategy(mode: String!, templateId: String, name: String): JSON!
   createStrategyAiDraft(strategyId: String, brief: String!, market: String, horizon: String): JSON!
@@ -5887,7 +5922,8 @@ fn graphql_control_route(operation: &str) -> Option<&'static str> {
         "DisconnectPluginOAuth" => Some("/plugins/oauth/disconnect"),
         "RevokePluginCredentials" => Some("/plugins/instances/{instance_ref}/credentials"),
         "RefreshPluginHealth" => Some("/plugins/instances/{instance_ref}/health:refresh"),
-        "RevokeEntitlementOverride" => Some("/entitlements/{grant_id}"),
+        "DenyEntitlementOverride" => Some(providers::SCOPED_DENY_PATH),
+        "RevokeEntitlementOverride" => Some(providers::REVOKE_OVERRIDE_ROUTE),
         "PublishStrategy" => Some("/product/strategies/publish"),
         "SightlineSessionState" => Some("/product/sightline/session-state"),
         "PublishSightlineStrategyEditorSurface" => {
@@ -6573,6 +6609,7 @@ fn graphql_field(operation: &str) -> &'static str {
         "DisconnectPluginOAuth" => "disconnectPluginOAuth",
         "RevokePluginCredentials" => "revokePluginCredentials",
         "RefreshPluginHealth" => "refreshPluginHealth",
+        "DenyEntitlementOverride" => "denyEntitlementOverride",
         "RevokeEntitlementOverride" => "revokeEntitlementOverride",
         "CreateStrategy" => "createStrategy",
         "CreateStrategyAiDraft" => "createStrategyAiDraft",

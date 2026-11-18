@@ -251,6 +251,7 @@ const HTTP_ROUTE_REGISTRY: &[&str] = &[
     "POST /demo/reset",
     "POST /demo/reset-btc",
     "POST /entitlements/deny",
+    "POST /entitlements/overrides/deny",
     "POST /entitlements/grant",
     "POST /execution/fill-quality",
     "POST /execution/lifecycle-calendar",

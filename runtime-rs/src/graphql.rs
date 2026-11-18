@@ -102,6 +102,10 @@ impl Query {
         schema_payload("pluginsProviders")
     }
 
+    async fn entitlements(&self) -> Value {
+        schema_payload("entitlements")
+    }
+
     async fn admin_plugin_manifest_registry(&self) -> Value {
         schema_payload("adminPluginManifestRegistry")
     }
@@ -184,6 +188,26 @@ impl Mutation {
 
     async fn refresh_plugin_health(&self) -> Value {
         schema_payload("refreshPluginHealth")
+    }
+
+    async fn deny_entitlement_override(
+        &self,
+        plugin_instance_ref: String,
+        capability: String,
+        expires_at: Option<String>,
+    ) -> Value {
+        schema_payload_with_request(
+            "denyEntitlementOverride",
+            json!({
+                "pluginInstanceRef": plugin_instance_ref,
+                "capability": capability,
+                "expiresAt": expires_at,
+            }),
+        )
+    }
+
+    async fn revoke_entitlement_override(&self, grant_id: String) -> Value {
+        schema_payload_with_request("revokeEntitlementOverride", json!({"grantId": grant_id}))
     }
 
     async fn create_strategy(&self) -> Value {

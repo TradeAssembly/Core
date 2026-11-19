@@ -760,6 +760,12 @@ impl TradeAssemblyService {
             .collect()
     }
 
+    fn retain_command_response(envelope: &control_plane::ControlPlaneCommandEnvelope) -> bool {
+        // These reads always reproject consent. The command receipt records
+        // the audit status without retaining a copy of selected context.
+        !matches!(envelope.command_name.as_str(), "sightline.context.get" | "sightline.session.get")
+    }
+
     fn complete_prepared_command_with_body(
         &self,
         envelope: &Option<control_plane::ControlPlaneCommandEnvelope>,
@@ -772,7 +778,7 @@ impl TradeAssemblyService {
                 self.runtime.finance_authority.as_ref(),
                 envelope,
                 status,
-                body,
+                body.filter(|_| Self::retain_command_response(envelope)),
             )?;
         }
         Ok(())
@@ -1300,6 +1306,11 @@ impl TradeAssemblyService {
         if normalized_method == "POST" && normalized_path == "/execution/recover-original" {
             return self.dispatch_http(method, path, body);
         }
+        if normalized_method == "POST" && normalized_path == sightline::REVOKE_SELECTION_PATH {
+            if let Some(code) = sightline::revoke_selection_refusal(self, &body) {
+                return ServiceResponse::forbidden(code);
+            }
+        }
         let body = self.enrich_control_plane_body(&normalized_path, body);
         let envelope = match control_plane::http_envelope(source_interface, method, path, &body) {
             Ok(envelope) => inherit_trusted_correlation(envelope, &body),
@@ -1390,7 +1401,7 @@ impl TradeAssemblyService {
                 self.runtime.finance_authority.as_ref(),
                 &envelope,
                 response.status,
-                Some(response.body.clone()),
+                Self::retain_command_response(&envelope).then(|| response.body.clone()),
             )
         })
         .is_err()
@@ -1724,6 +1735,9 @@ impl TradeAssemblyService {
             }
             ("POST", "/product/sightline/presence/update") => {
                 ServiceResponse::ok(sightline::update_presence(self, body))
+            }
+            ("POST", sightline::REVOKE_SELECTION_PATH) => {
+                ServiceResponse::ok(sightline::revoke_selection(self, body))
             }
             ("POST", "/product/sightline/navigation/request") => {
                 ServiceResponse::ok(sightline::request_navigation(self, body))
@@ -2543,6 +2557,11 @@ impl TradeAssemblyService {
     ) -> Value {
         let op = graphql_operation_name(&request);
         let request = self.enrich_graphql_request(&request, &op);
+        if op == "RevokeSightlineSelection" {
+            if let Some(code) = sightline::revoke_selection_refusal(self, &request["variables"]) {
+                return json!({"errors": [{"message": code}]});
+            }
+        }
         if let Some(response) = graphql_control_route(&op).and_then(|path|
             order_plans::management::ownership::preflight(self, path, &request["variables"]))
         {
@@ -3094,6 +3113,9 @@ impl TradeAssemblyService {
             "SightlineGetContext" => {
                 self.dispatch_http("POST", "/product/sightline/context/get", variables)
                     .body
+            }
+            "RevokeSightlineSelection" => {
+                self.dispatch_http("POST", sightline::REVOKE_SELECTION_PATH, variables).body
             }
             "ConnectSightlineAgent" => {
                 self.dispatch_http("POST", "/product/sightline/agents/connect", variables)
@@ -5484,6 +5506,7 @@ pub const GRAPHQL_OPERATIONS: &[&str] = &[
     "ShareSightlineSelection",
     "SightlineGetContext",
     "ConnectSightlineAgent",
+    "RevokeSightlineSelection",
     "SightlineUpdatePresence",
     "SightlineCreateProposal",
     "SightlineRequestApproval",
@@ -5762,7 +5785,8 @@ type Mutation {
   publishSightlineStrategyEditorSurface(strategyId: String!, route: String): JSON!
   publishSightlineStudioSurface(route: String!): JSON!
   setSightlineSelection(strategyId: String, surfaceId: String, nodeId: String, nodeRef: String, shared: Boolean, actor: JSON): JSON!
-  shareSightlineSelection(strategyId: String!, selectionId: String, actor: JSON): JSON!
+  shareSightlineSelection(strategyId: String, selectionId: String, surfaceId: String, expectedRevocationId: String, idempotencyKey: String, actor: JSON): JSON!
+  revokeSightlineSelection(surfaceId: String!, selectionId: String!, idempotencyKey: String): JSON!
   connectSightlineAgent(strategyId: String, agentId: String, displayName: String, capabilities: JSON): JSON!
   sightlineUpdatePresence(strategyId: String, actor: JSON, state: String): JSON!
   sightlineCreateProposal(strategyId: String!, selectionId: String, summary: String, purpose: String, patch: JSON!, actor: JSON, sightlineRefs: JSON): JSON!
@@ -5955,6 +5979,7 @@ fn graphql_control_route(operation: &str) -> Option<&'static str> {
         "ShareSightlineSelection" => Some("/product/sightline/selections/share"),
         "SightlineGetContext" => Some("/product/sightline/context/get"),
         "ConnectSightlineAgent" => Some("/product/sightline/agents/connect"),
+        "RevokeSightlineSelection" => Some(sightline::REVOKE_SELECTION_PATH),
         "SightlineUpdatePresence" => Some("/product/sightline/presence/update"),
         "SightlineCreateProposal" => Some("/product/sightline/proposals/create"),
         "SightlineRequestApproval" => Some("/product/sightline/approvals/request"),
@@ -6646,6 +6671,7 @@ fn graphql_field(operation: &str) -> &'static str {
         "ShareSightlineSelection" => "shareSightlineSelection",
         "SightlineGetContext" => "sightlineGetContext",
         "ConnectSightlineAgent" => "connectSightlineAgent",
+        "RevokeSightlineSelection" => "revokeSightlineSelection",
         "SightlineUpdatePresence" => "sightlineUpdatePresence",
         "SightlineCreateProposal" => "sightlineCreateProposal",
         "SightlineRequestApproval" => "sightlineRequestApproval",

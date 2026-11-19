@@ -190,6 +190,22 @@ impl Mutation {
         schema_payload("refreshPluginHealth")
     }
 
+    async fn revoke_sightline_selection(
+        &self,
+        surface_id: String,
+        selection_id: String,
+        idempotency_key: Option<String>,
+    ) -> Value {
+        schema_payload_with_request(
+            "revokeSightlineSelection",
+            json!({
+                "surfaceId": surface_id,
+                "selectionId": selection_id,
+                "idempotencyKey": idempotency_key,
+            }),
+        )
+    }
+
     async fn deny_entitlement_override(
         &self,
         plugin_instance_ref: String,

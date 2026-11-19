@@ -845,6 +845,7 @@ pub fn authority_definition(
         | "sightline.studio_surface.publish"
         | "sightline.selection.set"
         | "sightline.selection.share"
+        | "sightline.selection.revoke"
         | "sightline.agent.connect"
         | "sightline.presence.update"
         | "sightline.navigation.request"

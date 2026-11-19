@@ -88,6 +88,7 @@ pub fn graphql_envelope(request: &Value) -> Result<ControlPlaneCommandEnvelope, 
             | "RevokeEntitlementOverride"
             | "ControlManagedPosition"
             | "PreviewManagedPositionReassignment"
+            | "RevokeSightlineSelection"
     ) || graphql_is_mutation(request)
     {
         classify_side_effect("POST", route_path, &effective_payload)
@@ -398,6 +399,7 @@ fn http_command_name(method: &str, path: &str) -> String {
         ("POST", "/product/sightline/selections/share") => "sightline.selection.share".to_string(),
         ("POST", "/product/sightline/context/get") => "sightline.context.get".to_string(),
         ("POST", "/product/sightline/agents/connect") => "sightline.agent.connect".to_string(),
+        ("POST", "/product/sightline/selections/revoke") => "sightline.selection.revoke".into(),
         ("POST", "/product/sightline/presence/update") => "sightline.presence.update".to_string(),
         ("POST", "/product/sightline/navigation/request") => {
             "sightline.navigation.request".to_string()
@@ -1116,6 +1118,7 @@ fn graphql_command_name(operation: &str) -> String {
         "ShareSightlineSelection" => "sightline.selection.share".to_string(),
         "SightlineGetContext" => "sightline.context.get".to_string(),
         "ConnectSightlineAgent" => "sightline.agent.connect".to_string(),
+        "RevokeSightlineSelection" => "sightline.selection.revoke".into(),
         "SightlineUpdatePresence" => "sightline.presence.update".to_string(),
         "SightlineCreateProposal" => "sightline.proposal.create".to_string(),
         "SightlineRequestApproval" => "sightline.approval.request".to_string(),
@@ -1282,6 +1285,7 @@ fn graphql_operation_route(operation: &str) -> &str {
         "ShareSightlineSelection" => "/product/sightline/selections/share",
         "SightlineGetContext" => "/product/sightline/context/get",
         "ConnectSightlineAgent" => "/product/sightline/agents/connect",
+        "RevokeSightlineSelection" => "/product/sightline/selections/revoke",
         "SightlineUpdatePresence" => "/product/sightline/presence/update",
         "SightlineCreateProposal" => "/product/sightline/proposals/create",
         "SightlineRequestApproval" => "/product/sightline/approvals/request",
@@ -1622,6 +1626,11 @@ fn command_group(command_name: &str) -> &str {
 }
 
 fn target_object(path: &str, body: &Value) -> Option<String> {
+    if path == "/product/sightline/selections/revoke" {
+        return nested_value(body, "selectionId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    }
     if matches!(path, "/product/strategies/positions/control" | "/product/strategies/positions/reassignment-preview") {
         return nested_value(body, "control")?.get("positionId")?.as_str().map(str::to_string);
     }

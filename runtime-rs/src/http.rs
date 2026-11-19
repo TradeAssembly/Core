@@ -316,6 +316,7 @@ const HTTP_ROUTE_REGISTRY: &[&str] = &[
     "POST /product/sightline/presence/update",
     "POST /product/sightline/proposals/create",
     "POST /product/sightline/selections/set",
+    "POST /product/sightline/selections/revoke",
     "POST /product/sightline/selections/share",
     "POST /product/sightline/strategy-editor/publish",
     "POST /product/sightline/studio-surface/publish",

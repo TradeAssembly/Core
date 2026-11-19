@@ -195,6 +195,30 @@ async fn loopback_and_claimed_local_owner_do_not_authorize_studio_graphql() {
 }
 
 #[tokio::test]
+async fn data_collection_routes_require_authenticated_studio_transport() {
+    let (base, owner) = spawn_authenticated_api().await;
+    let anonymous = reqwest::Client::new();
+    for (action, expected_error) in [
+        ("create", "data_collection_command_invalid"),
+        ("get", "data_collection_id_required"),
+    ] {
+        let url = format!("{base}/product/strategies/data-collections/{action}");
+        let denied = anonymous.post(&url).json(&json!({})).send().await.unwrap();
+        assert_eq!(denied.status().as_u16(), 401);
+        let denied: Value = denied.json().await.unwrap();
+        assert_eq!(
+            denied["error"]["code"],
+            "studio_transport_authentication_required"
+        );
+
+        let invalid = owner.post(&url).json(&json!({})).send().await.unwrap();
+        assert_eq!(invalid.status().as_u16(), 400);
+        let invalid: Value = invalid.json().await.unwrap();
+        assert_eq!(invalid["error"]["code"], expected_error);
+    }
+}
+
+#[tokio::test]
 async fn documented_http_routes_are_served_by_rust_axum_api() {
     let (base_url, client) = spawn_authenticated_api().await;
 

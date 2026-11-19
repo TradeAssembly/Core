@@ -3307,26 +3307,40 @@ pub(crate) fn run_center(service: &TradeAssemblyService) -> Value {
         .cloned()
         .collect::<Vec<_>>();
     let audit = dashboard_audit_reference();
-    let scheduler = scheduler_status(service);
-    let scheduler_visible = scheduler["activationId"]
-        .as_str()
-        .or_else(|| scheduler["activation_id"].as_str())
-        .is_none_or(|activation_id| {
-            service
-                .require_object("execution_activation", activation_id)
-                .is_ok()
-        });
-    let scheduler = if scheduler_visible {
-        scheduler
-    } else {
-        json!({"running": false, "state": "idle"})
+    let owner_scoped = service.invocation_owner().is_some();
+    let scheduler = run_center_scheduler(service, owner_scoped);
+    let visible_activation = |value: &Value| {
+        string_field(value, &["activationId", "activation_id"])
+            .is_some_and(|id| service.object_is_visible("execution_activation", &id))
     };
-    let audit = if service.invocation_owner().is_some() {
+    let (positions, open_risk) = if owner_scoped {
+        let positions = positions::stored(service)
+            .into_iter()
+            .filter(visible_activation)
+            .collect::<Vec<_>>();
+        let reservations = risk::reservations(service)
+            .into_iter()
+            .filter(visible_activation)
+            .collect::<Vec<_>>();
+        (positions, risk::reservation_status(reservations))
+    } else {
+        (positions::list(service), risk::status(service))
+    };
+    let events = service.filter_visible_values(
+        "execution_event",
+        list_namespace(service, EVENTS_NS),
+        &["id", "eventId", "event_id"],
+    );
+    let completed_ticks = events
+        .iter()
+        .filter(|event| event["eventType"] == "execution.tick.completed")
+        .count();
+    let audit = if owner_scoped {
         json!({"receipts": []})
     } else {
         audit
     };
-    let workspace = if service.invocation_owner().is_some() {
+    let workspace = if owner_scoped {
         json!({
             "workspace": {"id": "local", "name": "Local Workspace", "mode": "local"},
             "strategies": service.strategies(),
@@ -3342,20 +3356,46 @@ pub(crate) fn run_center(service: &TradeAssemblyService) -> Value {
         "readyNext": service.strategies(),
         "activationMatrix": activation_matrix(service),
         "receipts": audit["receipts"].clone(),
-        "events": service.filter_visible_values(
-            "execution_event",
-            list_namespace(service, EVENTS_NS),
-            &["id", "eventId", "event_id"],
-        ),
-        "openRisk": risk::status(service),
-        "positions": positions::list(service),
-        "failureStates": failure_states(service),
+        "events": events,
+        "openRisk": open_risk,
+        "positions": positions,
+        "failureStates": failure_states(&open_risk),
         "execution": {
-            "journal": {"totals": ledger_totals(service)},
-            "replay": {"deterministic": true, "counts": {"execution.tick.completed": count_events(service, "execution.tick.completed")}},
+            "journal": {"totals": ledger_totals(&positions)},
+            "replay": {"deterministic": true, "counts": {"execution.tick.completed": completed_ticks}},
         },
         "apfAudit": audit,
     })
+}
+
+fn run_center_scheduler(service: &TradeAssemblyService, owner_scoped: bool) -> Value {
+    let scheduler = scheduler_status(service);
+    if !owner_scoped {
+        return scheduler;
+    }
+    let activation = string_field(&scheduler, &["activationId", "activation_id"]);
+    let tick = &scheduler["lastTick"];
+    let tick_activation = string_field(tick, &["activationId", "activation_id"]);
+    let run_id = string_field(&scheduler, &["last_run_id", "lastRunId"]);
+    let tick_run = string_field(tick, &["executionRunId", "execution_run_id"]);
+    let visible = activation
+        .iter()
+        .chain(tick_activation.iter())
+        .all(|id| service.object_is_visible("execution_activation", id))
+        && run_id
+            .iter()
+            .chain(tick_run.iter())
+            .all(|id| service.object_is_visible("execution_run", id));
+    if visible
+        && (activation.is_some()
+            || tick_activation.is_some()
+            || run_id.is_some()
+            || tick_run.is_some())
+    {
+        scheduler
+    } else {
+        json!({"running": false, "state": "idle"})
+    }
 }
 
 pub(crate) fn paper_runner_activation_snapshot(
@@ -6779,8 +6819,7 @@ fn execution_analytics_from_evidence(
     })
 }
 
-fn ledger_totals(service: &TradeAssemblyService) -> Value {
-    let positions = positions::list(service);
+fn ledger_totals(positions: &[Value]) -> Value {
     let open_positions = positions
         .iter()
         .filter(|position| position["status"] == "open")
@@ -6824,7 +6863,12 @@ fn approval_panel(run: &Value) -> Value {
 }
 
 fn activation_matrix(service: &TradeAssemblyService) -> Vec<Value> {
-    list_namespace(service, CONFIGS_NS)
+    service
+        .filter_visible_values(
+            "execution_config",
+            list_namespace(service, CONFIGS_NS),
+            &["id", "configId", "config_id"],
+        )
         .into_iter()
         .map(|config| {
             let activation_id = latest_activation_id(service).unwrap_or_else(|| "none".to_string());
@@ -6846,8 +6890,8 @@ fn latest_activation_id(service: &TradeAssemblyService) -> Option<String> {
         .and_then(|run| run["activationId"].as_str().map(str::to_string))
 }
 
-fn failure_states(service: &TradeAssemblyService) -> Value {
-    let mismatch = risk::status(service)["activeCount"].as_u64().unwrap_or(0) > 10;
+fn failure_states(open_risk: &Value) -> Value {
+    let mismatch = open_risk["activeCount"].as_u64().unwrap_or(0) > 10;
     json!({
         "reconciliation": {
             "status": if mismatch { "paused" } else { "clear" },
@@ -6970,13 +7014,6 @@ fn object_unavailable(response: ServiceResponse) -> Value {
 
 fn object_scope_unavailable() -> Value {
     ServiceResponse::object_unavailable().body
-}
-
-fn count_events(service: &TradeAssemblyService, event_type: &str) -> usize {
-    list_namespace(service, EVENTS_NS)
-        .into_iter()
-        .filter(|event| event["eventType"].as_str() == Some(event_type))
-        .count()
 }
 
 fn get(service: &TradeAssemblyService, namespace: &str, key: &str) -> Option<Value> {

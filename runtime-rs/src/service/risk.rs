@@ -59,7 +59,10 @@ pub(crate) fn reservations(service: &TradeAssemblyService) -> Vec<Value> {
 }
 
 pub(crate) fn status(service: &TradeAssemblyService) -> Value {
-    let reservations = reservations(service);
+    reservation_status(reservations(service))
+}
+
+pub(crate) fn reservation_status(reservations: Vec<Value>) -> Value {
     json!({
         "activeCount": reservations.len(),
         "activeNotional": if reservations.is_empty() { 0.0 } else { 8.6 },

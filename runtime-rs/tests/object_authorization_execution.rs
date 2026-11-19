@@ -19,7 +19,7 @@ fn service_pair() -> (
         .into_temp_path()
         .keep()
         .expect("keep database");
-    let base = TradeAssemblyService::test_local(db.to_string_lossy());
+    let base = TradeAssemblyService::test_local_with_explicit_execution_driver(db.to_string_lossy());
     let alice = base.for_authenticated_invocation(
         "https://issuer-a.example",
         "alice",
@@ -189,9 +189,61 @@ fn execution_evidence_journal_and_export_refs_do_not_cross_principals() {
     assert!(owner.body["execution"]["evidence"]["exports"].is_array());
     assert!(owner.body["journal"].is_object());
 
+    let context = SideEffectContext::new(
+        AuthorityContext::local_cli(),
+        IdempotencyKey::new("object-scope:run-center-fixture").expect("idempotency key"),
+    );
+    for (namespace, key, value) in [
+        (
+            "scheduler_state",
+            "current",
+            json!({
+                "running": true,
+                "state": "running",
+                "lastTick": {"activationId": activation_id, "status": "completed"},
+            }),
+        ),
+        (
+            "risk_reservations",
+            "owner-order",
+            json!({"id": "owner-reservation", "activation_id": activation_id, "status": "reserved"}),
+        ),
+        (
+            "positions",
+            "owner-position",
+            json!({"id": "owner-position", "activation_id": activation_id, "status": "open"}),
+        ),
+    ] {
+        alice
+            .runtime()
+            .storage
+            .put_json(namespace, key, value, &context)
+            .expect("store owner evidence");
+    }
+    let owner_center = alice.handle_http("POST", "/product/run-center", json!({}));
+    assert_eq!(
+        owner_center.body["scheduler"]["lastTick"]["activationId"],
+        activation_id
+    );
+    assert_eq!(owner_center.body["openRisk"]["activeCount"], 1);
+    assert_eq!(owner_center.body["positions"][0]["id"], "owner-position");
+    assert_eq!(
+        owner_center.body["execution"]["journal"]["totals"]["openTrades"],
+        1
+    );
+
     let foreign_center = bob.handle_http("POST", "/product/run-center", json!({}));
+    assert_eq!(foreign_center.body["scheduler"]["state"], "idle");
+    assert_eq!(foreign_center.body["openRisk"]["activeCount"], 0);
+    assert_eq!(foreign_center.body["positions"], json!([]));
+    assert_eq!(foreign_center.body["activationMatrix"], json!([]));
+    assert_eq!(
+        foreign_center.body["execution"]["journal"]["totals"]["openTrades"],
+        0
+    );
     let rendered_center = serde_json::to_string(&foreign_center.body).expect("serialize center");
     assert!(!rendered_center.contains(&activation_id));
+    assert!(!rendered_center.contains(&config_id));
     assert!(!rendered_center.contains("tradeassembly://execution/"));
 
     let foreign_control = bob.handle_http(

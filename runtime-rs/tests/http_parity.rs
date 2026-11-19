@@ -241,12 +241,13 @@ async fn documented_http_routes_are_served_by_rust_axum_api() {
             "{route} fell through route_not_found: {body:#}"
         );
         let expected_domain_not_found = status.as_u16() == 404;
-        let expected_authority_gate = status.as_u16() == 403
-            && matches!(
-                route,
-                "POST /product/sightline/selections/set"
-                    | "POST /product/sightline/selections/share"
-            );
+        let expected_authority_error = match route {
+            "POST /product/sightline/selections/set"
+            | "POST /product/sightline/selections/share" => Some("sightline_user_authority_required"),
+            "POST /product/sightline/selections/revoke" => Some("sightline_surface_required"),
+            _ => None,
+        }
+        .filter(|_| status.as_u16() == 403);
         if route == "POST /graphql" {
             assert_eq!(
                 status.as_u16(),
@@ -326,12 +327,12 @@ async fn documented_http_routes_are_served_by_rust_axum_api() {
             status.is_success()
                 || status.as_u16() == 400
                 || expected_domain_not_found
-                || expected_authority_gate,
+                || expected_authority_error.is_some(),
             "{route} returned unexpected status {status}: {body:#}"
         );
-        if expected_authority_gate {
+        if let Some(expected_error) = expected_authority_error {
             assert_eq!(
-                body["error"]["code"], "sightline_user_authority_required",
+                body["error"]["code"], expected_error,
                 "{route} must fail closed with the explicit trusted-principal error"
             );
         }

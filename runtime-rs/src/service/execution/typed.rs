@@ -208,6 +208,19 @@ pub(super) fn save(s: &TradeAssemblyService, body: &Value) -> Value {
         }
         let mut config = build(s, &c)?;
         super::bind_research_selection(s, body, &mut config)?;
+        let config = if config.get("researchSelection").is_some() {
+            // Binding is inherited before durable writes, as for every config.
+            s.bind_inherited_object(
+                "execution_config",
+                text(&config, "configId")?,
+                "strategy",
+                &c.scope.strategy_id,
+            )
+            .map_err(|_| "typed_execution_not_available")?;
+            super::persist_research_config(s, body, config)?
+        } else {
+            config
+        };
         let id = text(&config, "configId")?;
         s.bind_inherited_object("execution_config", id, "strategy", &c.scope.strategy_id)
             .map_err(|_| "typed_execution_not_available")?;

@@ -1008,6 +1008,36 @@ fn comparison_http_surface_exposes_durable_artifact_and_exports_after_restart() 
             .unwrap()["researchSelection"],
         selection
     );
+    let retried = restarted.handle_http(
+        "POST",
+        "/product/strategy-execution-configs/save",
+        setup.clone(),
+    );
+    assert_eq!(
+        retried.body["body"]["item"], saved.body["body"]["item"],
+        "retry must recover the stored configuration"
+    );
+    let mut stripped = setup.clone();
+    stripped
+        .as_object_mut()
+        .unwrap()
+        .remove("researchSelection");
+    stripped["configId"] = json!(config_id);
+    let refused =
+        restarted.handle_http("POST", "/product/strategy-execution-configs/save", stripped);
+    assert_eq!(
+        refused.body["body"]["error"]["code"],
+        "research_config_conflict"
+    );
+    assert_eq!(
+        restarted
+            .runtime()
+            .storage
+            .get_json("execution_configs", config_id)
+            .unwrap()
+            .unwrap()["researchSelection"],
+        selection
+    );
     let mut wrong_version = setup;
     wrong_version["versionId"] = json!("version-2");
     let refused = restarted.handle_http(

@@ -1199,19 +1199,77 @@ pub(crate) fn save_config(service: &TradeAssemblyService, body: Value) -> Value 
     {
         return object_scope_unavailable();
     }
-    persist(
-        service,
-        CONFIGS_NS,
-        &config_id,
-        config.clone(),
-        "execution.config.saved",
-    );
+    if config.get("researchSelection").is_some() {
+        config = match persist_research_config(service, &body, config) {
+            Ok(config) => config,
+            Err(code) => return json!({"status":"blocked","error":{"code":code}}),
+        };
+    } else {
+        // Research configuration identities cannot be repurposed by a legacy
+        // caller that omits the provenance field.
+        if get(service, CONFIGS_NS, &config_id)
+            .is_some_and(|stored| stored.get("researchSelection").is_some())
+        {
+            return json!({"status":"blocked","error":{"code":"research_config_conflict"}});
+        }
+        persist(
+            service,
+            CONFIGS_NS,
+            &config_id,
+            config.clone(),
+            "execution.config.saved",
+        );
+    }
     json!({
         "configId": config_id,
         "id": config_id,
         "item": config,
         "readiness": readiness_for_config(service, &config),
     })
+}
+
+fn persist_research_config(
+    service: &TradeAssemblyService,
+    body: &Value,
+    config: Value,
+) -> Result<Value, String> {
+    let id = config["configId"]
+        .as_str()
+        .ok_or("execution_config_id_missing")?;
+    let context = control_side_effect_context(body, "research-config");
+    match service
+        .runtime()
+        .storage
+        .put_json_if_absent(CONFIGS_NS, id, config.clone(), &context)?
+    {
+        ImmutablePutOutcome::Created => {
+            let _ = service.runtime().record_side_effect(
+                "execution.config.saved",
+                config.clone(),
+                &context,
+            );
+            Ok(config)
+        }
+        ImmutablePutOutcome::AlreadyPresent => {
+            let stored = service
+                .runtime()
+                .storage
+                .get_json(CONFIGS_NS, id)?
+                .ok_or("research_config_unavailable")?;
+            let mut comparable = stored.clone();
+            let mut expected = config;
+            if let Some(object) = comparable.as_object_mut() {
+                object.remove("savedAtMs");
+            }
+            if let Some(object) = expected.as_object_mut() {
+                object.remove("savedAtMs");
+            }
+            if comparable != expected {
+                return Err("research_config_conflict".into());
+            }
+            Ok(stored)
+        }
+    }
 }
 
 /// Re-resolve the selected evidence at save time; client-provided metadata is
@@ -1222,6 +1280,12 @@ fn bind_research_selection(
     config: &mut Value,
 ) -> Result<(), String> {
     let Some(selection) = body.get("researchSelection") else {
+        if config["configId"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("cfg_research_"))
+        {
+            return Err("research_config_conflict".into());
+        }
         return Ok(());
     };
     let verified = super::research::paper_selection(service, selection)?;
@@ -1232,18 +1296,17 @@ fn bind_research_selection(
     {
         return Err("research_execution_binding_mismatch".into());
     }
-    let base_id = config["configId"]
-        .as_str()
-        .ok_or("execution_config_id_missing")?;
-    let suffix = format!("_research_{}", short_hash(&hash_value(&verified)));
-    let id = if base_id.ends_with(&suffix) {
-        base_id.to_string()
-    } else {
-        format!("{base_id}{suffix}")
-    };
+    config["researchSelection"] = verified;
+    let mut identity = config.clone();
+    let fields = identity.as_object_mut().ok_or("execution_config_invalid")?;
+    fields.remove("id");
+    fields.remove("configId");
+    let id = format!(
+        "cfg_research_{}",
+        hash_value(&identity).trim_start_matches("sha256:")
+    );
     config["configId"] = json!(id);
     config["id"] = json!(id);
-    config["researchSelection"] = verified;
     Ok(())
 }
 

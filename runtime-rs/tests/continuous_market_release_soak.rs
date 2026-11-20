@@ -416,12 +416,32 @@ fn storage_context(key: &str) -> SideEffectContext {
 }
 
 fn service(db: &str, fault: Arc<AtomicU8>) -> TradeAssemblyService {
-    let mut runtime = tradeassembly_runtime::adapters::local::test_runtime(db.to_string());
-    runtime.plugin_operations = Arc::new(SoakPluginOperations {
-        delegate: LocalPluginOperations::new(Arc::clone(&runtime.storage)),
-        fault,
+    // Each phase owns the explicit scheduler driver. Do not cancel production
+    // occurrences just to suppress a background worker in this process fixture.
+    let handoff = Path::new(db).parent().expect("fixture directory").join(".fixture-handoff");
+    if handoff.exists() {
+        let token = fs::read_to_string(&handoff).expect("read fixture handoff");
+        TradeAssemblyService::test_local_with_handoff(db, token).expect("verify fixture handoff");
+    }
+    let service = TradeAssemblyService::test_local_with_explicit_execution_adapter(db, |runtime| {
+        runtime.plugin_operations = Arc::new(SoakPluginOperations {
+            delegate: LocalPluginOperations::new(Arc::clone(&runtime.storage)),
+            fault,
+        });
     });
-    TradeAssemblyService::from_runtime(db.to_string(), runtime)
+    if !handoff.exists() {
+        let token = TradeAssemblyService::test_local_handoff(db).expect("mint fixture handoff");
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(&handoff).expect("create fixture handoff")
+            .write_all(token.as_bytes()).expect("write fixture handoff");
+    }
+    service
 }
 
 fn activate(service: &TradeAssemblyService) -> Value {
@@ -1329,8 +1349,6 @@ fn continuous_market_release_soak() {
         let fault = Arc::new(AtomicU8::new(Fault::None as u8));
         let service = service(db.to_str().expect("utf8 db"), fault);
         let activation = activate(&service);
-        let stopped = service.handle_http("POST", "/scheduler/stop", json!({}));
-        assert_eq!(stopped.status, 200, "{:#}", stopped.body);
         let started_at_ms = now_ms();
         let genesis = SoakGenesis {
             version: 1,

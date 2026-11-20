@@ -5313,7 +5313,7 @@ fn worker_for_activation(
     ) {
         return json!({"status":"stopped","reason":"execution_stopped"});
     }
-    if orchestrator_kind(run) != "deterministic"
+    if !matches!(orchestrator_kind(run), "deterministic" | "typed_pipeline")
         || !matches!(run["state"].as_str(), Some("active" | "paused"))
     {
         return json!({"status":"unavailable","reason":"execution_state_unavailable"});

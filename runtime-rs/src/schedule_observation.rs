@@ -58,7 +58,7 @@ pub fn execution_timing(
     if orchestrator == "external_agent" {
         return ExecutionTiming::NotScheduled;
     }
-    if orchestrator != "deterministic" {
+    if !matches!(orchestrator, "deterministic" | "typed_pipeline") {
         return ExecutionTiming::Unavailable;
     }
     if !scheduler_running {
@@ -79,6 +79,31 @@ pub fn execution_timing(
 #[cfg(test)]
 mod tests {
     use super::{execution_timing, ExecutionTiming, ScheduleObservation};
+
+    #[test]
+    fn typed_pipeline_projects_only_existing_durable_due_evidence() {
+        for state in ["active", "paused"] {
+            assert_eq!(
+                execution_timing(state, "typed_pipeline", true, || Ok(Some(
+                    ScheduleObservation {
+                        state: "pending".into(),
+                        due_at_ms: 42_000,
+                    }
+                ))),
+                ExecutionTiming::Scheduled(42_000)
+            );
+            assert_eq!(
+                execution_timing(state, "typed_pipeline", true, || Ok(None)),
+                ExecutionTiming::Unavailable
+            );
+        }
+        assert_eq!(
+            execution_timing("stopped", "typed_pipeline", true, || panic!(
+                "stopped must not read"
+            )),
+            ExecutionTiming::NotScheduled
+        );
+    }
 
     #[test]
     fn owner_waits_on_durable_due_time_with_bounded_retries() {

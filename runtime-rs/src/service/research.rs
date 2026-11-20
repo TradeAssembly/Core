@@ -311,14 +311,106 @@ pub(crate) fn rollup(service: &TradeAssemblyService) -> Value {
     })
 }
 
-pub(crate) fn promote_to_paper(body: &Value) -> Value {
-    json!({
-        "strategy_id": strategy_id_from(body),
-        "ready": false,
-        "status": "blocked",
-        "readiness": {"ready": false, "blockedReasons": ["execution_workspace_required"]},
-        "noAdvice": super::LEGAL_BOUNDARY,
-    })
+/// Resolve only. Execution still requires reviewed account/schedule, readiness,
+/// explicit activation and Warden authority; this endpoint never starts a run.
+pub(crate) fn promote_to_paper(service: &TradeAssemblyService, body: &Value) -> Value {
+    match paper_selection(service, body) {
+        Ok(selection) => json!({
+            "strategy_id": selection["strategyId"],
+            "ready": false,
+            "status": "prepared",
+            "researchSelection": selection,
+            "nextAction": "review_paper_execution_configuration",
+            "executionAuthorityGranted": false,
+            "noAdvice": super::LEGAL_BOUNDARY,
+        }),
+        Err(code) => json!({
+            "ready": false, "status": "blocked", "error": {"code": code},
+            "readiness": {"ready": false, "blockedReasons": [code]},
+            "nextAction": "rerun_or_select_verified_research",
+            "executionAuthorityGranted": false,
+            "noAdvice": super::LEGAL_BOUNDARY,
+        }),
+    }
+}
+
+pub(super) fn paper_selection(
+    service: &TradeAssemblyService,
+    body: &Value,
+) -> Result<Value, String> {
+    use crate::research_comparison::durable::ComparisonService;
+    let required = |field: &str| {
+        body[field]
+            .as_str()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| "research_selection_required".to_string())
+    };
+    let strategy_id = required("strategyId")?;
+    let comparison_id = required("comparisonId")?;
+    let source_run_id = required("sourceRunId")?;
+    service
+        .require_object("strategy", strategy_id)
+        .map_err(|_| "object_not_available".to_string())?;
+    service
+        .require_object("research_comparison", comparison_id)
+        .map_err(|_| "object_not_available".to_string())?;
+    let runtime = service.runtime();
+    let comparisons = ComparisonService::new(
+        runtime.storage.as_ref(),
+        runtime.backtests.as_ref(),
+        runtime.dataset_snapshots.as_ref(),
+    );
+    let record = comparisons
+        .get(comparison_id)?
+        .ok_or("research_comparison_not_found")?;
+    let manifest = comparisons
+        .get_manifest(comparison_id)?
+        .ok_or("research_provenance_unverified")?;
+    let artifact = comparisons
+        .get_artifact(comparison_id)?
+        .ok_or("research_provenance_unverified")?;
+    if record.manifest_hash != manifest.manifest_hash
+        || record.artifact_hash != artifact.artifact_hash
+        || artifact.manifest_hash != manifest.manifest_hash
+        || manifest.content.scope.strategy_id != strategy_id
+        || artifact.artifact.blocked
+    {
+        return Err("research_provenance_unverified".into());
+    }
+    if body
+        .get("manifestHash")
+        .is_some_and(|expected| expected.as_str() != Some(&manifest.manifest_hash))
+    {
+        return Err("research_selection_stale".into());
+    }
+    let source = manifest
+        .content
+        .sources
+        .iter()
+        .find(|source| source.source_run_id == source_run_id && source.strategy_id == strategy_id)
+        .ok_or("research_source_not_in_comparison")?;
+    let source_type = match source.kind {
+        crate::research_comparison::durable::ComparisonSourceKind::Backtest => "backtest_run",
+        crate::research_comparison::durable::ComparisonSourceKind::Robustness => "robustness_run",
+    };
+    service
+        .require_object(source_type, source_run_id)
+        .map_err(|_| "object_not_available")?;
+    let version = service
+        .strategy_versions(strategy_id)
+        .into_iter()
+        .find(|version| version["id"].as_str() == Some(&source.strategy_version_id))
+        .ok_or("research_revision_unavailable")?;
+    if !version["spec"].is_object() {
+        return Err("research_provenance_unverified".into());
+    }
+    Ok(json!({
+        "schemaVersion": "tradeassembly.research-paper-selection.v1",
+        "strategyId": strategy_id, "strategyVersionId": source.strategy_version_id,
+        "comparisonId": comparison_id, "sourceRunId": source_run_id,
+        "manifestHash": manifest.manifest_hash, "artifactHash": artifact.artifact_hash,
+        "source": source,
+    }))
 }
 
 fn visible_stored(

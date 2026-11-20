@@ -2217,7 +2217,7 @@ impl TradeAssemblyService {
             ("GET", "/research/sweeps") => ServiceResponse::ok(json!(research::list_sweeps(self))),
             ("POST", "/research/sweeps") => robustness::create(self, body),
             ("POST", "/product/strategies/research/promote-to-paper") => {
-                ServiceResponse::ok(api_result(research::promote_to_paper(&body)))
+                ServiceResponse::ok(api_result(research::promote_to_paper(self, &body)))
             }
             ("POST", "/run") | ("POST", "/product/run-center/run-once") => {
                 orders::run_once_response(self, body)

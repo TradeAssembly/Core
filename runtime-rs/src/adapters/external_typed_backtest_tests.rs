@@ -1009,7 +1009,7 @@ fn typed_research_consumers(
     assert_eq!(comparison.status, 201, "{}", comparison.body);
     // Exercise the same persisted comparison preparation used by Studio; do
     // not synthesize provenance or silently choose a later strategy draft.
-    let prepared = s.handle_http(
+    let paper_preparation = s.handle_http(
         "POST",
         "/product/strategies/research/promote-to-paper",
         json!({"strategyId":scope.strategy_id,
@@ -1017,13 +1017,13 @@ fn typed_research_consumers(
             "sourceRunId":primary_id,
             "manifestHash":comparison.body["manifest"]["manifestHash"]}),
     );
-    assert_eq!(prepared.body["body"]["status"], "prepared", "{}", prepared.body);
-    let selection = &prepared.body["body"]["researchSelection"];
+    assert_eq!(paper_preparation.body["body"]["status"], "prepared", "{}", paper_preparation.body);
+    let selection = &paper_preparation.body["body"]["researchSelection"];
     assert_eq!(selection["strategyVersionId"], scope.strategy_version_id);
     assert_eq!(selection["sourceRunId"], primary_id);
     assert_eq!(selection["manifestHash"], comparison.body["manifest"]["manifestHash"]);
     assert_eq!(selection["artifactHash"], comparison.body["artifact"]["artifactHash"]);
-    assert_eq!(prepared.body["body"]["executionAuthorityGranted"], false);
+    assert_eq!(paper_preparation.body["body"]["executionAuthorityGranted"], false);
     let artifact = &comparison.body["artifact"]["artifact"];
     assert_eq!(artifact["blocked"], false, "{artifact}");
     for field in ["absoluteEquity", "normalizedEquityBps", "drawdown"] {
@@ -1185,7 +1185,7 @@ fn typed_research_consumers(
             "{row}"
         );
     }
-    json!({"secondBacktest":done,"comparison":comparison.body,"paperPreparation":prepared.body,"robustness":robust_report.body,"workerBoundary":"existing bare system worker consumed verified admitted immutable reports only; no typed/plugin calls, no stored-owner impersonation; owner-scoped/delegated processing is not qualified"})
+    json!({"secondBacktest":done,"comparison":comparison.body,"paperPreparation":paper_preparation.body,"robustness":robust_report.body,"workerBoundary":"existing bare system worker consumed verified admitted immutable reports only; no typed/plugin calls, no stored-owner impersonation; owner-scoped/delegated processing is not qualified"})
 }
 
 include!("typed_recompute_fixture.rs");

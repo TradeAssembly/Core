@@ -1301,13 +1301,18 @@ fn bind_research_selection(
     let fields = identity.as_object_mut().ok_or("execution_config_invalid")?;
     fields.remove("id");
     fields.remove("configId");
-    let id = format!(
-        "cfg_research_{}",
-        hash_value(&identity).trim_start_matches("sha256:")
-    );
+    let id = research_config_identity(service, &identity);
     config["configId"] = json!(id);
     config["id"] = json!(id);
     Ok(())
+}
+
+fn research_config_identity(service: &TradeAssemblyService, configuration: &Value) -> String {
+    let identity = json!({"owner": service.invocation_owner(), "configuration": configuration});
+    format!(
+        "cfg_research_{}",
+        hash_value(&identity).trim_start_matches("sha256:")
+    )
 }
 
 // An explicitly selected revision must never borrow the latest draft's spec.
@@ -7297,6 +7302,29 @@ fn slug(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn research_configuration_identity_uses_authenticated_owner_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir
+            .path()
+            .join("research-owner.sqlite")
+            .to_string_lossy()
+            .into_owned();
+        let service =
+            TradeAssemblyService::from_runtime(&db, crate::adapters::local::test_runtime(&db));
+        let owner = service.for_authenticated_invocation("issuer", "owner", None, None);
+        let foreign = service.for_authenticated_invocation("issuer", "foreign", None, None);
+        let configuration = json!({"strategyVersionId":"version", "researchSelection":{"sourceRunId":"run"}, "owner":"caller-cannot-select-owner"});
+        assert_ne!(
+            research_config_identity(&owner, &configuration),
+            research_config_identity(&foreign, &configuration)
+        );
+        assert_eq!(
+            research_config_identity(&owner, &configuration),
+            research_config_identity(&owner, &configuration)
+        );
+    }
 
     #[test]
     fn selected_execution_revision_never_falls_back_to_changed_draft() {

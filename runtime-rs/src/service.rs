@@ -5848,7 +5848,7 @@ type Mutation {
   controlManagedPosition(control: JSON!, idempotencyKey: String!): JSON!
   previewManagedPositionReassignment(control: JSON!, idempotencyKey: String!): JSON!
   deactivateStrategyExecution(activationId: String!): JSON!
-  schedulerRun(activationId: String, intervalSeconds: Int, maxCycles: Int): JSON!
+  schedulerRun(activationId: String, intervalSeconds: Int, maxCycles: Int, sessionDispatch: JSON, accountMode: String, idempotencyKey: String): JSON!
 }
 "#
 }

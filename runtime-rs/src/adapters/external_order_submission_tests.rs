@@ -106,7 +106,7 @@ fn activate_native_typed_execution(s:&crate::service::TradeAssemblyService,scope
   let before=namespaces.iter().map(|ns|s.runtime().storage.list_json(ns).unwrap()).collect::<Vec<_>>();
   let reviewed=json!({"strategyId":scope.strategy_id,"versionId":scope.strategy_version_id,"typedExecution":typed,"mode":"paper","accountMode":"paper","accountRef":saved.body["body"]["item"]["accountRef"],"idempotencyKey":"reviewed-typed-save"});
   for (field,value,code) in [("accountRef","account://changed-after-review/paper","typed_execution_reviewed_account_changed"),("versionId","changed-after-review","typed_execution_reviewed_revision_changed")] {
-   let mut invalid=reviewed.clone();invalid[field]=json!(value);
+   let mut invalid=reviewed.clone();invalid[field]=json!(value);invalid["idempotencyKey"]=json!(format!("reviewed-typed-save-invalid-{field}"));
    let denied=s.handle_http("POST","/product/strategy-execution-configs/save",invalid);
    assert_eq!(denied.body["body"]["status"],"blocked","{}",denied.body);
    assert_eq!(denied.body["body"]["error"]["code"],code,"{}",denied.body);

@@ -1079,6 +1079,24 @@ pub fn advance(s: &TradeAssemblyService, id: &str) -> Result<Job, String> {
     let _ = s.runtime().leases.release(&lease);
     result
 }
+/// Stop retained worker intent before the activation control acknowledges Stop.
+/// Keep jobs and uncertain effects intact for inspection and reconciliation.
+pub(crate) fn stop_activation_workers(s: &TradeAssemblyService, activation_id: &str) -> Result<(), String> {
+    s.require_object("execution_activation", activation_id)
+        .map_err(|_| "session_dispatch_not_available")?;
+    let who = owner(s)?;
+    for (id, record) in s.runtime().storage.list_json(JOBS)? {
+        if record["ownerSha256"] == who
+            && record["request"]["executionActivationId"] == activation_id
+        {
+            if worker::enabled(s, &id)? {
+                worker::stop(s, &id)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn observe_activation(s: &TradeAssemblyService, activation_id: &str) -> Result<Value, String> {
     s.require_object("execution_activation", activation_id)
         .map_err(|_| "session_dispatch_not_available")?;

@@ -2525,8 +2525,16 @@ pub(crate) fn control(service: &TradeAssemblyService, body: Value) -> Value {
     }
     if matches!(action.as_str(), "stop" | "emergency_stop") {
         stop_scheduler_for_activation(service, &activation_id);
+        if typed::is_typed(&run) {
+            if let Err(reason) = super::session_dispatch::stop_activation_workers(service, &activation_id) {
+                return rejected_control_outcome(
+                    service, &body, Some(&activation_id), Some(action), requested_at_ms, &reason,
+                );
+            }
+        }
     } else if action == "resume_entries"
         && !external_agent(&run)
+        && !typed::is_typed(&run)
         && matches!(
             prior_run_state.as_str(),
             Some("stopped" | "emergency_stopped")

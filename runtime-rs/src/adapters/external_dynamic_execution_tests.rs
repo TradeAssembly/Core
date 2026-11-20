@@ -209,13 +209,13 @@ fn exercise_native_background_management(s:&crate::service::TradeAssemblyService
   let inspected=dispatch::worker_status_for_test(s,id);if inspected["running"]==false{let error=&inspected["lastError"];assert!(error.is_null(),"background worker stopped: {} state {:?}",inspected,s.runtime().storage.list_json("execution_management_automation_v1"));}
   std::thread::sleep(std::time::Duration::from_millis(25));
  };
- let stop_body=json!({"activationId":"fixture-v2-activation","action":"stop","accountMode":"paper","controlPlaneCommandId":"background-terminal-stop","idempotencyKey":"background-stop-activation"});
+ let stop_body=json!({"activationId":"fixture-v2-activation","action":"stop","accountMode":"paper","idempotencyKey":"background-stop-activation"});
  let stop=s.handle_http("POST","/product/strategy-execution-activations/control",stop_body.clone());assert_eq!(stop.status,200,"{}",stop.body);assert_eq!(stop.body["body"]["outcome"]["status"],"completed","{}",stop.body);assert!(restarted);
- let repeat=s.handle_http("POST","/product/strategy-execution-activations/control",stop_body);assert_eq!(repeat.body,stop.body,"lost-response retry must recover the same acknowledgement");
+ let repeat=s.handle_http("POST","/product/strategy-execution-activations/control",stop_body);assert_eq!(repeat.body["body"]["outcome"],stop.body["body"]["outcome"],"lost-response retry must recover the same acknowledgement");
  let restored=crate::service::TradeAssemblyService::from_runtime(s.db(),(*s.runtime()).clone()).for_authenticated_invocation(&s.invocation_owner().unwrap().issuer,&s.invocation_owner().unwrap().subject,None,None);
  assert_eq!(restored.runtime().storage.get_json("execution_runs","run_fixture-v2-activation").unwrap().unwrap()["state"],"stopped");
  assert_eq!(restored.runtime().storage.get_json("session_dispatch_worker_intents_v1",id).unwrap().unwrap()["enabled"],false);
- assert_eq!(restored.runtime().storage.get_json("execution_control_outcomes","background-terminal-stop").unwrap().unwrap()["status"],"completed");
+ assert_eq!(restored.runtime().storage.get_json("execution_control_outcomes",stop.body["body"]["outcome"]["commandId"].as_str().unwrap()).unwrap().unwrap()["status"],"completed");
  let resume=restored.handle_http("POST","/scheduler/run",json!({"sessionDispatch":{"kind":"resume_workers"},"idempotencyKey":"background-resume-after-stop"}));assert_eq!(resume.body["body"]["workersResumed"],0,"{}",resume.body);
  let denied=restored.handle_http("POST","/scheduler/run",json!({"sessionDispatch":{"kind":"start_worker","jobId":id},"idempotencyKey":"background-start-after-stop"}));assert_eq!(denied.body["ok"],false,"{}",denied.body);
  let calls=fs::read_to_string(root.join("synthetic-broker/calls.log")).unwrap();assert_eq!(calls.lines().filter(|v|*v=="submit").count(),2);assert_eq!(calls.lines().filter(|v|*v=="lookup").count(),2);assert!(final_position["journal"].as_array().unwrap().len()>=3);

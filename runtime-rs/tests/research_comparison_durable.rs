@@ -1003,7 +1003,9 @@ fn comparison_http_surface_exposes_durable_artifact_and_exports_after_restart() 
     let mut changed_subject = setup.clone();
     changed_subject["params"] = json!({"symbol":"QQQ", "timeframe":"1m"});
     let refused_subject = restarted.handle_http("POST", "/product/strategy-execution-configs/save", changed_subject);
-    assert_ne!(refused_subject.status, 200, "{refused_subject:?}");
+    assert_eq!(refused_subject.body["body"]["status"], "blocked");
+    assert_eq!(refused_subject.body["body"]["error"]["code"], "research_execution_binding_mismatch");
+    assert!(refused_subject.body["body"]["configId"].is_null());
     let config_id = saved.body["body"]["configId"].as_str().unwrap();
     assert_eq!(
         restarted

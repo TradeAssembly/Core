@@ -1296,6 +1296,19 @@ fn bind_research_selection(
     {
         return Err("research_execution_binding_mismatch".into());
     }
+    if !typed::is_typed(config) {
+        let instruments = verified["datasetInstruments"].as_array()
+            .filter(|items| items.len() == 1)
+            .ok_or("research_execution_binding_mismatch")?;
+        for (field, expected) in [("symbol", &instruments[0]), ("timeframe", &verified["datasetGranularity"])] {
+            let explicit = body.get(field).or_else(|| body.get("params").and_then(|params| params.get(field)));
+            if expected.as_str().is_none_or(|value| value.is_empty())
+                || explicit.is_some_and(|value| value != expected) {
+                return Err("research_execution_binding_mismatch".into());
+            }
+            config[field] = expected.clone();
+        }
+    }
     config["researchSelection"] = verified;
     let mut identity = config.clone();
     let fields = identity.as_object_mut().ok_or("execution_config_invalid")?;

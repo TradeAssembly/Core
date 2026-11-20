@@ -998,6 +998,12 @@ fn comparison_http_surface_exposes_durable_artifact_and_exports_after_restart() 
         "{saved:?}"
     );
     assert_eq!(saved.body["body"]["item"]["researchSelection"], selection);
+    assert_eq!(saved.body["body"]["item"]["symbol"], "SPY");
+    assert_eq!(saved.body["body"]["item"]["timeframe"], "1h");
+    let mut changed_subject = setup.clone();
+    changed_subject["params"] = json!({"symbol":"QQQ", "timeframe":"1m"});
+    let refused_subject = restarted.handle_http("POST", "/product/strategy-execution-configs/save", changed_subject);
+    assert_ne!(refused_subject.status, 200, "{refused_subject:?}");
     let config_id = saved.body["body"]["configId"].as_str().unwrap();
     assert_eq!(
         restarted

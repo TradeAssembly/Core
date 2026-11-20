@@ -430,6 +430,8 @@ pub(super) fn paper_selection(
     Ok(json!({
         "schemaVersion": "tradeassembly.research-paper-selection.v1",
         "strategySpecVersion": version["spec"]["spec_version"],
+        "datasetInstruments": run_manifest.content.configuration.dataset.instruments,
+        "datasetGranularity": run_manifest.content.configuration.dataset.granularity,
         "strategyId": strategy_id, "strategyVersionId": source.strategy_version_id,
         "comparisonId": comparison_id, "sourceRunId": source_run_id,
         "manifestHash": manifest.manifest_hash, "artifactHash": artifact.artifact_hash,

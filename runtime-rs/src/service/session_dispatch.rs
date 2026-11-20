@@ -1079,7 +1079,7 @@ pub fn advance(s: &TradeAssemblyService, id: &str) -> Result<Job, String> {
     let _ = s.runtime().leases.release(&lease);
     result
 }
-fn observe_activation(s: &TradeAssemblyService, activation_id: &str) -> Result<Value, String> {
+pub(crate) fn observe_activation(s: &TradeAssemblyService, activation_id: &str) -> Result<Value, String> {
     s.require_object("execution_activation", activation_id)
         .map_err(|_| "session_dispatch_not_available")?;
     let who = hash(&s.invocation_owner().ok_or("session_dispatch_human_required")?)?;

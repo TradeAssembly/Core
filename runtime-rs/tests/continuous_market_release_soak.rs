@@ -421,7 +421,7 @@ fn service(db: &str, fault: Arc<AtomicU8>) -> TradeAssemblyService {
     let handoff = Path::new(db).parent().expect("fixture directory").join(".fixture-handoff");
     if handoff.exists() {
         let token = fs::read_to_string(&handoff).expect("read fixture handoff");
-        TradeAssemblyService::test_local_with_handoff(db, token).expect("verify fixture handoff");
+        TradeAssemblyService::register_test_local_handoff(db, token).expect("verify fixture handoff");
     }
     let service = TradeAssemblyService::test_local_with_explicit_execution_adapter(db, |runtime| {
         runtime.plugin_operations = Arc::new(SoakPluginOperations {

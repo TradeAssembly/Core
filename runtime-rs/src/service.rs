@@ -473,6 +473,17 @@ impl TradeAssemblyService {
         token: impl AsRef<str>,
     ) -> Result<Self, String> {
         let db = db.into();
+        Self::register_test_local_handoff(&db, token)?;
+        Ok(Self::test_local(db))
+    }
+
+    /// Verify fixture ownership without constructing a runtime or starting workers.
+    #[doc(hidden)]
+    pub fn register_test_local_handoff(
+        db: impl Into<String>,
+        token: impl AsRef<str>,
+    ) -> Result<(), String> {
+        let db = db.into();
         let path = test_database_path(&db)?;
         let metadata = std::fs::metadata(&path).map_err(|_| "test_database_unavailable")?;
         let sidecar = test_database_handoff_path(&path);
@@ -505,7 +516,7 @@ impl TradeAssemblyService {
         let identity = test_database_identity(&metadata, &path);
         registry.insert(path, identity);
         drop(registry);
-        Ok(Self::test_local(db))
+        Ok(())
     }
 
     #[doc(hidden)]

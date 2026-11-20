@@ -87,7 +87,7 @@ fn assert_rollover_config_refuses_unknown_trigger_before_entry(
  let before=namespaces.iter().map(|ns|s.runtime().storage.list_json(ns).unwrap()).collect::<Vec<_>>();
  let mut invalid=typed.clone();invalid["automaticExecution"]["management"]["calendarRollover"]=json!({"schemaVersion":"tradeassembly.management_calendar_rollover.v1","triggerRef":"unknown_rollover_trigger_before_entry","refreshIntervalMs":60000,"observationPolicy":"execution_session_only","sourceInputs":{}});
  let denied=s.handle_http("POST","/product/strategy-execution-configs/save",json!({"strategyId":scope.strategy_id,"typedExecution":invalid,"mode":"paper","accountMode":"paper","idempotencyKey":"rollover-unknown-trigger-before-entry"}));
- assert_eq!(denied.body["error"]["code"],"management_window_trigger_missing","{}",denied.body);
+ assert_eq!(denied.body["body"]["status"],"blocked","{}",denied.body);assert_eq!(denied.body["body"]["error"]["code"],"management_window_trigger_missing","{}",denied.body);
  assert_eq!(namespaces.iter().map(|ns|s.runtime().storage.list_json(ns).unwrap()).collect::<Vec<_>>(),before,"invalid rollover must not admit a config, activation, order or provider effect");
  write_screen_interface_evidence("calendar_rollover","unknown-trigger-config-save-before-entry.json",&json!({"response":denied.body,"guardedNamespacesUnchanged":namespaces,"entryAdmitted":false,"providerCalls":0,"qualification":"normal config-save negative inside existing native managed setup; does not qualify rollover execution"}));
 }

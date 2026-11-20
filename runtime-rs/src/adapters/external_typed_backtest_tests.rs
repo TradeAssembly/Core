@@ -599,9 +599,17 @@ fn native_typed_crypto_spot_backtest_uses_exact_base_units_and_explicit_calendar
 }
 fn exercise_native_typed_research(asset: TypedResearchAsset) {
     crate::build_identity::install("1111111111111111111111111111111111111111").unwrap();
+    let wire = typed_research_wire::Settings::from_env();
+    if let Some(settings) = wire.as_ref().filter(|settings| settings.resume) {
+        settings.resume_server();
+        return;
+    }
     let operations = Arc::new(ForwardNative::default());
     let (dir, base, _, _) = data_plans::tests::fixture_service(Some(operations.clone()));
-    let service = base.for_authenticated_invocation("fixture", "typed-research-owner", None, None);
+    let (issuer, subject) = wire.as_ref().map(|settings| settings.owner())
+        .unwrap_or_else(|| ("fixture".into(), "typed-research-owner".into()));
+    let base = wire.as_ref().map(|settings| settings.configure(&base)).unwrap_or(base);
+    let service = base.for_authenticated_invocation(&issuer, &subject, None, None);
     let package = install_typed_research_package(&service, dir.path(), asset);
     for instance in service.runtime().plugins.list_instances().unwrap() {
         service
@@ -693,7 +701,7 @@ fn exercise_native_typed_research(asset: TypedResearchAsset) {
         service.db(),
         (*service.runtime()).clone(),
     )
-    .for_authenticated_invocation("fixture", "typed-research-owner", None, None);
+    .for_authenticated_invocation(&issuer, &subject, None, None);
     assert_eq!(
         restored
             .runtime()
@@ -918,6 +926,13 @@ fn exercise_native_typed_research(asset: TypedResearchAsset) {
         "canonical-native-parity.json",
         &json!({"configuration":config,"backtest":completed,"report":report.body,"replay":replay,"paperSignals":paper_signals,"consumers":consumers,"qualification":"actual native synthetic pure plugin subprocesses and canonical typed research queue/state/replay with service recreation in the same Core process; diagnostic sandbox/test identity; no Core OS-process restart, SRT, normal local-owner bootstrap, live provider/history entitlement, full sizing/risk/stop/screen parity or actual pack formula qualification"}),
     );
+    if let Some(settings) = wire {
+        let root = dir.keep();
+        let ready = json!({"dbPath":restored.db(),"fixtureRoot":root,
+            "strategyId":scope.strategy_id,"runId":id,
+            "secondRunId":consumers["secondBacktest"]["runId"]});
+        settings.serve(&restored, ready);
+    }
 }
 
 // This extension creates both backtests with ordinary typed processing. Only
@@ -1189,3 +1204,5 @@ fn typed_research_consumers(
 }
 
 include!("typed_recompute_fixture.rs");
+
+mod typed_research_wire { include!("typed_research_studio_fixture.rs"); }

@@ -114,6 +114,10 @@ fn mcp_foreign_historical_job_read_uses_error_envelope_without_child_effects() {
     assert_eq!(observed["body"]["jobs"][0]["job"]["jobId"], id);
     assert_eq!(observed["body"]["jobs"][0]["nextAttemptAtMs"], 1000);
     assert_eq!(observed["body"]["executionAuthorityGranted"], false);
+    let graphql = alice.execute_graphql(json!({"operationName":"SchedulerRun",
+        "query":"mutation SchedulerRun { SchedulerRun }",
+        "variables":{"accountMode":"paper","sessionDispatch":{"kind":"observe_activation","activationId":"paper-a"},"idempotencyKey":"studio-observe-job"}}));
+    assert_eq!(graphql["data"]["schedulerRun"], observed, "{graphql}");
     assert_eq!(run(&alice, json!({"kind":"observe_activation","activationId":"paper-b"}))["body"]["jobs"], json!([]));
     assert_eq!(run(&bob, json!({"kind":"observe_activation","activationId":"paper-a"}))["ok"], false);
     assert_eq!(service.runtime().storage.list_json(JOBS).unwrap(), before);

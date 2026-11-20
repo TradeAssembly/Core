@@ -206,7 +206,8 @@ pub(super) fn save(s: &TradeAssemblyService, body: &Value) -> Value {
         {
             return Err("typed_execution_scope_or_mode_mismatch".into());
         }
-        let config = build(s, &c)?;
+        let mut config = build(s, &c)?;
+        super::bind_research_selection(s, body, &mut config)?;
         let id = text(&config, "configId")?;
         s.bind_inherited_object("execution_config", id, "strategy", &c.scope.strategy_id)
             .map_err(|_| "typed_execution_not_available")?;
@@ -228,7 +229,8 @@ pub(in crate::service) fn current(
         .map_err(|_| "typed_execution_config_invalid")?;
     s.require_object("execution_config", text(config, "configId")?)
         .map_err(|_| "typed_execution_not_available")?;
-    let fresh = build(s, &c)?;
+    let mut fresh = build(s, &c)?;
+    super::bind_research_selection(s, config, &mut fresh)?;
     if fresh != *config {
         return Err("typed_execution_config_stale".into());
     }

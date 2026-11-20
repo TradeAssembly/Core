@@ -1214,6 +1214,39 @@ pub(crate) fn save_config(service: &TradeAssemblyService, body: Value) -> Value 
     })
 }
 
+/// Re-resolve the selected evidence at save time; client-provided metadata is
+/// never treated as provenance. The resulting config identity includes the link.
+fn bind_research_selection(
+    service: &TradeAssemblyService,
+    body: &Value,
+    config: &mut Value,
+) -> Result<(), String> {
+    let Some(selection) = body.get("researchSelection") else {
+        return Ok(());
+    };
+    let verified = super::research::paper_selection(service, selection)?;
+    if verified != *selection
+        || verified["strategyId"] != config["strategyId"]
+        || verified["strategyVersionId"] != config["strategyVersionId"]
+        || config["mode"] != "paper"
+    {
+        return Err("research_execution_binding_mismatch".into());
+    }
+    let base_id = config["configId"]
+        .as_str()
+        .ok_or("execution_config_id_missing")?;
+    let suffix = format!("_research_{}", short_hash(&hash_value(&verified)));
+    let id = if base_id.ends_with(&suffix) {
+        base_id.to_string()
+    } else {
+        format!("{base_id}{suffix}")
+    };
+    config["configId"] = json!(id);
+    config["id"] = json!(id);
+    config["researchSelection"] = verified;
+    Ok(())
+}
+
 // An explicitly selected revision must never borrow the latest draft's spec.
 fn select_execution_version<'a>(
     body: &Value,
@@ -1251,7 +1284,7 @@ fn build_config(
     service: &TradeAssemblyService,
     body: &Value,
     persist_revision: bool,
-) -> Result<Value, &'static str> {
+) -> Result<Value, String> {
     let strategy_id = string_field(body, &["strategyId", "strategy_id"])
         .unwrap_or_else(|| "strat_local_btc_demo".to_string());
     super::strategy::materialize_default_version(service, &strategy_id);
@@ -1416,6 +1449,7 @@ fn build_config(
     if let Some(symbols) = allowed_symbols {
         config["allowedSymbols"] = symbols.clone();
     }
+    bind_research_selection(service, body, &mut config)?;
     let revision = if persist_revision {
         capability_graph::save_execution_revision(service, body, &config)
     } else {
@@ -1762,6 +1796,11 @@ pub(crate) fn activate(service: &TradeAssemblyService, body: Value) -> Value {
         run["orderPlanApprovals"] = json!({});
         run["managedEntries"] = json!({});
     }
+    if let Some(selection) = config.get("researchSelection") {
+        activation_record["researchSelection"] = selection.clone();
+        run["researchSelection"] = selection.clone();
+        run["immutableInput"]["researchSelection"] = selection.clone();
+    }
     run["localLiveAuthority"] = live_authority;
     run["orchestrator"] = json!(orchestrator_kind(&config));
     run["immutableInput"]["orchestrator"] = json!(orchestrator_kind(&config));
@@ -2073,7 +2112,7 @@ fn activation_dependency_failure(code: &str) -> Value {
     })
 }
 
-fn activation_config(service: &TradeAssemblyService, body: &Value) -> Result<Value, &'static str> {
+fn activation_config(service: &TradeAssemblyService, body: &Value) -> Result<Value, String> {
     if has_explicit_config_id(body) || !has_config_overrides(body) {
         Ok(find_config(service, body).unwrap_or_else(|| default_config(service, body)))
     } else {
@@ -2085,7 +2124,8 @@ pub(super) fn authorized_activation_config(
     service: &TradeAssemblyService,
     body: &Value,
 ) -> Result<Value, ServiceResponse> {
-    let config = activation_config(service, body).map_err(ServiceResponse::bad_request)?;
+    let config =
+        activation_config(service, body).map_err(|code| ServiceResponse::bad_request(&code))?;
     let config_id = config["configId"].as_str().unwrap_or_default();
     if has_explicit_config_id(body) {
         service.require_object("execution_config", config_id)?;

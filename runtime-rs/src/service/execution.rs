@@ -1180,7 +1180,10 @@ pub(crate) fn save_config(service: &TradeAssemblyService, body: Value) -> Value 
     if let Err(response) = service.require_object("strategy", &requested_strategy_id) {
         return object_unavailable(response);
     }
-    let mut config = build_config(service, &body, true);
+    let mut config = match build_config(service, &body, true) {
+        Ok(config) => config,
+        Err(code) => return json!({"status":"blocked","error":{"code":code}}),
+    };
     config["savedAtMs"] = json!(service.runtime().clock.now_ms());
     let strategy_id = config["strategyId"].as_str().unwrap_or_default();
     if let Err(response) = service.require_object("strategy", strategy_id) {
@@ -1211,7 +1214,44 @@ pub(crate) fn save_config(service: &TradeAssemblyService, body: Value) -> Value 
     })
 }
 
-fn build_config(service: &TradeAssemblyService, body: &Value, persist_revision: bool) -> Value {
+// An explicitly selected revision must never borrow the latest draft's spec.
+fn select_execution_version<'a>(
+    body: &Value,
+    versions: &'a [Value],
+    latest: &'a Value,
+) -> Result<&'a Value, &'static str> {
+    let mut requested = None;
+    for field in [
+        "versionId",
+        "version_id",
+        "strategyVersionId",
+        "strategy_version_id",
+    ] {
+        if let Some(value) = body.get(field) {
+            let id = value
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+                .ok_or("strategy_version_invalid")?;
+            if requested.is_some_and(|prior| prior != id) {
+                return Err("strategy_version_alias_conflict");
+            }
+            requested = Some(id);
+        }
+    }
+    match requested {
+        Some(id) => versions
+            .iter()
+            .find(|version| version["id"].as_str() == Some(id))
+            .ok_or("strategy_version_not_found"),
+        None => Ok(latest),
+    }
+}
+
+fn build_config(
+    service: &TradeAssemblyService,
+    body: &Value,
+    persist_revision: bool,
+) -> Result<Value, &'static str> {
     let strategy_id = string_field(body, &["strategyId", "strategy_id"])
         .unwrap_or_else(|| "strat_local_btc_demo".to_string());
     super::strategy::materialize_default_version(service, &strategy_id);
@@ -1222,28 +1262,12 @@ fn build_config(service: &TradeAssemblyService, body: &Value, persist_revision: 
         .unwrap_or_else(
             || json!({"id": "ver_local", "version": 1, "spec": strategy["latestSpec"].clone()}),
         );
-    let version_id = string_field(
-        body,
-        &[
-            "versionId",
-            "version_id",
-            "strategyVersionId",
-            "strategy_version_id",
-        ],
-    )
-    .filter(|value| !value.is_empty())
-    .unwrap_or_else(|| {
-        latest_version["id"]
-            .as_str()
-            .or_else(|| strategy["currentVersionId"].as_str())
-            .unwrap_or("ver_local")
-            .to_string()
-    });
-    let selected_version = service
-        .strategy_versions(&strategy_id)
-        .into_iter()
-        .find(|version| version["id"].as_str() == Some(&version_id))
-        .unwrap_or_else(|| latest_version.clone());
+    let versions = service.strategy_versions(&strategy_id);
+    let selected_version = select_execution_version(body, &versions, &latest_version)?;
+    let version_id = selected_version["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or("strategy_version_not_found")?;
     let provider_ref = string_field(body, &["providerRef", "provider_ref"]).unwrap_or_else(|| {
         strategy["providerRef"]
             .as_str()
@@ -1415,7 +1439,7 @@ fn build_config(service: &TradeAssemblyService, body: &Value, persist_revision: 
             config["capabilityGraphError"] = error;
         }
     }
-    config
+    Ok(config)
 }
 
 pub(crate) fn activation_readiness(service: &TradeAssemblyService, body: Value) -> Value {
@@ -2049,9 +2073,9 @@ fn activation_dependency_failure(code: &str) -> Value {
     })
 }
 
-fn activation_config(service: &TradeAssemblyService, body: &Value) -> Value {
+fn activation_config(service: &TradeAssemblyService, body: &Value) -> Result<Value, &'static str> {
     if has_explicit_config_id(body) || !has_config_overrides(body) {
-        find_config(service, body).unwrap_or_else(|| default_config(service, body))
+        Ok(find_config(service, body).unwrap_or_else(|| default_config(service, body)))
     } else {
         build_config(service, body, false)
     }
@@ -2061,7 +2085,7 @@ pub(super) fn authorized_activation_config(
     service: &TradeAssemblyService,
     body: &Value,
 ) -> Result<Value, ServiceResponse> {
-    let config = activation_config(service, body);
+    let config = activation_config(service, body).map_err(ServiceResponse::bad_request)?;
     let config_id = config["configId"].as_str().unwrap_or_default();
     if has_explicit_config_id(body) {
         service.require_object("execution_config", config_id)?;
@@ -3177,10 +3201,11 @@ pub(crate) fn workspace(service: &TradeAssemblyService, strategy_id: &str, query
         "items": scoped_positions.clone(),
         "summary": {"openPositions": scoped_open_positions.len()},
     });
-    execution["managedPositions"] = match super::order_plans::management::ownership::list(service, selected_activation_id) {
-        Ok(items) => json!({"available": true, "items": items}),
-        Err(_) => json!({"available": false, "items": []}),
-    };
+    execution["managedPositions"] =
+        match super::order_plans::management::ownership::list(service, selected_activation_id) {
+            Ok(items) => json!({"available": true, "items": items}),
+            Err(_) => json!({"available": false, "items": []}),
+        };
     execution["risk"] = scoped_risk.clone();
     execution["ledger"] = scoped_ledger.clone();
     execution["journal"] = json!({"rows": events.clone(), "totals": scoped_ledger["totals"]});
@@ -4701,6 +4726,17 @@ fn has_explicit_config_id(body: &Value) -> bool {
 }
 
 fn has_config_overrides(body: &Value) -> bool {
+    if [
+        "versionId",
+        "version_id",
+        "strategyVersionId",
+        "strategy_version_id",
+    ]
+    .iter()
+    .any(|field| body.get(field).is_some())
+    {
+        return true;
+    }
     string_field(
         body,
         &[
@@ -7158,6 +7194,84 @@ fn slug(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_execution_revision_never_falls_back_to_changed_draft() {
+        let versions = vec![
+            json!({"id":"reviewed", "spec":{"threshold":10}}),
+            json!({"id":"new-draft", "spec":{"threshold":99}}),
+        ];
+        let latest = &versions[1];
+        for field in [
+            "versionId",
+            "version_id",
+            "strategyVersionId",
+            "strategy_version_id",
+        ] {
+            let mut body = json!({});
+            body[field] = json!("reviewed");
+            assert_eq!(
+                select_execution_version(&body, &versions, latest).unwrap(),
+                &versions[0]
+            );
+            body[field] = json!("deleted-or-foreign");
+            assert_eq!(
+                select_execution_version(&body, &versions, latest),
+                Err("strategy_version_not_found")
+            );
+            for invalid in [Value::Null, json!(""), json!(" "), json!(42)] {
+                body[field] = invalid;
+                assert_eq!(
+                    select_execution_version(&body, &versions, latest),
+                    Err("strategy_version_invalid")
+                );
+            }
+        }
+        assert_eq!(
+            select_execution_version(
+                &json!({"versionId":"reviewed", "strategyVersionId":"new-draft"}),
+                &versions,
+                latest
+            ),
+            Err("strategy_version_alias_conflict")
+        );
+        assert_eq!(
+            select_execution_version(&json!({}), &versions, latest).unwrap(),
+            latest
+        );
+    }
+
+    #[test]
+    fn missing_selected_revision_cannot_persist_an_execution_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir
+            .path()
+            .join("selected-revision.sqlite")
+            .to_string_lossy()
+            .into_owned();
+        let service =
+            TradeAssemblyService::from_runtime(&db, crate::adapters::local::test_runtime(&db));
+        let service = service.for_authenticated_invocation("fixture", "revision-owner", None, None);
+        service
+            .bind_owned_object("strategy", "revision-strategy")
+            .unwrap();
+        let result = save_config(
+            &service,
+            json!({"strategyId":"revision-strategy", "versionId":"missing-revision"}),
+        );
+        assert_eq!(result["error"]["code"], "strategy_version_not_found");
+        assert!(service
+            .runtime()
+            .storage
+            .list_json(CONFIGS_NS)
+            .unwrap()
+            .is_empty());
+        assert!(authorized_activation_config(
+            &service,
+            &json!({"strategyId":"revision-strategy", "versionId":"missing-revision"})
+        )
+        .is_err());
+    }
 
     #[test]
     fn evaluation_failure_redacts_unowned_response_content() {

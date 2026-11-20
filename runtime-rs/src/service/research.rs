@@ -401,8 +401,31 @@ pub(super) fn paper_selection(
         .into_iter()
         .find(|version| version["id"].as_str() == Some(&source.strategy_version_id))
         .ok_or("research_revision_unavailable")?;
-    if !version["spec"].is_object() {
+    if !version["spec"].is_object() || version["immutable"] != true {
         return Err("research_provenance_unverified".into());
+    }
+    if !matches!(
+        source.kind,
+        crate::research_comparison::durable::ComparisonSourceKind::Backtest
+    ) {
+        return Err("research_aggregate_requires_candidate_run".into());
+    }
+    let run_manifest = runtime
+        .backtests
+        .get_manifest(source_run_id)?
+        .ok_or("research_provenance_unverified")?;
+    run_manifest.verify()?;
+    let binding = &run_manifest.content.configuration.strategy;
+    let spec_hash = crate::backtest_contracts::canonical_hash(
+        &version["spec"],
+        "research_revision_hash_failed",
+    )?;
+    if run_manifest.manifest_hash != source.manifest_hash
+        || binding.strategy_id != strategy_id
+        || binding.strategy_version_id != source.strategy_version_id
+        || binding.strategy_spec_hash != spec_hash
+    {
+        return Err("research_revision_mismatch".into());
     }
     Ok(json!({
         "schemaVersion": "tradeassembly.research-paper-selection.v1",

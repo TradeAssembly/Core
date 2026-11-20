@@ -1061,6 +1061,24 @@ fn comparison_http_surface_exposes_durable_artifact_and_exports_after_restart() 
         "research_selection_stale"
     );
 
+    let mut substituted = version.clone();
+    substituted["spec"]["name"] = json!("Substituted under the same version id");
+    restarted
+        .runtime()
+        .storage
+        .put_json(
+            "strategy_versions",
+            "strategy-1:1",
+            substituted,
+            &context("substituted-version"),
+        )
+        .unwrap();
+    let refused = restarted.handle_http("POST", "/product/strategies/research/promote-to-paper", json!({"strategyId":"strategy-1", "comparisonId":comparison_id, "sourceRunId":"backtest-http-a"}));
+    assert_eq!(
+        refused.body["body"]["error"]["code"],
+        "research_revision_mismatch"
+    );
+
     let listed = restarted.handle_http("GET", "/research-comparisons", json!({}));
     assert_eq!(listed.status, 200, "{listed:#?}");
     assert_eq!(listed.body["comparisons"].as_array().map(Vec::len), Some(1));

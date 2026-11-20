@@ -554,18 +554,17 @@ fn scheduler_run(
     activation_id: &str,
     worker_id: &str,
     max_cycles: u64,
+    lease_ttl_seconds: Option<u64>,
 ) -> tradeassembly_runtime::service::ServiceResponse {
-    service.handle_http_from_source(
-        "scheduler",
-        "POST",
-        "/scheduler/run",
-        json!({
-            "activationId": activation_id,
-            "workerId": worker_id,
-            "maxCycles": max_cycles,
-            "leaseTtlSeconds": 1,
-        }),
-    )
+    let mut request = json!({
+        "activationId": activation_id,
+        "workerId": worker_id,
+        "maxCycles": max_cycles,
+    });
+    if let Some(seconds) = lease_ttl_seconds {
+        request["leaseTtlSeconds"] = json!(seconds);
+    }
+    service.handle_http_from_source("scheduler", "POST", "/scheduler/run", request)
 }
 
 fn activation_sequence(service: &TradeAssemblyService, activation_id: &str) -> Result<u64, String> {
@@ -624,7 +623,8 @@ fn child_cycle(dir: &Path) -> Result<(), String> {
             json!({"reconstructed":true,"state":"active","studioStarted":false})
         }
         "broker_down" => {
-            let response = scheduler_run(&service, &state.activation_id, "soak-broker-down", 2);
+            let response =
+                scheduler_run(&service, &state.activation_id, "soak-broker-down", 2, None);
             let reconciliation = service
                 .runtime()
                 .storage
@@ -642,7 +642,13 @@ fn child_cycle(dir: &Path) -> Result<(), String> {
             json!({"responseStatus":response.status,"tickStatuses":tick_statuses(&response),"reconciliation":"required"})
         }
         "broker_recovery" => {
-            let response = scheduler_run(&service, &state.activation_id, "soak-broker-recovery", 2);
+            let response = scheduler_run(
+                &service,
+                &state.activation_id,
+                "soak-broker-recovery",
+                2,
+                None,
+            );
             let reconciliation = service
                 .runtime()
                 .storage
@@ -660,7 +666,7 @@ fn child_cycle(dir: &Path) -> Result<(), String> {
         }
         "market_data_down" => {
             let before = namespace_values(&service, "plugin_operation_receipts")?;
-            let response = scheduler_run(&service, &state.activation_id, "soak-data-down", 2);
+            let response = scheduler_run(&service, &state.activation_id, "soak-data-down", 2, None);
             let ticks = response.body["body"]["ticks"]
                 .as_array()
                 .ok_or_else(|| "market_data_down_ticks_missing".to_string())?;
@@ -704,7 +710,13 @@ fn child_cycle(dir: &Path) -> Result<(), String> {
             json!({"responseStatus":response.status,"tickStatuses":tick_statuses(&response),"failure":"market_data_unavailable"})
         }
         "market_data_recovery" => {
-            let response = scheduler_run(&service, &state.activation_id, "soak-data-recovery", 2);
+            let response = scheduler_run(
+                &service,
+                &state.activation_id,
+                "soak-data-recovery",
+                2,
+                None,
+            );
             if response.status != 200
                 || !tick_statuses(&response)
                     .iter()
@@ -739,6 +751,33 @@ fn child_cycle(dir: &Path) -> Result<(), String> {
         }
         "lease_contention_expiry_transfer" => {
             let next_sequence = activation_sequence(&service, &state.activation_id)? + 1;
+            // Prior phases can advance scheduled time through /scheduler/run.
+            // Reach the real occurrence before acquiring the short test lease;
+            // otherwise the contender only proves that future work is idle.
+            let scheduler = &service.runtime().scheduler;
+            let next_key = format!("execution:{}:cycle:{next_sequence}", state.activation_id);
+            let due_at_ms = match scheduler.observe(&next_key)? {
+                Some(observation) => observation
+                    .next_due_at_ms()
+                    .ok_or_else(|| "lease_occurrence_not_pending".to_string())?,
+                None => {
+                    let previous = scheduler
+                        .observe(&format!("execution:{}:cycle:{}", state.activation_id, next_sequence - 1))?
+                        .ok_or_else(|| "lease_previous_occurrence_missing".to_string())?;
+                    let interval = service.runtime().storage
+                        .get_json("scheduler_state", "current")?
+                        .and_then(|value| value["intervalSeconds"].as_i64())
+                        .unwrap_or(60).max(1);
+                    previous.due_at_ms.saturating_add(interval.saturating_mul(1_000))
+                }
+            };
+            let wait_ms = due_at_ms.saturating_sub(service.runtime().clock.now_ms()).max(0);
+            if wait_ms > 90_000 {
+                return Err(format!("lease_occurrence_outside_child_deadline:{wait_ms}"));
+            }
+            while service.runtime().clock.now_ms() < due_at_ms {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             let held = service
                 .runtime()
                 .leases
@@ -749,15 +788,25 @@ fn child_cycle(dir: &Path) -> Result<(), String> {
                     1_000,
                 )?
                 .ok_or_else(|| "lease_original_acquire_failed".to_string())?;
-            let contended =
-                scheduler_run(&service, &state.activation_id, "soak-lease-contender", 1);
+            let contended = scheduler_run(
+                &service,
+                &state.activation_id,
+                "soak-lease-contender",
+                1,
+                Some(1),
+            );
             if contended.status != 200
                 || contended.body["body"]["ticks"][0]["status"] != "contended"
             {
                 return Err(format!("lease_contention_failed:{:#}", contended.body));
             }
-            let transferred =
-                scheduler_run(&service, &state.activation_id, "soak-lease-recovery", 2);
+            let transferred = scheduler_run(
+                &service,
+                &state.activation_id,
+                "soak-lease-recovery",
+                2,
+                Some(1),
+            );
             let transfer = &transferred.body["body"]["ticks"][1];
             let recovery_token = transfer["lease"]["fencingToken"]
                 .as_i64()
@@ -785,6 +834,7 @@ fn child_cycle(dir: &Path) -> Result<(), String> {
                 &state.activation_id,
                 &format!("soak-worker-{}", state.completed_cycles + 1),
                 2,
+                None,
             );
             if response.status != 200
                 || !tick_statuses(&response)

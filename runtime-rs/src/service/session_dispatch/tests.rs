@@ -103,6 +103,20 @@ fn mcp_foreign_historical_job_read_uses_error_envelope_without_child_effects() {
     ] {
         assert!(service.runtime().storage.list_json(ns).unwrap().is_empty());
     }
+    alice.bind_owned_object("execution_activation", "paper-a").unwrap();
+    alice.bind_owned_object("execution_activation", "paper-b").unwrap();
+    j.request.execution_activation_id = Some("paper-a".into());
+    j.record_sha256 = record_hash(&j).unwrap();
+    service.runtime().storage.put_json(JOBS, &id, value(&j).unwrap(), &context("bind-activation").unwrap()).unwrap();
+    let before = service.runtime().storage.list_json(JOBS).unwrap();
+    let observed = run(&alice, json!({"kind":"observe_activation","activationId":"paper-a"}));
+    assert_eq!(observed["ok"], true, "{observed}");
+    assert_eq!(observed["body"]["jobs"][0]["job"]["jobId"], id);
+    assert_eq!(observed["body"]["jobs"][0]["nextAttemptAtMs"], 1000);
+    assert_eq!(observed["body"]["executionAuthorityGranted"], false);
+    assert_eq!(run(&alice, json!({"kind":"observe_activation","activationId":"paper-b"}))["body"]["jobs"], json!([]));
+    assert_eq!(run(&bob, json!({"kind":"observe_activation","activationId":"paper-a"}))["ok"], false);
+    assert_eq!(service.runtime().storage.list_json(JOBS).unwrap(), before);
     let original = read(&alice, &id).unwrap().0;
     let mut tampered = value(&original).unwrap();
     tampered["paused"] = json!(true);
@@ -112,4 +126,5 @@ fn mcp_foreign_historical_job_read_uses_error_envelope_without_child_effects() {
         .put_json(JOBS, &id, tampered, &context("tampered-job").unwrap())
         .unwrap();
     assert!(read(&alice, &id).is_err());
+    assert_eq!(run(&alice, json!({"kind":"observe_activation","activationId":"paper-a"}))["ok"], false);
 }

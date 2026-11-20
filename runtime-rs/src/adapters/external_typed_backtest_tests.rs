@@ -246,6 +246,7 @@ fn typed_research_scope(
     s: &crate::service::TradeAssemblyService,
     p: &InstalledPluginPackage,
     asset: TypedResearchAsset,
+    paper: Option<&typed_research_wire::PaperInputs>,
 ) -> (data_plans::PlanScope, Value) {
     let context = DataContext {
         instruments: vec![InstrumentContext {
@@ -372,6 +373,7 @@ fn typed_research_scope(
         bindings[node] = json!({"pluginInstanceRef":p.plugin_ref,"pluginRef":p.plugin_ref,"operationId":operation});
         s.runtime().storage.put_json("entitlement_grants",capability,json!({"grantId":capability,"profile":"local_full","source":"test","capability":capability,"effect":"allow","state":"active","scope":"global","sourceType":"test","sourceRef":null,"precedence":10,"limits":{},"issuedAt":null,"expiresAt":null,"revokedAt":null,"reason":null}),&ctx("typed-research-entitlement")).unwrap();
     }
+    if let Some(paper) = paper { paper.bind(s, &mut spec, &mut bindings); }
     let created=s.handle_http("POST","/product/strategies/create",json!({"id":spec["strategy_id"],"name":"Synthetic typed research","spec":spec,"idempotencyKey":"typed-research-create"}));
     assert_eq!(created.status, 201, "{}", created.body);
     let strategy = created.body["body"]["strategy"]["id"].as_str().unwrap();
@@ -611,6 +613,7 @@ fn exercise_native_typed_research(asset: TypedResearchAsset) {
     let base = wire.as_ref().map(|settings| settings.configure(&base)).unwrap_or(base);
     let service = base.for_authenticated_invocation(&issuer, &subject, None, None);
     let package = install_typed_research_package(&service, dir.path(), asset);
+    let paper = wire.as_ref().map(|_| typed_research_wire::PaperInputs::install(&service, dir.path()));
     for instance in service.runtime().plugins.list_instances().unwrap() {
         service
             .bind_owned_object("plugin_instance", instance["instanceRef"].as_str().unwrap())
@@ -626,7 +629,7 @@ fn exercise_native_typed_research(asset: TypedResearchAsset) {
             Arc::new(TracedFixtureSandbox),
         ),
     );
-    let (scope, bindings) = typed_research_scope(&service, &package, asset);
+    let (scope, bindings) = typed_research_scope(&service, &package, asset, paper.as_ref());
     let end = service.runtime().clock.trusted_now_ms().unwrap();
     let start = end - 6000;
     let (plan, capture) =
@@ -927,9 +930,17 @@ fn exercise_native_typed_research(asset: TypedResearchAsset) {
         &json!({"configuration":config,"backtest":completed,"report":report.body,"replay":replay,"paperSignals":paper_signals,"consumers":consumers,"qualification":"actual native synthetic pure plugin subprocesses and canonical typed research queue/state/replay with service recreation in the same Core process; diagnostic sandbox/test identity; no Core OS-process restart, SRT, normal local-owner bootstrap, live provider/history entitlement, full sizing/risk/stop/screen parity or actual pack formula qualification"}),
     );
     if let Some(settings) = wire {
+        let prepared = restored.handle_http("POST", "/product/strategy-execution-configs/save", json!({
+            "strategyId":scope.strategy_id,"versionId":scope.strategy_version_id,
+            "mode":"paper","accountMode":"paper","idempotencyKey":"wire-paper-prepare",
+            "typedExecution":{"scope":scope,"capabilityGraphRevision":paper_plan.content.plan.request.capability_graph_revision,"brokerRequirementRef":"exec_broker"}
+        }));
+        assert_eq!(prepared.status, 200, "{}", prepared.body);
+        assert!(prepared.body["body"]["configId"].as_str().is_some(), "{}", prepared.body);
         let root = dir.keep();
         let ready = json!({"dbPath":restored.db(),"fixtureRoot":root,
             "strategyId":scope.strategy_id,"runId":id,
+            "paperConfigId":prepared.body["body"]["configId"],
             "secondRunId":consumers["secondBacktest"]["runId"]});
         settings.serve(&restored, ready);
     }

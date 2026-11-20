@@ -3,6 +3,102 @@ use crate::service::TradeAssemblyService;
 use serde_json::{json, Value};
 use std::{fs, path::PathBuf, sync::Arc, time::Duration};
 
+pub(super) struct PaperInputs {
+    facts: crate::ports::InstalledPluginPackage,
+    sizing: crate::ports::InstalledPluginPackage,
+    broker: crate::ports::InstalledPluginPackage,
+}
+
+impl PaperInputs {
+    pub(super) fn install(s: &TradeAssemblyService, root: &std::path::Path) -> Self {
+        Self {
+            facts: super::install_execution_package(s, root, false),
+            sizing: super::install_execution_package(s, root, true),
+            broker: super::install_v2_broker_fixture(s, root, "reject"),
+        }
+    }
+
+    pub(super) fn bind(&self, s: &TradeAssemblyService, spec: &mut Value, bindings: &mut Value) {
+        use tradeassembly_plugin_sdk::execution_snapshot as obs;
+        spec["stages"]["sizing"]["substeps"][0]["config"] = json!({"tradeassembly.order_plan":{
+            "schemaVersion":"tradeassembly.order_plan_policy.v1","calculationNode":"exec_calc",
+            "semanticsVersion":"fixture.execution.v1","sourceNodes":{"account_data":"exec_account","instrument_metadata":"exec_metadata","pricing_quote":"exec_quote"},
+            "parameters":{"quantity":"0.4"},"positionAction":"buy_to_open","timeInForce":"day",
+            "feeCashCap":"1","maxPurchaseCash":"50","maxPremiumGross":"100","maxQuantity":"1",
+            "maximumAskMultiple":"1","maxSignalAgeMs":600000,"maxSnapshotAgeMs":30000,"quoteProfiles":["fixture-quote.v1"]
+        }});
+        for (id, op, package, schemas, stage, capability) in [
+            (
+                "exec_account",
+                "execution_account",
+                &self.facts,
+                vec![obs::ACCOUNT_SCHEMA],
+                "sizing",
+                "test.execution.execution_account@1",
+            ),
+            (
+                "exec_metadata",
+                "execution_metadata",
+                &self.facts,
+                vec![obs::METADATA_SCHEMA],
+                "sizing",
+                "test.execution.execution_metadata@1",
+            ),
+            (
+                "exec_quote",
+                "execution_quote",
+                &self.facts,
+                vec![obs::QUOTE_SCHEMA],
+                "sizing",
+                "test.execution.execution_quote@1",
+            ),
+            (
+                "exec_calc",
+                "plan_calculate",
+                &self.sizing,
+                vec![
+                    tradeassembly_plugin_sdk::execution_calculation::INPUT_SCHEMA,
+                    tradeassembly_plugin_sdk::execution_calculation::OUTPUT_SCHEMA,
+                ],
+                "sizing",
+                "test.execution.plan_calculate@1",
+            ),
+            (
+                "exec_broker",
+                crate::broker_submission::v2::SUBMIT_OPERATION,
+                &self.broker,
+                vec![
+                    tradeassembly_plugin_sdk::broker_v2::SUBMIT_SCHEMA,
+                    tradeassembly_plugin_sdk::broker_v2::OBSERVATION_SCHEMA,
+                ],
+                "order_strategy",
+                crate::broker_submission::v2::SUBMIT_CAPABILITY,
+            ),
+        ] {
+            let mut requirement = spec["capability_requirements"]["required"][0].clone();
+            requirement["requirement_id"] = json!(id);
+            requirement["capability"] = json!(capability);
+            requirement["required_for"] = json!(["paper"]);
+            requirement["stage_refs"] = json!([stage]);
+            requirement["substep_refs"] = json!([]);
+            requirement["dependency_refs"] = json!([]);
+            requirement["constraints"] = json!({"schema_refs":schemas,"data_shapes":[],"fields":[],"input_paths":[],"operations":[],"deterministic":false,"replayable":false});
+            spec["capability_requirements"]["required"]
+                .as_array_mut()
+                .unwrap()
+                .push(requirement);
+            bindings[id] = json!({"pluginInstanceRef":package.plugin_ref,"pluginRef":package.plugin_ref,"operationId":op});
+            if id != "exec_calc" {
+                bindings[id]["accountRef"] = json!(format!(
+                    "account://{}/fixture.paper.provider",
+                    package.plugin_ref
+                ));
+            }
+            s.runtime().storage.put_json("entitlement_grants",capability,json!({"grantId":capability,"profile":"local_full","source":"test","capability":capability,"effect":"allow","state":"active","scope":"global","sourceType":"test","sourceRef":null,"precedence":10,"limits":{},"issuedAt":null,"expiresAt":null,"revokedAt":null,"reason":null}),&super::ctx("wire-paper-grant")).unwrap();
+        }
+    }
+}
+
 pub(super) struct Settings {
     stage: PathBuf,
     issuer: String,

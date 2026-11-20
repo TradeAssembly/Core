@@ -101,6 +101,20 @@ fn activate_native_typed_execution(s:&crate::service::TradeAssemblyService,scope
  if matches!(scenario,AUTOMATIC_STREAM_CASE|STREAM_REBUILD_VALIDATION_CASE|STREAM_WARMUP_VALIDATION_CASE|STREAM_C5_PROFILE_CASE){typed["automaticExecution"]["accountHealthRefresh"]=json!({"schemaVersion":"tradeassembly.automatic_account_health_refresh.v1","refreshIntervalMs":60000});typed["automaticExecution"]["management"]=json!({"cadenceMs":1000,"maxPositionsPerRound":1,"sourceInputs":{"account_data":{"fixturePhase":{"kind":"literal","value":"managed_trigger"}},"instrument_metadata":{"fixturePhase":{"kind":"literal","value":"managed_trigger"}},"pricing_quote":{"fixturePhase":{"kind":"literal","value":"managed_trigger"}}},"reversalEvaluation":{"schemaVersion":"tradeassembly.management_reversal_evaluation.v1","originPolicy":"original_entry_capture","completionLagMs":0,"maxFramesPerStep":4,"maxSegmentObservations":8,"sourceBindings":{(STREAM_SOURCE):automatic_stream_source_config()}}});}
  if scenario==STREAM_C5_PROFILE_CASE{typed["automaticExecution"]["management"]["calendarRollover"]=json!({"schemaVersion":"tradeassembly.management_calendar_rollover.v1","triggerRef":"preopen","refreshIntervalMs":1000,"observationPolicy":"execution_session_only","sourceInputs":{}});}
  let saved=s.handle_http("POST","/product/strategy-execution-configs/save",json!({"strategyId":scope.strategy_id,"typedExecution":typed,"mode":"paper","accountMode":"paper","idempotencyKey":"normal-typed-save"}));assert_eq!(saved.status,200,"{}",saved.body);let config=saved.body["body"]["configId"].as_str().unwrap_or_else(||panic!("normal config missing: {}",saved.body));
+ if scenario=="financial_screen_auto_worker" {
+  let namespaces=["execution_configs","execution_activations","execution_runs"];
+  let before=namespaces.iter().map(|ns|s.runtime().storage.list_json(ns).unwrap()).collect::<Vec<_>>();
+  let reviewed=json!({"strategyId":scope.strategy_id,"versionId":scope.strategy_version_id,"typedExecution":typed,"mode":"paper","accountMode":"paper","accountRef":saved.body["body"]["item"]["accountRef"],"idempotencyKey":"reviewed-typed-save"});
+  for (field,value,code) in [("accountRef","account://changed-after-review/paper","typed_execution_reviewed_account_changed"),("versionId","changed-after-review","typed_execution_reviewed_revision_changed")] {
+   let mut invalid=reviewed.clone();invalid[field]=json!(value);
+   let denied=s.handle_http("POST","/product/strategy-execution-configs/save",invalid);
+   assert_eq!(denied.body["body"]["status"],"blocked","{}",denied.body);
+   assert_eq!(denied.body["body"]["error"]["code"],code,"{}",denied.body);
+   assert_eq!(namespaces.iter().map(|ns|s.runtime().storage.list_json(ns).unwrap()).collect::<Vec<_>>(),before);
+  }
+  let confirmed=s.handle_http("POST","/product/strategy-execution-configs/save",reviewed);
+  assert_eq!(confirmed.body["body"]["configId"],config,"{}",confirmed.body);
+ }
  let active=s.handle_http("POST","/product/strategy-execution-activations/activate",json!({"configId":config,"activationId":"fixture-v2-activation","accountMode":"paper","mode":"paper","idempotencyKey":"normal-typed-activation"}));assert_eq!(active.status,200,"{}",active.body);assert_eq!(active.body["body"]["run"]["orchestrator"],"typed_pipeline","{}",active.body);assert_eq!(active.body["body"]["scheduler"]["continuousExecution"],false);write_screen_interface_evidence("typed_execution",&format!("{scenario}-activation.json"),&active.body);
  let legacy=s.handle_http("POST","/product/strategy-execution-activations/fixture-v2-activation/evaluate-tick",json!({"activationId":"fixture-v2-activation","accountMode":"paper","idempotencyKey":"typed-refuses-legacy"}));assert_ne!(legacy.status,200);
 }

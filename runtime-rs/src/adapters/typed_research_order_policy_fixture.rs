@@ -465,8 +465,10 @@ fn prepare_native_held_out_source(
         typed_research_capture_plan(service, scope, bindings, "backtest", start, end, asset);
     // Preserve the selected strategy and execution assumptions. Only the later
     // market period worsens; the owning backtest must derive the loss itself.
+    // Keep the final observations level so the unchanged next-observation
+    // limit exit can fill. A still-open trade is not a held-out trade return.
     let snapshot = typed_research_fill_series_with_prices(
-        service, scope, &plan, start, end, asset, [100., 110., 90., 80., 70., 60.],
+        service, scope, &plan, start, end, asset, [100., 110., 90., 80., 80., 80.],
     );
     let source = typed_research_configuration(service, scope, &plan, &capture, &snapshot, asset);
     let mut config = configuration.clone();

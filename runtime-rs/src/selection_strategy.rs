@@ -355,40 +355,6 @@ impl SelectionStrategy {
 mod tests {
     use super::*;
     #[test]
-    fn fixed_program_keeps_literal_contexts_rules_and_exact_trade_membership() {
-        let selected = BTreeMap::from([
-            ("primary".into(), vec![instrument("B")]),
-            ("underlying".into(), vec![instrument("SPY")]),
-        ]);
-        let original = template().resolve(&selected, "B").unwrap();
-        let lifted = fixed_program(
-            &original,
-            SelectorRef {
-                market_requirement_ref: "trade".into(),
-                selector_ref: "fixed_b".into(),
-            },
-        )
-        .unwrap();
-        let fixed = BTreeMap::from([("fixed".into(), vec![instrument("B")])]);
-        assert_eq!(lifted.resolve(&fixed, "B").unwrap(), original);
-        assert!(
-            lifted.resolve(&fixed, "SPY").is_err(),
-            "context is never a trade subject"
-        );
-        assert_eq!(
-            lifted.nodes[1].context,
-            ContextTemplate::Literal {
-                context: original.nodes[1].context.clone()
-            }
-        );
-        let mut multiple = original.clone();
-        multiple.trade_instruments.push(instrument("SPY"));
-        assert!(fixed_program(&multiple, lifted.selections["fixed"].clone()).is_err());
-        let mut future = original;
-        future.version = 2;
-        assert!(fixed_program(&future, lifted.selections["fixed"].clone()).is_err());
-    }
-    #[test]
     fn selection_template_version_does_not_extend_the_legacy_wire() {
         let value = serde_json::json!({"schemaVersion":"tradeassembly.selection_strategy.v1","selections":{"primary":{"marketRequirementRef":"primary","selectorRef":"symbol"}},"tradeSelectionRef":"primary","nodes":[{"graphNodeId":"n","parameters":{},"context":{"kind":"subject","intervalMs":86400000},"inputContexts":{}}],"bindings":[],"entry":{"kind":"is_true","value":{"kind":"boolean","value":true}},"exit":{"kind":"is_true","value":{"kind":"boolean","value":false}}});
         assert!(serde_json::from_value::<DataStrategy>(value.clone()).is_err());
@@ -436,6 +402,40 @@ mod managed_tests {
             asset_class: "equity".into(),
             instrument_family: "equity".into(),
         }
+    }
+    #[test]
+    fn fixed_program_keeps_literal_contexts_rules_and_exact_trade_membership() {
+        let selected = BTreeMap::from([
+            ("primary".into(), vec![instrument("B")]),
+            ("underlying".into(), vec![instrument("SPY")]),
+        ]);
+        let original = template().resolve(&selected, "B").unwrap();
+        let lifted = fixed_program(
+            &original,
+            SelectorRef {
+                market_requirement_ref: "trade".into(),
+                selector_ref: "fixed_b".into(),
+            },
+        )
+        .unwrap();
+        let fixed = BTreeMap::from([("fixed".into(), vec![instrument("B")])]);
+        assert_eq!(lifted.resolve(&fixed, "B").unwrap(), original);
+        assert!(
+            lifted.resolve(&fixed, "SPY").is_err(),
+            "context is never a trade subject"
+        );
+        assert_eq!(
+            lifted.nodes[1].context,
+            ContextTemplate::Literal {
+                context: original.nodes[1].context.clone()
+            }
+        );
+        let mut multiple = original.clone();
+        multiple.trade_instruments.push(instrument("SPY"));
+        assert!(fixed_program(&multiple, lifted.selections["fixed"].clone()).is_err());
+        let mut future = original;
+        future.version = 2;
+        assert!(fixed_program(&future, lifted.selections["fixed"].clone()).is_err());
     }
     #[test]
     fn managed_subject_bypasses_only_membership_and_never_rewrites_selected_contexts() {

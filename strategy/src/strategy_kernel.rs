@@ -11,6 +11,7 @@ use crate::spec::{OrderType, StrategySpec};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+pub mod limit_orders;
 pub mod portfolio_capacity;
 pub mod portfolio_program;
 pub mod portfolio_vwap;

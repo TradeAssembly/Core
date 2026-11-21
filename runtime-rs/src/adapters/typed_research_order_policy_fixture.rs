@@ -289,82 +289,8 @@ fn exercise_native_typed_order_policy(
     }
     let consumers =
         typed_research_consumers(&restored, &scope, &snapshot, id, &report.body["report"]);
-    let (paper_plan, paper_capture) =
-        typed_research_capture_plan(&restored, &scope, &bindings, "paper", start, end, asset);
-    let mut prepared_request = json!({
-        "strategyId":scope.strategy_id,"versionId":scope.strategy_version_id,
-        "mode":"paper","accountMode":"paper","idempotencyKey":"wire-paper-prepare",
-        "typedExecution":{"scope":scope,"capabilityGraphRevision":paper_plan.content.plan.request.capability_graph_revision,"brokerRequirementRef":"exec_broker",
-            "automaticExecution":{"sourceInputs":{"account_data":{},"instrument_metadata":{},"pricing_quote":{}},"maxSubjectsPerOccurrence":1,
-                "management":{"cadenceMs":1000,"maxPositionsPerRound":1,
-                    "sourceInputs":{"account_data":{},"instrument_metadata":{},"pricing_quote":{}},
-                    "reversalEvaluation":{"schemaVersion":"tradeassembly.management_reversal_evaluation.v1",
-                        "originPolicy":"original_entry_capture","completionLagMs":0,"maxFramesPerStep":2,"maxSegmentObservations":8,
-                        "sourceBindings":{"research_source":{"acquisitionNode":"research_acquisition","intervalMs":1000,
-                            "origin":{"kind":"admitted_capture_start"},"parameterExtracts":{"snapshot":"/snapshot","digest":"/digest"},
-                            "input":{"instrument":{"kind":"trade_instrument_id"},"start":{"kind":"event_start_ms"},
-                                "end":{"kind":"event_end_ms"},"origin":{"kind":"origin_start_ms"},"cutoff":{"kind":"as_of_ms"},
-                                "interval":{"kind":"interval_ms"},"feed":{"kind":"literal","value":asset.feed()}}}}}}}}
-    });
-    prepared_request["typedExecution"]["automaticExecution"]["accountHealthRefresh"] = json!({"schemaVersion":"tradeassembly.automatic_account_health_refresh.v1","refreshIntervalMs":60000});
-    let prepared = restored.handle_http(
-        "POST",
-        "/product/strategy-execution-configs/save",
-        prepared_request,
-    );
-    assert_eq!(prepared.status, 200, "{}", prepared.body);
-    assert!(
-        prepared.body["body"]["configId"].as_str().is_some(),
-        "{}",
-        prepared.body
-    );
-    assert!(restored
-        .runtime()
-        .storage
-        .list_json("execution_order_plan_submissions_v2")
-        .unwrap()
-        .is_empty());
-    let now = restored.runtime().clock.now_ms();
-    let date = chrono::DateTime::from_timestamp_millis(now)
-        .unwrap()
-        .date_naive()
-        .to_string();
-    let revision = &paper_plan.content.plan.request.capability_graph_revision;
-    let calendar = crate::service::data_collections::acquire(
-        &restored,
-        crate::service::data_collections::CollectionCommand {
-            scope: scope.clone(),
-            capability_graph_revision: revision.clone(),
-            acquisition_node: "research_calendar".into(),
-            mode: "paper".into(),
-            response_schema_ref:
-                tradeassembly_plugin_sdk::session_calendar::SESSION_CALENDAR_SCHEMA.into(),
-            input: json!({"sessionDate":date}),
-        },
-        &ctx("research-paper-calendar"),
-    )
-    .unwrap();
-    let schedule = restored.handle_http(
-        "POST",
-        "/product/strategies/session-schedules/prepare",
-        json!({"schedule":crate::service::session_schedules::ScheduleCommand {
-            scope:scope.clone(), capability_graph_revision:revision.clone(),mode:"paper".into(),
-            trigger_ref:"research_paper".into(), session_date:date,
-            calendar_collection_id:calendar.collection_id.clone(),
-            execution_calendar_collection_id:calendar.collection_id,
-            knowledge_cutoff_ms:restored.runtime().clock.now_ms(),
-        }, "idempotencyKey":"research-paper-schedule"}),
-    );
-    assert_eq!(schedule.status, 200, "{}", schedule.body);
-    let dispatch = json!({"occurrenceId":schedule.body["schedule"]["occurrence"]["occurrenceId"],
-        "scope":scope,"capabilityGraphRevision":revision,"mode":"paper",
-        "subjects":{"kind":"explicit","instruments":[asset.instrument()]},
-        "eventStartMs":start,"eventEndMs":end,"intervalMs":1000,"maxFramesPerStep":2,
-        "sourceCapturesBySubject":{(asset.instrument()):{"research_source":paper_capture.capture_id}}});
-    assert!(
-        dispatch["occurrenceId"].as_str().is_some(),
-        "{}",
-        schedule.body
+    let (prepared, schedule, dispatch) = prepare_native_research_paper(
+        &restored, &scope, &bindings, start, end, asset, "native-original-paper",
     );
     let mut scheduled_evaluation = Value::Null;
     if wire.is_none() {
@@ -393,7 +319,7 @@ fn exercise_native_typed_order_policy(
         "canonical-native-policy.json",
         &json!({
             "configuration":config,"result":result,"report":report.body,"recomputation":state,
-            "consumers":consumers,"paperPreparation":prepared.body,"paperSchedule":schedule.body,"dispatchTemplate":dispatch,"scheduledEvaluation":scheduled_evaluation,
+            "consumers":consumers,"paperPreparation":prepared,"paperSchedule":schedule,"dispatchTemplate":dispatch,"scheduledEvaluation":scheduled_evaluation,
             "qualification":"native synthetic publisher, modeled historical ledger, published managed reversal policy; service recreation and exact result recomputation; no actual broker calls or installed-product qualification"
         }),
     );
@@ -433,8 +359,97 @@ fn exercise_native_typed_order_policy(
         };
         settings.serve_with_agent(&restored, json!({"dbPath":restored.db(),"fixtureRoot":root,
             "strategyId":scope.strategy_id,"runId":id,"secondRunId":consumers["secondBacktest"]["runId"],
-            "paperConfigId":prepared.body["body"]["configId"],"dispatchTemplate":dispatch}), Some(Box::new(agent)));
+            "paperConfigId":prepared["body"]["configId"],"dispatchTemplate":dispatch}), Some(Box::new(agent)));
     }
+}
+
+fn prepare_native_research_paper(
+    restored: &crate::service::TradeAssemblyService,
+    scope: &data_plans::PlanScope,
+    bindings: &Value,
+    start: i64,
+    end: i64,
+    asset: TypedResearchAsset,
+    key: &str,
+) -> (Value, Value, Value) {
+    let (paper_plan, paper_capture) =
+        typed_research_capture_plan(restored, scope, bindings, "paper", start, end, asset);
+    let mut prepared_request = json!({
+        "strategyId":scope.strategy_id,"versionId":scope.strategy_version_id,
+        "mode":"paper","accountMode":"paper","idempotencyKey":format!("{key}:prepare"),
+        "typedExecution":{"scope":scope,"capabilityGraphRevision":paper_plan.content.plan.request.capability_graph_revision,"brokerRequirementRef":"exec_broker",
+            "automaticExecution":{"sourceInputs":{"account_data":{},"instrument_metadata":{},"pricing_quote":{}},"maxSubjectsPerOccurrence":1,
+                "management":{"cadenceMs":1000,"maxPositionsPerRound":1,
+                    "sourceInputs":{"account_data":{},"instrument_metadata":{},"pricing_quote":{}},
+                    "reversalEvaluation":{"schemaVersion":"tradeassembly.management_reversal_evaluation.v1",
+                        "originPolicy":"original_entry_capture","completionLagMs":0,"maxFramesPerStep":2,"maxSegmentObservations":8,
+                        "sourceBindings":{"research_source":{"acquisitionNode":"research_acquisition","intervalMs":1000,
+                            "origin":{"kind":"admitted_capture_start"},"parameterExtracts":{"snapshot":"/snapshot","digest":"/digest"},
+                            "input":{"instrument":{"kind":"trade_instrument_id"},"start":{"kind":"event_start_ms"},
+                                "end":{"kind":"event_end_ms"},"origin":{"kind":"origin_start_ms"},"cutoff":{"kind":"as_of_ms"},
+                                "interval":{"kind":"interval_ms"},"feed":{"kind":"literal","value":asset.feed()}}}}}}}}
+    });
+    prepared_request["typedExecution"]["automaticExecution"]["accountHealthRefresh"] = json!({"schemaVersion":"tradeassembly.automatic_account_health_refresh.v1","refreshIntervalMs":60000});
+    let prepared = restored.handle_http(
+        "POST",
+        "/product/strategy-execution-configs/save",
+        prepared_request,
+    );
+    assert_eq!(prepared.status, 200, "{}", prepared.body);
+    assert!(
+        prepared.body["body"]["configId"].as_str().is_some(),
+        "{}",
+        prepared.body
+    );
+    assert!(restored
+        .runtime()
+        .storage
+        .list_json("execution_order_plan_submissions_v2")
+        .unwrap()
+        .is_empty());
+    let now = restored.runtime().clock.now_ms();
+    let date = chrono::DateTime::from_timestamp_millis(now)
+        .unwrap()
+        .date_naive()
+        .to_string();
+    let revision = &paper_plan.content.plan.request.capability_graph_revision;
+    let calendar = crate::service::data_collections::acquire(
+        restored,
+        crate::service::data_collections::CollectionCommand {
+            scope: scope.clone(),
+            capability_graph_revision: revision.clone(),
+            acquisition_node: "research_calendar".into(),
+            mode: "paper".into(),
+            response_schema_ref:
+                tradeassembly_plugin_sdk::session_calendar::SESSION_CALENDAR_SCHEMA.into(),
+            input: json!({"sessionDate":date}),
+        },
+        &ctx("research-paper-calendar"),
+    )
+    .unwrap();
+    let schedule = restored.handle_http(
+        "POST",
+        "/product/strategies/session-schedules/prepare",
+        json!({"schedule":crate::service::session_schedules::ScheduleCommand {
+            scope:scope.clone(), capability_graph_revision:revision.clone(),mode:"paper".into(),
+            trigger_ref:"research_paper".into(), session_date:date,
+            calendar_collection_id:calendar.collection_id.clone(),
+            execution_calendar_collection_id:calendar.collection_id,
+            knowledge_cutoff_ms:restored.runtime().clock.now_ms(),
+        }, "idempotencyKey":format!("{key}:schedule")}),
+    );
+    assert_eq!(schedule.status, 200, "{}", schedule.body);
+    let dispatch = json!({"occurrenceId":schedule.body["schedule"]["occurrence"]["occurrenceId"],
+        "scope":scope,"capabilityGraphRevision":revision,"mode":"paper",
+        "subjects":{"kind":"explicit","instruments":[asset.instrument()]},
+        "eventStartMs":start,"eventEndMs":end,"intervalMs":1000,"maxFramesPerStep":2,
+        "sourceCapturesBySubject":{(asset.instrument()):{"research_source":paper_capture.capture_id}}});
+    assert!(
+        dispatch["occurrenceId"].as_str().is_some(),
+        "{}",
+        schedule.body
+    );
+    (prepared.body, schedule.body, dispatch)
 }
 
 fn prepare_native_held_out_source(
@@ -642,6 +657,7 @@ fn prepare_native_variant_batch(
     let cutoff = witness.input["cutoff"].as_i64().unwrap();
     let mut configurations = Vec::new();
     let mut held_out_run_id = None;
+    let mut reviewed_paper = None;
     for (index, threshold) in [2.0, 4.0].into_iter().enumerate() {
         let version = reviewed_native_version(
             service,
@@ -694,6 +710,10 @@ fn prepare_native_variant_batch(
                 service, &scope, bindings, &next,
                 prior.event_end_ms, prior.event_end_ms + 6000, asset,
             ));
+            reviewed_paper = Some(prepare_native_research_paper(
+                service, &scope, bindings, prior.event_start_ms, prior.event_end_ms,
+                asset, "native-reviewed-paper",
+            ));
         }
         configurations.push(next);
     }
@@ -724,5 +744,9 @@ fn prepare_native_variant_batch(
     let mut result = created.body;
     result["heldOutRunId"] = json!(held_out_run_id.unwrap());
     result["heldOutVersionId"] = ids[0].clone();
+    let (prepared, schedule, dispatch) = reviewed_paper.unwrap();
+    result["paperConfigId"] = prepared["body"]["configId"].clone();
+    result["paperSchedule"] = schedule;
+    result["dispatchTemplate"] = dispatch;
     result
 }

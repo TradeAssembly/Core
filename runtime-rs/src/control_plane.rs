@@ -1118,6 +1118,9 @@ fn mcp_route_path(name: &str, command_name: &str) -> String {
 
 fn graphql_command_name(operation: &str) -> String {
     match operation {
+        "CreateBacktestBatch" => "backtest.batch.create".to_string(),
+        "ProcessBacktestBatch" => "backtest.batch.process".to_string(),
+        "BacktestBatch" | "BacktestBatches" => "backtest.run.read".to_string(),
         "CreateStrategy" => "strategy.create".to_string(),
         "PreviewStrategyImport" => "strategy.import.preview".to_string(),
         "CreateInstrumentScreen" => "strategy.instrument_screen.create".to_string(),

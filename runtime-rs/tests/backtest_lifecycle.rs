@@ -850,6 +850,7 @@ fn variant_batch_refuses_confounded_or_duplicate_variants_before_child_admission
         "authority_context",
     ] {
         let mut overridden = request.clone();
+        overridden["idempotencyKey"] = json!(format!("invalid-override-{field}"));
         overridden["requests"][0][field] = json!("request-only-context");
         let denied = service.handle_http("POST", "/backtest-batches", overridden);
         assert_eq!(
@@ -858,6 +859,7 @@ fn variant_batch_refuses_confounded_or_duplicate_variants_before_child_admission
         );
     }
     let mut changed = request.clone();
+    changed["idempotencyKey"] = json!("invalid-confounded-batch");
     changed["requests"][1]["configuration"]["costs"]["slippageBps"] = json!(1);
     let denied = service.handle_http("POST", "/backtest-batches", changed);
     assert_eq!(
@@ -866,6 +868,7 @@ fn variant_batch_refuses_confounded_or_duplicate_variants_before_child_admission
         denied.body
     );
     let mut duplicate = request;
+    duplicate["idempotencyKey"] = json!("invalid-duplicate-batch");
     duplicate["requests"][1] = duplicate["requests"][0].clone();
     let denied = service.handle_http("POST", "/backtest-batches", duplicate);
     assert_eq!(

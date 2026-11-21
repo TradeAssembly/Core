@@ -3988,7 +3988,11 @@ impl TradeAssemblyService {
             {
                 if matches!(
                     name,
-                    "tradeassembly.strategy.option_selection.create"
+                    "tradeassembly.backtest.batch.create"
+                        | "tradeassembly.backtest.batch.list"
+                        | "tradeassembly.backtest.batch.get"
+                        | "tradeassembly.backtest.batch.process"
+                        | "tradeassembly.strategy.option_selection.create"
                         | "tradeassembly.strategy.data_collection.create"
                         | "tradeassembly.strategy.order_plan.prepare"
                         | "tradeassembly.strategy.order_plan.reserve"

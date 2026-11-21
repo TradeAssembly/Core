@@ -602,7 +602,15 @@ fn prepare_native_variant_batch(
         capture.payload_sha256, original_capture.payload_sha256,
         "variants must acquire the same retained input bytes"
     );
-    let mut next = configuration.clone();
+    // Both new requests use one honest retrospective knowledge cutoff after
+    // their captures exist. Keep the original retained runs and acquisition
+    // clocks unchanged; copying the older cutoff rejects the newer receipt.
+    let common_as_of = service.runtime().clock.trusted_now_ms().unwrap();
+    assert!(common_as_of >= capture.acquisition_response.observed_at_ms);
+    assert!(common_as_of >= capture.replay_observed_at_ms);
+    let mut baseline = configuration.clone();
+    baseline.typed_evaluation.as_mut().unwrap().as_of_ms = common_as_of;
+    let mut next = baseline.clone();
     next.strategy.strategy_version_id = scope.strategy_version_id.clone();
     next.strategy.strategy_spec_hash = scope.strategy_spec_hash.clone();
     next.capability_graph.revision_id = plan.content.plan.request.capability_graph_revision.clone();
@@ -618,7 +626,7 @@ fn prepare_native_variant_batch(
         "POST",
         "/backtest-batches",
         json!({
-            "requests":[{"configuration":configuration},{"configuration":next}],
+            "requests":[{"configuration":baseline},{"configuration":next}],
             "idempotencyKey":"native-reviewed-variants"
         }),
     );

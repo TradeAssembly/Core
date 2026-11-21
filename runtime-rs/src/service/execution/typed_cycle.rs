@@ -316,9 +316,11 @@ pub(crate) fn advance(s: &TradeAssemblyService, c: Command) -> Result<Value, Str
             if config["selectionPolicy"] == "published_static" {
                 if let Some(source) = &plan.content.selection_source {
                     let published = super::super::data_strategy::program(s, &c.scope)?;
+                    // indexed_receipt/current already rebuilds and verifies
+                    // selection_sha256, including the published static selector
+                    // digest. That map is not a set of dynamic selection receipts.
                     if published.as_ref() != Some(&source.resolved_program)
                         || !source.command.selection_receipts.is_empty()
-                        || !source.selection_sha256.is_empty()
                         || source.managed_position_id.is_some()
                         || source.managed_position_sha256.is_some()
                     {

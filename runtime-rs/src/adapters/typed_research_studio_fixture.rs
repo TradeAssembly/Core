@@ -176,6 +176,15 @@ impl Settings {
         );
         TradeAssemblyService::from_runtime(service.db(), runtime)
     }
+    pub(super) fn with_checkpoint_interrupt(&self, service: &TradeAssemblyService) -> TradeAssemblyService {
+        let mut runtime = (*service.runtime()).clone();
+        runtime.plugin_operations = Arc::new(CheckpointInterrupt {
+            inner: runtime.plugin_operations.clone(),
+            storage: runtime.storage.clone(),
+            stage: self.stage.clone(),
+        });
+        TradeAssemblyService::from_runtime(service.db(), runtime)
+    }
     pub(super) fn resume_server(&self) {
         let ready: Value =
             serde_json::from_slice(&fs::read(self.stage.join("core-ready.json")).unwrap()).unwrap();
@@ -189,6 +198,15 @@ impl Settings {
                 root.join("package-store"),
             )
             .unwrap(),
+        );
+        // Reopen the same installed synthetic packages through the same native
+        // fixture host. This is deliberately not production sandbox evidence.
+        runtime.plugin_operations = Arc::new(
+            crate::adapters::plugin_operations::LocalPluginOperations::with_external_host(
+                runtime.storage.clone(), runtime.plugins.clone(), runtime.credentials.clone(),
+                runtime.plugin_packages.clone(), runtime.clock.clone(),
+                Arc::new(super::TracedFixtureSandbox),
+            ),
         );
         let service = self.configure(&TradeAssemblyService::from_runtime(
             db.to_str().unwrap(),
@@ -219,7 +237,7 @@ impl Settings {
             fs::write(&pending, serde_json::to_vec(&ready).unwrap()).unwrap();
             fs::rename(pending, self.stage.join(name)).unwrap();
             let stop = self.stage.join("stop-core");
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(420);
             axum::serve(listener, crate::http::build_router(service))
                 .with_graceful_shutdown(async move {
                     while !stop.exists() {
@@ -233,5 +251,47 @@ impl Settings {
                 .await
                 .unwrap();
         });
+    }
+}
+
+// Bounded fault injection, linked only into the disposable test executable.
+// Never edits a job, checkpoint, lease, identity or execution authority.
+struct CheckpointInterrupt {
+    inner: Arc<dyn crate::ports::PluginOperationPort>,
+    storage: Arc<dyn crate::ports::StoragePort>,
+    stage: PathBuf,
+}
+impl crate::ports::VersionedPort for CheckpointInterrupt {
+    fn descriptors(&self) -> Vec<crate::ports::PortDescriptor> { self.inner.descriptors() }
+}
+impl crate::ports::PluginOperationPort for CheckpointInterrupt {
+    fn verify_broker_boundary(&self) -> Result<(), String> { self.inner.verify_broker_boundary() }
+    fn recover_ambiguous_broker_order(&self, plan: &crate::broker_submission::BrokerOrderRecoveryPlan, context: &crate::ports::SideEffectContext) -> Result<crate::ports::PluginOperationResponse, String> {
+        self.inner.recover_ambiguous_broker_order(plan, context)
+    }
+    fn reconcile_order_v2(&self, source: &crate::broker_submission::v2::OrderPlanSource, context: &crate::ports::SideEffectContext) -> Result<crate::broker_submission::v2::RecoveryResult, String> {
+        self.inner.reconcile_order_v2(source, context)
+    }
+    fn invoke_order_v2(&self, request: &crate::ports::PluginOperationRequest, context: &crate::ports::SideEffectContext, source: &crate::broker_submission::v2::OrderPlanSource) -> Result<crate::ports::PluginOperationResponse, String> {
+        self.inner.invoke_order_v2(request, context, source)
+    }
+    fn invoke(&self, request: &crate::ports::PluginOperationRequest, context: &crate::ports::SideEffectContext) -> Result<crate::ports::PluginOperationResponse, String> {
+        if request.operation_id == "research_counter" {
+            if let Ok(id) = fs::read_to_string(self.stage.join("interrupt-job")) {
+                if let Some(job) = self.storage.get_json("session_dispatch_jobs_v1", id.trim())? {
+                    let has_checkpoint = job["results"].as_object().is_some_and(|results| results.keys().any(|key| key.starts_with("evaluate:")));
+                    if has_checkpoint && job["status"] != "complete" {
+                        let pending = self.stage.join("core-interrupted.json.pending");
+                        fs::write(&pending, serde_json::to_vec(&json!({"pid":std::process::id(),"job":job})).unwrap()).map_err(|_| "fixture_interrupt_write_failed")?;
+                        fs::rename(pending, self.stage.join("core-interrupted.json")).map_err(|_| "fixture_interrupt_write_failed")?;
+                        // The runner must kill this process. Timeout is a failure,
+                        // never permission to continue the interrupted operation.
+                        std::thread::sleep(Duration::from_secs(60));
+                        return Err("fixture_interrupt_deadline_exceeded".into());
+                    }
+                }
+            }
+        }
+        self.inner.invoke(request, context)
     }
 }

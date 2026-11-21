@@ -11,7 +11,7 @@ fn exercise_native_typed_order_policy(wire: Option<&typed_research_wire::Setting
     let (dir, base, _, _) = data_plans::tests::fixture_service(Some(operations.clone()));
     let (base, issuer, subject) = if let Some(settings) = wire {
         let (issuer, subject) = settings.owner();
-        (settings.configure(&base), issuer, subject)
+        (settings.with_checkpoint_interrupt(&settings.configure(&base)), issuer, subject)
     } else {
         // The native fixture uses actual local-process identity, just like the
         // owning dispatch fixtures. A synthetic invocation label cannot resolve

@@ -310,6 +310,22 @@ pub(crate) fn advance(s: &TradeAssemblyService, c: Command) -> Result<Value, Str
             {
                 return Err("typed_cycle_binding_mismatch".into());
             }
+            // Scheduling a fixed program retains a selection-plan provenance
+            // record, but does not turn that program into a dynamic selection.
+            // Only exact fixed-program adapters may omit the selection-head step.
+            if config["selectionPolicy"] == "published_static" {
+                if let Some(source) = &plan.content.selection_source {
+                    let published = super::super::data_strategy::program(s, &c.scope)?;
+                    if published.as_ref() != Some(&source.resolved_program)
+                        || !source.command.selection_receipts.is_empty()
+                        || !source.selection_sha256.is_empty()
+                        || source.managed_position_id.is_some()
+                        || source.managed_position_sha256.is_some()
+                    {
+                        return Err("typed_cycle_static_program_mismatch".into());
+                    }
+                }
+            }
             if let Some(management) = &automatic.management {
                 order_plans::measured("cycle.reversal", || {
                     order_plans::management::automation::validate_entry_reversal_sources(
@@ -440,7 +456,7 @@ pub(crate) fn advance(s: &TradeAssemblyService, c: Command) -> Result<Value, Str
         }
         let phase = state.phase;
         let (path, mut body) = match phase {
-            0 if plan.content.selection_source.is_some() => (
+            0 if config["selectionPolicy"] == "selected_receipt_head" => (
                 order_plans::SELECT,
                 json!({"scope":c.scope,"selection":{"activationId":c.activation_id,"planRevisionId":c.plan_revision_id}}),
             ),

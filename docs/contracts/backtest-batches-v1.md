@@ -1,0 +1,58 @@
+# Reviewed variant batches v1
+
+A batch executes two to five explicitly selected, published strategy versions.
+It does not generate or publish variants, choose parameters, enable unbound
+variable overrides, or activate a Paper deployment. The bound follows the
+current comparison contract; it is not a subscription allowance.
+
+## Authority and admission
+
+`POST /backtest-batches` accepts `requests` (ordinary backtest requests) and an
+`idempotencyKey`. Core applies the owning backtest preparation to every request
+before admitting any child. Every request must name an exact saved version; the
+ordinary latest-version fallback is unavailable. Request-only `evaluationEpoch`
+and `authorityContext` overrides (including snake-case aliases) are rejected
+before admission because they are not part of the persisted configuration.
+Versions must be distinct and belong to the same
+owned strategy. Dataset, input clocks, capital, costs, execution and other
+assumptions must match. Different version-specific capture identities require
+identical verified payloads and pinned provider operations. A changed request
+under the same owner's strategy/key is a conflict, not a new batch.
+
+Core stores the complete immutable configurations and their integrity binding
+before returning the batch identity. This admits a plan, not completed results.
+No child backtests exist until processing begins. Core retains its standalone
+capability; Desktop research allowance enforcement belongs at its host boundary.
+This API alone does not establish that Desktop admission is implemented.
+
+## Processing and recovery
+
+`POST /backtest-batches/{batch_id}/process` performs one bounded action: admit
+one missing child or advance one existing child through its owning queue. Child
+identities derive from the saved batch and case index. Duplicate calls cannot
+create another case; a repeated processing call may advance the next step.
+Concurrent evaluation uses the existing backtest queue leases and fencing.
+A saved child's manifest must match the reviewed configuration before use.
+
+`GET /backtest-batches/{batch_id}` returns the immutable manifest and child
+outcomes. `GET /backtest-batches` takes `strategyId` and lists only that caller's
+visible batches. Restart uses these records; no client-memory plan is required.
+The aggregate state is queued, running, completed, failed or canceled. Failed
+or canceled children stop batch advancement. Use the owning child's existing
+read/retry/cancel operations; do not create a replacement batch to conceal a
+failed case. The batch does not control any Paper deployment.
+
+GraphQL exposes `CreateBacktestBatch`, `BacktestBatches`, `BacktestBatch` and
+`ProcessBacktestBatch`. MCP exposes `tradeassembly.backtest.batch.create`,
+`.list`, `.get` and `.process`. Creation uses `requests` and `idempotency_key`;
+reads and processing use `batch_id`, and listing uses `strategy_id`. All surfaces
+retain invocation identity and delegate to the same owning implementation.
+
+## Required evidence
+
+The owning backtest lifecycle suite covers persisted creation without child
+admission, exact retry/conflict behavior, process restart, one durable result
+per case, shared-input refusal, duplicate-version refusal and foreign-owner
+refusal across HTTP, GraphQL and MCP. Typed capture comparability, customer-agent
+variant review, Studio controls and allowance enforcement require separate
+workflow evidence; these unit/integration cases do not qualify those outcomes.

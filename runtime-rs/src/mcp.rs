@@ -337,7 +337,11 @@ pub fn call_tool(name: &str, arguments: Value) -> Value {
             "compatible": false,
             "blockers": [{"code": "service_required", "message": "Use TradeAssemblyService-backed MCP execution for plugin provider pack compatibility."}]
         }),
-        "tradeassembly.backtest.run"
+        "tradeassembly.backtest.batch.create"
+        | "tradeassembly.backtest.batch.list"
+        | "tradeassembly.backtest.batch.get"
+        | "tradeassembly.backtest.batch.process"
+        | "tradeassembly.backtest.run"
         | "tradeassembly.backtest.get"
         | "tradeassembly.backtest.report"
         | "tradeassembly.backtest.export"
@@ -1083,6 +1087,13 @@ fn tool_specs() -> Vec<ToolSpec> {
         tool_with_metadata("tradeassembly.backtest.recompute.start","Start Typed Backtest Recompute","Admit one immutable original typed recomputation generation. Requires actual current local owner and normal research authority; never grants trading authority.",object_schema([("request",crate::service::backtest_recomputations::tool_schema("start")),("db",db_property())],["request"]),false,false,true),
         tool_with_metadata("tradeassembly.backtest.recompute.advance","Advance Typed Backtest Recompute","Perform at most one retained original typed evaluator step; exact stable key retries recover the original outcome.",object_schema([("request",crate::service::backtest_recomputations::tool_schema("advance")),("db",db_property())],["request"]),false,false,true),
         tool_with_metadata("tradeassembly.backtest.recompute.inspect","Inspect Typed Backtest Recompute","Read an owned recomputation/proof without invoking plugins or allocating a generation.",object_schema([("request",crate::service::backtest_recomputations::tool_schema("inspect")),("db",db_property())],["request"]),true,false,true),
+        tool("tradeassembly.backtest.batch.create", "Create Variant Batch", "Persist two to five explicitly reviewed immutable variants on identical verified data and execution assumptions before any backtest starts. Does not publish drafts or activate Paper.", object_schema([
+            ("requests", json!({"type":"array","minItems":2,"maxItems":5,"items":{"type":"object","properties":{"configuration":embedded_schema::<crate::backtest_contracts::BacktestConfiguration>("/properties/requests/items/properties/configuration")},"additionalProperties":true}})),
+            ("idempotency_key", string_schema("Stable key for this reviewed batch; retain it after a lost response.", None)), ("db", db_property())
+        ], ["requests", "idempotency_key"]), false),
+        tool("tradeassembly.backtest.batch.list", "List Variant Batches", "Read saved variant batches owned by the caller in one strategy.", object_schema([("strategy_id", string_schema("Owned strategy ID.", None)), ("db", db_property())], ["strategy_id"]), true),
+        tool("tradeassembly.backtest.batch.get", "Read Variant Batch", "Read exact saved configurations and durable child outcomes after restart.", object_schema([("batch_id", string_schema("Owned batch ID.", None)), ("db", db_property())], ["batch_id"]), true),
+        tool("tradeassembly.backtest.batch.process", "Advance Variant Batch", "Perform one bounded child admission or evaluation step. Repeated calls reuse the same child identities; read batch state after interruption. This does not control Paper deployments.", object_schema([("batch_id", string_schema("Owned batch ID.", None)), ("db", db_property())], ["batch_id"]), false),
         tool("tradeassembly.backtest.run", "Run Backtest", "Create a durable deterministic BacktestRun for one immutable StrategyVersion and dataset snapshot.", object_schema([("db", db_property()), ("request", backtest_request_schema()), ("strategy_id", string_schema("Strategy ID for compatibility configuration.", None)), ("strategy_version_id", string_schema("Immutable StrategyVersion ID.", None)), ("dataset_id", string_schema("Immutable dataset snapshot ID.", None)), ("purpose", string_schema("Controlled purpose.", Some("strategy_backtest_research"))), ("client", string_schema("Client context.", Some("self"))), ("idempotency_key", string_schema("Request-equivalence idempotency key.", None))], ["idempotency_key"]), false),
         tool("tradeassembly.backtest.get", "Get Backtest", "Read one durable BacktestRun and its current attempt.", object_schema([("run_id", string_schema("Backtest run ID.", None)), ("db", db_property())], ["run_id"]), true),
         tool("tradeassembly.backtest.report", "Get Backtest Report", "Project one integrity-verified completed BacktestRun into its deterministic report.", object_schema([("backtest_id", string_schema("Backtest ID.", None)), ("db", db_property())], ["backtest_id"]), true),
@@ -2247,6 +2258,10 @@ mod tests {
         "tradeassembly.provider.list",
         "tradeassembly.plugin.status",
         "tradeassembly.indicator.status",
+        "tradeassembly.backtest.batch.create",
+        "tradeassembly.backtest.batch.list",
+        "tradeassembly.backtest.batch.get",
+        "tradeassembly.backtest.batch.process",
         "tradeassembly.backtest.run",
         "tradeassembly.backtest.get",
         "tradeassembly.backtest.report",

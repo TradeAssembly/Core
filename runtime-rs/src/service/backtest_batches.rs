@@ -121,6 +121,39 @@ fn prepare(service: &TradeAssemblyService, body: &Value) -> Result<Batch, Servic
         .and_then(Value::as_str)
         .and_then(|key| IdempotencyKey::new(key).ok())
         .ok_or_else(|| ServiceResponse::bad_request("backtest_batch_idempotency_required"))?;
+    // Batch review names exact saved versions; compatibility requests must
+    // never inherit the ordinary single-run "latest version" fallback.
+    for request in requests {
+        // Child requests are reconstructed from immutable configurations. Do
+        // not accept request-only context that would be lost on restart.
+        if [
+            "evaluationEpoch",
+            "evaluation_epoch",
+            "authorityContext",
+            "authority_context",
+        ]
+        .iter()
+        .any(|field| request.get(*field).is_some())
+        {
+            return Err(ServiceResponse::bad_request(
+                "backtest_batch_context_override_unsupported",
+            ));
+        }
+        let selected = request
+            .get("configuration")
+            .and_then(|configuration| configuration.get("strategy"))
+            .and_then(|strategy| strategy.get("strategyVersionId"))
+            .or_else(|| request.get("strategyVersionId"))
+            .or_else(|| request.get("strategy_version_id"));
+        if selected
+            .and_then(Value::as_str)
+            .is_none_or(|id| id.trim().is_empty())
+        {
+            return Err(ServiceResponse::bad_request(
+                "backtest_batch_version_required",
+            ));
+        }
+    }
     let configurations = requests
         .iter()
         .map(|request| backtest_lifecycle::prepare_configuration(service, request))

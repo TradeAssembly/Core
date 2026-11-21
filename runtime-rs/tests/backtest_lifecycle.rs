@@ -829,6 +829,34 @@ fn variant_batch_refuses_confounded_or_duplicate_variants_before_child_admission
     let (_file, path) = service_path();
     let service = TradeAssemblyService::test_local(&path);
     let request = batch_request(&service, "variant-batch-invalid");
+    let implicit = service.handle_http(
+        "POST",
+        "/backtest-batches",
+        json!({
+            "idempotencyKey":"implicit-batch-version",
+            "requests":[{"strategyId":"strategy-1","datasetId":"dataset-1"}, request["requests"][1]]
+        }),
+    );
+    assert_eq!(
+        implicit.body["error"]["code"], "backtest_batch_version_required",
+        "{}",
+        implicit.body
+    );
+
+    for field in [
+        "evaluationEpoch",
+        "evaluation_epoch",
+        "authorityContext",
+        "authority_context",
+    ] {
+        let mut overridden = request.clone();
+        overridden["requests"][0][field] = json!("request-only-context");
+        let denied = service.handle_http("POST", "/backtest-batches", overridden);
+        assert_eq!(
+            denied.body["error"]["code"],
+            "backtest_batch_context_override_unsupported"
+        );
+    }
     let mut changed = request.clone();
     changed["requests"][1]["configuration"]["costs"]["slippageBps"] = json!(1);
     let denied = service.handle_http("POST", "/backtest-batches", changed);
@@ -912,5 +940,61 @@ fn variant_batch_keeps_owner_authority_on_create_read_and_process() {
         .status
             >= 400
     );
+    let denied = bob.call_mcp_tool(
+        "tradeassembly.backtest.batch.process",
+        json!({"batch_id":id}),
+    );
+    assert_eq!(denied["isError"], true, "{denied}");
+    let denied = bob.execute_graphql(json!({
+        "operationName":"ProcessBacktestBatch", "query":"mutation ProcessBacktestBatch($batchId: String!) { processBacktestBatch(batchId: $batchId) }",
+        "variables":{"batchId":id}
+    }));
+    assert!(denied.get("errors").is_some(), "{denied}");
     assert!(base.runtime().backtests.list_runs().unwrap().is_empty());
+}
+
+#[test]
+fn variant_batch_graphql_and_mcp_share_the_durable_http_identity() {
+    let (_file, path) = service_path();
+    let service = TradeAssemblyService::test_local(&path);
+    let request = batch_request(&service, "variant-batch-surfaces");
+    let created = service.execute_graphql(json!({
+        "operationName":"CreateBacktestBatch",
+        "query":"mutation CreateBacktestBatch($request: JSON!) { createBacktestBatch(request: $request) }",
+        "variables":{"request":request}
+    }));
+    assert!(created.get("errors").is_none(), "{created}");
+    let id = created["data"]["createBacktestBatch"]["batchId"]
+        .as_str()
+        .unwrap();
+    let duplicate = service.call_mcp_tool(
+        "tradeassembly.backtest.batch.create",
+        json!({
+            "requests":request["requests"],"idempotency_key":request["idempotencyKey"]
+        }),
+    );
+    assert_eq!(duplicate["isError"], false, "{duplicate}");
+    assert_eq!(duplicate["structuredContent"]["batchId"], id);
+    let advanced = service.call_mcp_tool(
+        "tradeassembly.backtest.batch.process",
+        json!({"batch_id":id}),
+    );
+    assert_eq!(advanced["isError"], false, "{advanced}");
+    assert_eq!(service.runtime().backtests.list_runs().unwrap().len(), 1);
+    let restored = TradeAssemblyService::test_local(&path);
+    let read = restored.execute_graphql(json!({
+        "operationName":"BacktestBatch", "query":"query BacktestBatch($batchId: String!) { backtestBatch(batchId: $batchId) }",
+        "variables":{"batchId":id}
+    }));
+    assert!(read.get("errors").is_none(), "{read}");
+    assert_eq!(
+        read["data"]["backtestBatch"]["cases"],
+        advanced["structuredContent"]["cases"]
+    );
+    let listed = restored.call_mcp_tool(
+        "tradeassembly.backtest.batch.list",
+        json!({"strategy_id":"strategy-1"}),
+    );
+    assert_eq!(listed["isError"], false, "{listed}");
+    assert_eq!(listed["structuredContent"]["batches"][0]["batchId"], id);
 }

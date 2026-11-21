@@ -3237,6 +3237,17 @@ impl TradeAssemblyService {
                 )
                 .body
             }
+            "CreateBacktestBatch" => {
+                backtest_batches::create(self, nested_graphql_request(&variables)).body
+            }
+            "BacktestBatches" => backtest_batches::list(self, &variables).body,
+            "BacktestBatch" => {
+                backtest_batches::get(self, variables["batchId"].as_str().unwrap_or_default()).body
+            }
+            "ProcessBacktestBatch" => {
+                backtest_batches::process(self, variables["batchId"].as_str().unwrap_or_default())
+                    .body
+            }
             "BacktestRuns" => self.dispatch_http("GET", "/backtests", variables).body,
             "BacktestRun" => {
                 backtest_lifecycle::get(self, variables["runId"].as_str().unwrap_or_default()).body
@@ -4616,6 +4627,23 @@ impl TradeAssemblyService {
                     payload,
                 );
             }
+            "tradeassembly.backtest.batch.create" => backtest_batches::create(
+                self,
+                json!({
+                    "requests":arguments["requests"],"idempotencyKey":arguments["idempotency_key"],
+                }),
+            )
+            .body,
+            "tradeassembly.backtest.batch.list" => {
+                backtest_batches::list(self, &json!({"strategyId":arguments["strategy_id"]})).body
+            }
+            "tradeassembly.backtest.batch.get" => {
+                backtest_batches::get(self, arguments["batch_id"].as_str().unwrap_or_default()).body
+            }
+            "tradeassembly.backtest.batch.process" => {
+                backtest_batches::process(self, arguments["batch_id"].as_str().unwrap_or_default())
+                    .body
+            }
             "tradeassembly.backtest.run" => {
                 backtest_lifecycle::create(self, nested_graphql_request(&arguments)).body
             }
@@ -5604,6 +5632,10 @@ pub const GRAPHQL_OPERATIONS: &[&str] = &[
     "CreateStrategyShareSnapshot",
     "RevokeStrategyShareSnapshot",
     "RunBacktest",
+    "CreateBacktestBatch",
+    "BacktestBatches",
+    "BacktestBatch",
+    "ProcessBacktestBatch",
     "CreateRobustnessRun",
     "ProcessRobustnessRun",
     "CancelRobustnessRun",
@@ -5757,6 +5789,8 @@ type Query {
   datasetIngestionGet(ingestionId: String!): JSON!
   datasetIngestionStatus(ingestionId: String!): JSON!
   verifyDatasetIngestion(ingestionId: String!): JSON!
+  backtestBatches(strategyId: String!): JSON!
+  backtestBatch(batchId: String!): JSON!
   backtestRuns: JSON!
   backtestRun(runId: String!): JSON!
   backtestReport(runId: String!): JSON!
@@ -5873,6 +5907,8 @@ type Mutation {
   observeStudioSetup(instanceRef: String!, mode: String!, idempotencyKey: String!): JSON!
   cancelBacktest(runId: String!, idempotencyKey: String): JSON!
   retryBacktest(runId: String!, idempotencyKey: String): JSON!
+  createBacktestBatch(request: JSON!): JSON!
+  processBacktestBatch(batchId: String!): JSON!
   processBacktest(runId: String!, worker: String): JSON!
   replayBacktest(runId: String!): JSON!
   backtestReportExport(backtestId: String!, exportKind: String): JSON!
@@ -6146,6 +6182,12 @@ fn mcp_object_authorization_route(name: &str) -> Option<&'static str> {
         "tradeassembly.dataset_ingestion.cancel" => {
             Some("/dataset-ingestions/{ingestion_id}/cancel")
         }
+        "tradeassembly.backtest.batch.create" | "tradeassembly.backtest.batch.list" => {
+            Some("/backtest-batches")
+        }
+        "tradeassembly.backtest.batch.get" | "tradeassembly.backtest.batch.process" => {
+            Some("/backtest-batches/{batch_id}")
+        }
         "tradeassembly.backtest.run" => Some("/backtests"),
         "tradeassembly.backtest.get"
         | "tradeassembly.backtest.report"
@@ -6228,6 +6270,8 @@ fn graphql_object_authorization_route(operation: &str) -> Option<&'static str> {
         | "DatasetIngestionStatus"
         | "CancelDatasetIngestion"
         | "VerifyDatasetIngestion" => Some("/dataset-ingestions/{ingestion_id}"),
+        "CreateBacktestBatch" | "BacktestBatches" => Some("/backtest-batches"),
+        "BacktestBatch" | "ProcessBacktestBatch" => Some("/backtest-batches/{batch_id}"),
         "RunBacktest" => Some("/backtests"),
         "CreateResearchComparison" => Some("/research-comparisons"),
         "CreateRobustnessRun" | "CreateDerivativesAnalysis" => Some("/backtests/{source_run_id}"),
@@ -6768,6 +6812,10 @@ fn graphql_field(operation: &str) -> &'static str {
         "AcknowledgeAlert" => "acknowledgeAlert",
         "CreateStrategyShareSnapshot" => "createStrategyShareSnapshot",
         "RevokeStrategyShareSnapshot" => "revokeStrategyShareSnapshot",
+        "CreateBacktestBatch" => "createBacktestBatch",
+        "BacktestBatches" => "backtestBatches",
+        "BacktestBatch" => "backtestBatch",
+        "ProcessBacktestBatch" => "processBacktestBatch",
         "RunBacktest" => "runBacktest",
         "CreateRobustnessRun" => "createRobustnessRun",
         "ProcessRobustnessRun" => "processRobustnessRun",

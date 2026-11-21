@@ -951,6 +951,14 @@ impl TradeAssemblyService {
             Ok(claims) => claims,
             Err(_) => return Err(ServiceResponse::unauthorized("studio_identity_invalid")),
         };
+        // Typed execution and background work resolve this exact verified actor.
+        // Project only authenticated claims; never synthesize or extend expiry.
+        self.register_verified_invocation_identity(
+            &claims.subject,
+            &claims,
+            self.runtime.clock.now_ms(),
+        )
+        .map_err(|_| ServiceResponse::unauthorized("studio_identity_projection_unavailable"))?;
         let principal = auth::SessionPrincipal {
             provider: "oidc".to_string(),
             issuer: claims.issuer,
@@ -7666,5 +7674,91 @@ mod snapshot_identity_tests {
                 assert!(response.body.get("factsheet").is_none());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod studio_identity_projection_tests {
+    use super::*;
+    use crate::adapters::local::system::LocalOidcIdentity;
+    use crate::ports::{IdentityPort, TrustedStudioSession};
+
+    #[test]
+    fn verified_studio_identity_survives_restart_refresh_and_rejects_invalid_assertions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("studio.db");
+        let db = db.to_str().unwrap();
+        let base = TradeAssemblyService::test_local(db);
+        let token = "synthetic-studio-projection-token-with-32-bytes";
+        let issuer = "https://studio-projection.example.test";
+        let audience = "studio-projection";
+        let identity = || {
+            LocalOidcIdentity::with_trusted_studio_credential(
+                db,
+                issuer,
+                audience,
+                Some(token.into()),
+            )
+            .unwrap()
+        };
+        let mut runtime = (*base.runtime()).clone();
+        runtime.identity = Arc::new(identity());
+        let service = TradeAssemblyService::from_runtime(db, runtime);
+        let now = service.runtime().clock.now_ms();
+        let actor = crate::adapters::studio_identity::stable_actor(issuer, "alice");
+        let mut assertion = TrustedStudioSession {
+            issuer: issuer.into(),
+            subject: "alice".into(),
+            actor: actor.clone(),
+            audience: vec![audience.into()],
+            display_name: "Synthetic Alice".into(),
+            email: None,
+            expires_at_ms: now + 60_000,
+        };
+        assert!(identity().resolve(&actor, now).is_err());
+        let (signed_in, _) = service
+            .authenticated_studio_invocation(Some(token), Some(assertion.clone()))
+            .unwrap();
+        assert_eq!(
+            signed_in.responsible_human_identity(),
+            Some((issuer, actor.as_str()))
+        );
+        let original = identity().resolve(&actor, now).unwrap();
+        assert_eq!(original.expires_at_ms, assertion.expires_at_ms);
+        assert_eq!(original.subject, actor);
+        assert!(identity().resolve(&actor, assertion.expires_at_ms).is_err());
+        // Reload the owning adapter and refresh only through verified transport.
+        assertion.expires_at_ms += 60_000;
+        service
+            .authenticated_studio_invocation(Some(token), Some(assertion.clone()))
+            .unwrap();
+        let refreshed = identity().resolve(&actor, now).unwrap();
+        assert_eq!(refreshed.expires_at_ms, assertion.expires_at_ms);
+        for case in 0..5 {
+            let mut bad = assertion.clone();
+            let mut credential = token;
+            match case {
+                0 => credential = "wrong-synthetic-transport",
+                1 => bad.expires_at_ms = now - 1,
+                2 => bad.actor = "forged-actor".into(),
+                3 => bad.issuer = "https://foreign.example.test".into(),
+                _ => bad.audience = vec!["foreign-audience".into()],
+            }
+            assert!(service
+                .authenticated_studio_invocation(Some(credential), Some(bad))
+                .is_err());
+            assert_eq!(identity().resolve(&actor, now).unwrap(), refreshed);
+        }
+        let mut bob = assertion;
+        bob.subject = "bob".into();
+        bob.actor = crate::adapters::studio_identity::stable_actor(issuer, "bob");
+        service
+            .authenticated_studio_invocation(Some(token), Some(bob.clone()))
+            .unwrap();
+        assert_eq!(
+            identity().resolve(&bob.actor, now).unwrap().subject,
+            bob.actor
+        );
+        assert_eq!(identity().resolve(&actor, now).unwrap(), refreshed);
     }
 }

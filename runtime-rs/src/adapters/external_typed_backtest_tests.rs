@@ -198,7 +198,7 @@ fn install_typed_research_package(
         ("schema://test/series@1", series),
         ("schema://fixture-typed-research/state@1", state_schema),
         (EVALUATION_RESPONSE_SCHEMA, json!({"type":"object"})),
-        (tradeassembly_plugin_sdk::session_calendar::SESSION_CALENDAR_SCHEMA, json!({"type":"object"})),
+        (tradeassembly_plugin_sdk::session_calendar::SESSION_CALENDAR_SCHEMA, tradeassembly_plugin_sdk::session_calendar::schema()),
         (
             "schema://fixture-typed-research/acquisition@1",
             json!({"type":"object"}),

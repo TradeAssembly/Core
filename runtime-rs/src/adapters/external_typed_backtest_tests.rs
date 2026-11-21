@@ -1222,3 +1222,5 @@ include!("typed_recompute_fixture.rs");
 mod typed_research_wire { include!("typed_research_studio_fixture.rs"); }
 
 include!("typed_research_limit_result_fixture.rs");
+
+include!("typed_research_order_policy_fixture.rs");

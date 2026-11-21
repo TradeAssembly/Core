@@ -7,6 +7,7 @@ pub(super) struct PaperInputs {
     facts: crate::ports::InstalledPluginPackage,
     sizing: crate::ports::InstalledPluginPackage,
     broker: crate::ports::InstalledPluginPackage,
+    research: bool,
 }
 
 impl PaperInputs {
@@ -15,6 +16,16 @@ impl PaperInputs {
             facts: super::install_execution_package(s, root, false),
             sizing: super::install_execution_package(s, root, true),
             broker: super::install_v2_broker_fixture(s, root, "reject"),
+            research: false,
+        }
+    }
+
+    pub(super) fn install_research(s: &TradeAssemblyService, root: &std::path::Path) -> Self {
+        Self {
+            facts: super::install_execution_package(s, root, false),
+            sizing: super::install_execution_package_with_modes(s, root, true, false, true),
+            broker: super::install_v2_broker_fixture(s, root, "reject"),
+            research: true,
         }
     }
 
@@ -27,6 +38,18 @@ impl PaperInputs {
             "feeCashCap":"1","maxPurchaseCash":"50","maxPremiumGross":"100","maxQuantity":"1",
             "maximumAskMultiple":"1","maxSignalAgeMs":600000,"maxSnapshotAgeMs":30000,"quoteProfiles":["fixture-quote.v1"]
         }});
+        if self.research {
+            spec["stages"]["order_strategy"]["policy"]["allowed_order_types"] = json!(["limit"]);
+            spec["stages"]["exit_policy"]["config"] = json!({"tradeassembly.managed_exit.v1":{
+                "entryBasis":"provider_final_gross_excluding_fees",
+                "rules":{"schemaVersion":"tradeassembly.position_exit_rules.v1","priceBasis":"bid","stopLossRatio":null,"trailingRatio":null,"trailingStart":null,"reversalSignal":"typed.exit","precedence":["reversal"],"maxQuoteAgeMs":30000},
+                "feeCashCap":"1","maxLimitSlippageRatio":"0.01","timeInForce":"day","maxReversalAgeMs":30000
+            }});
+            spec["stages"]["exit_policy"]["policy"]["triggers"] =
+                json!([{"id":"reversal","kind":"indicator","scope":"full_position"}]);
+            spec["stages"]["exit_policy"]["policy"]["composition"] = json!("priority");
+            spec["stages"]["exit_policy"]["policy"]["precedence"] = json!(["reversal"]);
+        }
         for (id, op, package, schemas, stage, capability) in [
             (
                 "exec_account",
@@ -78,7 +101,11 @@ impl PaperInputs {
             let mut requirement = spec["capability_requirements"]["required"][0].clone();
             requirement["requirement_id"] = json!(id);
             requirement["capability"] = json!(capability);
-            requirement["required_for"] = json!(["paper"]);
+            requirement["required_for"] = if self.research && id == "exec_calc" {
+                json!(["paper", "backtest"])
+            } else {
+                json!(["paper"])
+            };
             requirement["stage_refs"] = json!([stage]);
             requirement["substep_refs"] = json!([]);
             requirement["dependency_refs"] = json!([]);

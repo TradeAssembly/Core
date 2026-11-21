@@ -422,6 +422,61 @@ pub(crate) fn validate_inventory_readiness(
     }
     Ok(())
 }
+/// Research uses the same full-position reversal close pricing as Paper.
+/// Other triggers require their own historical state model and are not inferred.
+pub(crate) fn validate_research_reversal_policy(policy: &ExitPolicy) -> Result<(), String> {
+    policy.rules.validate()?;
+    if policy.time_in_force != "day"
+        || policy.rules.reversal_signal.as_deref() != Some("typed.exit")
+        || policy.rules.precedence != [rules::Trigger::Reversal]
+        || policy.rules.stop_loss_ratio.is_some()
+        || policy.rules.trailing_ratio.is_some()
+        || policy.rules.trailing_activation.is_some()
+    {
+        return Err("typed_backtest_managed_exit_model_unsupported".into());
+    }
+    Ok(())
+}
+fn close_limit_price(
+    policy: &ExitPolicy,
+    metadata: &InstrumentMetadata,
+    quote: &Quote,
+) -> Result<Decimal, String> {
+    let raw = quote
+        .bid
+        .required()?
+        .multiply(
+            "1".parse::<Decimal>()?
+                .checked_subtract(policy.max_limit_slippage_ratio)?,
+        )?
+        .round(12, Rounding::Floor)?;
+    let tick = *metadata.price_increment.required()?;
+    raw.checked_divide(tick, 0, Rounding::Floor)?
+        .multiply(tick)?
+        .round(12, Rounding::Exact)
+}
+pub(crate) fn research_reversal_close(
+    policy: &ExitPolicy,
+    metadata: &InstrumentMetadata,
+    quote: &Quote,
+    quantity: Decimal,
+    available: Decimal,
+) -> Result<(Decimal, bool), String> {
+    validate_research_reversal_policy(policy)?;
+    if quantity
+        .compare(*metadata.minimum_quantity.required()?)?
+        .is_lt()
+        || !quantity.is_multiple(*metadata.quantity_increment.required()?)?
+    {
+        return Err("managed_close_lot_invalid".into());
+    }
+    let limit = close_limit_price(policy, metadata, quote)?;
+    if !limit.positive() {
+        return Err("managed_close_limit_invalid".into());
+    }
+    Ok((limit, !available.compare(policy.fee_cash_cap)?.is_lt()))
+}
+
 pub(crate) fn validate_automatic_policy(policy: &ExitPolicy) -> Result<(), String> {
     if policy.rules.reversal_signal.is_some() {
         return Err("management_automation_reversal_evidence_unsupported".into());
@@ -1318,20 +1373,7 @@ pub fn advance(
         {
             return Err("managed_close_lot_invalid".into());
         }
-        let raw = f
-            .quote
-            .bid
-            .required()?
-            .multiply(
-                "1".parse::<Decimal>()?
-                    .checked_subtract(pos.policy.max_limit_slippage_ratio)?,
-            )?
-            .round(12, Rounding::Floor)?;
-        let tick = *m.price_increment.required()?;
-        let limit = raw
-            .checked_divide(tick, 0, Rounding::Floor)?
-            .multiply(tick)?
-            .round(12, Rounding::Exact)?;
+        let limit = close_limit_price(&pos.policy, m, &f.quote)?;
         if !limit.positive() {
             return Err("managed_close_limit_invalid".into());
         }
@@ -1687,20 +1729,7 @@ fn snapshot_in_round(s: &TradeAssemblyService, p: &OrderPlan) -> Result<OrderPla
             .get_json(CASH, &p.account_key)?
             .ok_or("managed_fee_reservation_missing")?,
     )?;
-    let tick = *f.metadata.price_increment.required()?;
-    let raw = f
-        .quote
-        .bid
-        .required()?
-        .multiply(
-            "1".parse::<Decimal>()?
-                .checked_subtract(pos.policy.max_limit_slippage_ratio)?,
-        )?
-        .round(12, Rounding::Floor)?;
-    let limit = raw
-        .checked_divide(tick, 0, Rounding::Floor)?
-        .multiply(tick)?
-        .round(12, Rounding::Exact)?;
+    let limit = close_limit_price(&pos.policy, &f.metadata, &f.quote)?;
     let mut expected_policy = entry.policy.clone();
     expected_policy.position_action = PositionAction::SellToClose;
     expected_policy.fee_cash_cap = pos.policy.fee_cash_cap;

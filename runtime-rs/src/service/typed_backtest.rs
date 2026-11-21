@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tradeassembly_plugin_sdk::data_evaluation::EvaluationWindow;
+pub(super) mod order_policy;
 const PROGRESS: &str = "typed_backtest_progress_v1";
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 static NONCE: AtomicU64 = AtomicU64::new(0);
@@ -102,6 +103,11 @@ fn validate_strategy(
     {
         return Err("typed_backtest_required_stage_unsupported".into());
     }
+    let policy_model = c
+        .typed_evaluation
+        .as_ref()
+        .and_then(|b| b.order_policy_model.as_ref());
+    let entry_only = policy_model.is_some_and(|m| m.exit_policy_sha256.is_none());
     for (stage, operation) in [
         (StageName::Inputs, "market_data.bars.read@1"),
         (StageName::Universe, "universe.static.select@1"),
@@ -114,12 +120,29 @@ fn validate_strategy(
         (StageName::MarketClock, "calendar.session.resolve@1"),
     ] {
         let view = spec.stages.view(&stage);
-        if !view.enabled || !view.config.is_empty() || view.substeps.len() != 1 {
+        if entry_only && stage == StageName::ExitPolicy {
+            if view.enabled {
+                return Err("typed_backtest_entry_only_exit_enabled".into());
+            }
+            continue;
+        }
+        let managed_exit = policy_model.is_some() && stage == StageName::ExitPolicy;
+        let stage_config_valid = if managed_exit {
+            view.config.len() == 1 && view.config.contains_key("tradeassembly.managed_exit.v1")
+        } else {
+            view.config.is_empty()
+        };
+        if !view.enabled || !stage_config_valid || view.substeps.len() != 1 {
             return Err("typed_backtest_required_stage_unsupported".into());
         }
         let step = &view.substeps[0];
+        let step_config_valid = if policy_model.is_some() && stage == StageName::Sizing {
+            step.config.len() == 1 && step.config.contains_key("tradeassembly.order_plan")
+        } else {
+            step.config.is_empty()
+        };
         if step.operation_ref != operation
-            || !step.config.is_empty()
+            || !step_config_valid
             || step.expression.is_some()
             || step.state.is_some()
             || step.option_selection.is_some()
@@ -149,25 +172,31 @@ fn validate_strategy(
         &spec.stages.order_strategy.policy,
         &c.execution.time_in_force,
     )?;
-    if exit.monitoring != [ExitMonitoringMode::Synthetic]
-        || exit.triggers.len() != 1
-        || exit.triggers[0].kind != ExitTriggerKind::Indicator
-        || exit.triggers[0].scope != ExitScope::FullPosition
-        || !matches!(
-            (&exit.end_of_data, &c.end_of_data),
-            (
-                EndOfDataBehavior::PreserveOpenPositions,
-                EndOfDataPolicy::MarkToMarket
-            ) | (
-                EndOfDataBehavior::CloseSyntheticPositions,
-                EndOfDataPolicy::ForceClose
-            )
-        )
+    if !entry_only
+        && (exit.monitoring != [ExitMonitoringMode::Synthetic]
+            || exit.triggers.len() != 1
+            || exit.triggers[0].kind != ExitTriggerKind::Indicator
+            || exit.triggers[0].scope != ExitScope::FullPosition
+            || !matches!(
+                (&exit.end_of_data, &c.end_of_data),
+                (
+                    EndOfDataBehavior::PreserveOpenPositions,
+                    EndOfDataPolicy::MarkToMarket
+                ) | (
+                    EndOfDataBehavior::CloseSyntheticPositions,
+                    EndOfDataPolicy::ForceClose
+                )
+            ))
     {
         return Err("typed_backtest_exit_stage_unsupported".into());
     }
     let order = &spec.stages.order_strategy.policy;
-    if order.allowed_order_types != [OrderType::Market]
+    if order.allowed_order_types
+        != [if policy_model.is_some() {
+            OrderType::Limit
+        } else {
+            OrderType::Market
+        }]
         || order.multi_leg_mode != MultiLegMode::NotApplicable
         || order.conditional_orders_allowed
         || spec.stages.price_policy.policy.expression.is_some()
@@ -433,7 +462,11 @@ pub(crate) fn validate_configuration(
     if !b.validate() || !c.validate().ready || b.as_of_ms > s.runtime().clock.trusted_now_ms()? {
         return Err("typed_backtest_config_invalid".into());
     }
-    crate::backtest_engine::validate_typed_model(c)?;
+    if b.order_policy_model.is_some() {
+        order_policy::validate(s, c)?;
+    } else {
+        crate::backtest_engine::validate_typed_model(c)?;
+    }
     validate_strategy(s, c)?;
     let plan = data_plans::current(s, &b.plan_revision_id)?;
     if plan.revision_sha256 != b.plan_revision_sha256
@@ -869,6 +902,20 @@ pub(crate) fn advance(
             return Ok(None);
         }
         let (evidence, signals) = evidence(s, m, &state, false)?;
+        if b.order_policy_model.is_some() {
+            return order_policy::execute(
+                s,
+                m,
+                version,
+                snapshot,
+                &state,
+                evidence,
+                &signals,
+                s.runtime().clock.now_ms(),
+                Some(&lease),
+                None,
+            );
+        }
         crate::backtest_engine::execute_typed(
             m,
             version,
@@ -895,14 +942,72 @@ pub(super) fn finish_recompute(
     owner(s, m)?;
     expected.verify()?;
     let (evidence, signals) = evidence(s, m, state, true)?;
-    let mut recomputed = crate::backtest_engine::execute_typed(
+    let recomputed = if m
+        .content
+        .configuration
+        .typed_evaluation
+        .as_ref()
+        .is_some_and(|b| b.order_policy_model.is_some())
+    {
+        order_policy::execute(
+            s,
+            m,
+            version,
+            snapshot,
+            state,
+            evidence,
+            &signals,
+            expected.created_at_ms,
+            None,
+            None,
+        )?
+        .ok_or("typed_backtest_original_calculation_missing")?
+    } else {
+        crate::backtest_engine::execute_typed(
+            m,
+            version,
+            snapshot,
+            &signals,
+            evidence,
+            expected.created_at_ms,
+        )?
+    };
+    compare_recomputed(expected, recomputed)
+}
+
+pub(super) fn advance_policy_recompute(
+    s: &TradeAssemblyService,
+    m: &BacktestRunManifest,
+    version: &Value,
+    snapshot: &DatasetSnapshot,
+    expected: &BacktestResult,
+    state: &Progress,
+    lease: &crate::ports::LeaseClaim,
+    key: &str,
+) -> Result<Option<super::backtest_recomputations::Proof>, String> {
+    owner(s, m)?;
+    expected.verify()?;
+    let (evidence, signals) = evidence(s, m, state, true)?;
+    order_policy::execute(
+        s,
         m,
         version,
         snapshot,
-        &signals,
+        state,
         evidence,
+        &signals,
         expected.created_at_ms,
-    )?;
+        Some(lease),
+        Some(key),
+    )?
+    .map(|result| compare_recomputed(expected, result))
+    .transpose()
+}
+
+fn compare_recomputed(
+    expected: &BacktestResult,
+    mut recomputed: BacktestResult,
+) -> Result<super::backtest_recomputations::Proof, String> {
     let original = expected
         .content
         .typed_evaluation
@@ -921,11 +1026,24 @@ pub(super) fn finish_recompute(
         semantic_sha256: actual.semantic_sha256.clone(),
         evaluation_receipt_sha256: actual.evaluation_receipts.clone(),
         final_checkpoint_sha256: actual.final_checkpoint_sha256.clone(),
+        order_calculation_receipt_sha256: actual
+            .order_policy
+            .as_ref()
+            .map(|p| p.calculation_receipts.clone()),
         proof_sha256: String::new(),
     };
     let normalized = recomputed.content.typed_evaluation.as_mut().unwrap();
     normalized.evaluation_receipts = original.evaluation_receipts.clone();
     normalized.final_checkpoint_sha256 = original.final_checkpoint_sha256.clone();
+    match (&mut normalized.order_policy, &original.order_policy) {
+        (Some(actual), Some(original))
+            if actual.calculation_receipts.len() == original.calculation_receipts.len() =>
+        {
+            actual.calculation_receipts = original.calculation_receipts.clone();
+        }
+        (None, None) => {}
+        _ => return Err("typed_backtest_replay_order_policy_mismatch".into()),
+    }
     if recomputed.content != expected.content {
         return Err("typed_backtest_replay_mismatch".into());
     }

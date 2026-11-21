@@ -3,6 +3,11 @@ fn install_execution_package(s:&crate::service::TradeAssemblyService,root:&std::
  install_execution_package_with_health(s,root,calculator,false)
 }
 fn install_execution_package_with_health(s:&crate::service::TradeAssemblyService,root:&std::path::Path,calculator:bool,health:bool)->InstalledPluginPackage{
+ install_execution_package_with_modes(s,root,calculator,health,false)
+}
+fn install_execution_package_with_modes(s:&crate::service::TradeAssemblyService,root:&std::path::Path,calculator:bool,health:bool,research:bool)->InstalledPluginPackage{
+ assert!(!research||calculator,"research applies only to the pure calculator");
+ let modes=if research{vec!["paper","backtest"]}else{vec!["paper"]};
  assert!(!health||!calculator,"only explicit math facts package declares health");
  use crate::adapters::plugin_packages::data_package_tests::{archive_files,materials};
  use tradeassembly_plugin_sdk::{execution_snapshot as obs,execution_calculation as calc};
@@ -17,7 +22,7 @@ fn install_execution_package_with_health(s:&crate::service::TradeAssemblyService
  let mut operations=vec![];
  for (opid,schema) in if calculator{vec![("plan_calculate",calc::OUTPUT_SCHEMA)]}else{vec![("execution_account",obs::ACCOUNT_SCHEMA),("execution_metadata",obs::METADATA_SCHEMA),("execution_quote",obs::QUOTE_SCHEMA)]}{
   let mut op=serde_json::to_value(&template.operation).unwrap();op["id"]=json!(opid);op["capability"]=json!(format!("test.execution.{opid}@1"));op["protocol"]=json!("stdio");op["apfActionId"]=json!("calculation.read");op["financeResourceType"]=json!("plugin_operation");op["dependencies"]=json!([]);op["credentialGrantRequired"]=json!(false);op["accountBindingRequired"]=json!(!calculator);
-  op["traits"]=json!({"modes":["paper"],"instrumentFamilies":["equity"],"inputSchemaRefs":if calculator{vec![calc::INPUT_SCHEMA,obs::ACCOUNT_SCHEMA,obs::METADATA_SCHEMA,obs::QUOTE_SCHEMA,"schema://tradeassembly/execution-decimal@1"]}else{vec![]},"outputSchemaRefs":[schema],"deterministic":calculator,"replayable":calculator});operations.push(op);
+  op["traits"]=json!({"modes":modes,"instrumentFamilies":["equity"],"inputSchemaRefs":if calculator{vec![calc::INPUT_SCHEMA,obs::ACCOUNT_SCHEMA,obs::METADATA_SCHEMA,obs::QUOTE_SCHEMA,"schema://tradeassembly/execution-decimal@1"]}else{vec![]},"outputSchemaRefs":[schema],"deterministic":calculator,"replayable":calculator});operations.push(op);
  }
  if health{
   let mut op=operations[0].clone();op["id"]=json!("account.health");op["capability"]=json!("account.health");op["purpose"]=json!("account_health");op["effect"]=json!("read");op["apfActionId"]=json!("broker.order.observe");op["financeResourceType"]=json!("broker_account");op["credentialGrantRequired"]=json!(true);op["accountBindingRequired"]=json!(true);
@@ -25,7 +30,7 @@ fn install_execution_package_with_health(s:&crate::service::TradeAssemblyService
  }
  let inputs=if calculator{json!({"account":{"data":doc(obs::ACCOUNT_SCHEMA),"required":true,"dependencyId":"account"},"metadata":{"data":doc(obs::METADATA_SCHEMA),"required":true,"dependencyId":"metadata"},"quote":{"data":doc(obs::QUOTE_SCHEMA),"required":true,"dependencyId":"quote"},"availableCash":{"data":doc("schema://tradeassembly/execution-decimal@1"),"required":true,"dependencyId":"available_cash"}})}else{json!({})};
  let opid=if calculator{"plan_calculate"}else{"execution_account"};
- let contract=json!({"schemaVersion":"tradeassembly.operation_data.v2","operationId":opid,"semanticsVersion":"fixture.execution.v1","inputs":inputs,"outputs":if calculator{json!({"proposal":doc(calc::OUTPUT_SCHEMA)})}else{json!({"account":doc(obs::ACCOUNT_SCHEMA)})},"parameterSchema":if calculator{json!({"type":"object","additionalProperties":false,"required":["quantity"],"properties":{"quantity":obs::decimal_schema()}})}else{json!({"type":"object","additionalProperties":false})},"applicability":{"assetClasses":["equity"],"instrumentFamilies":["equity"],"modes":["paper"]},"readiness":"all_required_inputs","warmup":{"minimumObservations":1,"observationsParameter":null,"additionalObservations":0},"state":null});
+ let contract=json!({"schemaVersion":"tradeassembly.operation_data.v2","operationId":opid,"semanticsVersion":"fixture.execution.v1","inputs":inputs,"outputs":if calculator{json!({"proposal":doc(calc::OUTPUT_SCHEMA)})}else{json!({"account":doc(obs::ACCOUNT_SCHEMA)})},"parameterSchema":if calculator{json!({"type":"object","additionalProperties":false,"required":["quantity"],"properties":{"quantity":obs::decimal_schema()}})}else{json!({"type":"object","additionalProperties":false})},"applicability":{"assetClasses":["equity"],"instrumentFamilies":["equity"],"modes":modes},"readiness":"all_required_inputs","warmup":{"minimumObservations":1,"observationsParameter":null,"additionalObservations":0},"state":null});
  let manifest=json!({"metadata":{"id":id,"version":"1","provider":{"id":id,"name":"Authored execution fixture"}},"capabilities":operations.iter().map(|v|json!({"id":v["capability"]})).collect::<Vec<_>>(),"operations":operations,"permissions":[],"configuration":{"fields":[]},"health":{"requiredConfiguration":[],"requiredCredentials":[]}});
  let mb=serde_json::to_vec(&manifest).unwrap();let cb=serde_json::to_vec(&contract).unwrap();let binary=fixture_executable();
  descriptor["package"]["plugin"]["id"]=json!(id);descriptor["package"]["manifest"]["sha256"]=json!(sha256(&mb));descriptor["package"]["targets"][0]["binary"]["sha256"]=json!(sha256(binary));descriptor["dataContracts"]=json!([{"operationId":opid,"document":{"path":"contract.json","sha256":sha256(&cb)},"canonicalSha256":canonical_sha256(&contract).unwrap()}]);descriptor["dataSchemas"]=json!([]);descriptor["package"]["responseSchemas"]=json!([]);

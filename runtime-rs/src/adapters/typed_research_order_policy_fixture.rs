@@ -1,0 +1,217 @@
+// Native publisher qualification of historical policy calculations; no broker effects.
+#[test]
+#[ignore = "requires native fixture plugin build"]
+fn native_typed_order_policy_retains_calculations_across_restart_and_recompute() {
+    crate::build_identity::install("1111111111111111111111111111111111111111").unwrap();
+    let asset = TypedResearchAsset::Equity;
+    let operations = Arc::new(ForwardNative::default());
+    let (dir, base, _, _) = data_plans::tests::fixture_service(Some(operations.clone()));
+    let service = base.for_authenticated_invocation("fixture", "typed-policy-owner", None, None);
+    let package = install_typed_research_package(&service, dir.path(), asset);
+    let paper = typed_research_wire::PaperInputs::install_research(&service, dir.path());
+    for instance in service.runtime().plugins.list_instances().unwrap() {
+        service
+            .bind_owned_object("plugin_instance", instance["instanceRef"].as_str().unwrap())
+            .unwrap();
+    }
+    *operations.0.lock().unwrap() = Some(
+        crate::adapters::plugin_operations::LocalPluginOperations::with_external_host(
+            service.runtime().storage.clone(),
+            service.runtime().plugins.clone(),
+            service.runtime().credentials.clone(),
+            service.runtime().plugin_packages.clone(),
+            service.runtime().clock.clone(),
+            Arc::new(TracedFixtureSandbox),
+        ),
+    );
+    let (scope, bindings) = typed_research_scope(&service, &package, asset, Some(&paper));
+    let end = service.runtime().clock.trusted_now_ms().unwrap();
+    let start = end - 6000;
+    let (plan, capture) =
+        typed_research_capture_plan(&service, &scope, &bindings, "backtest", start, end, asset);
+    let snapshot = typed_research_fill_series(&service, &scope, &plan, start, end, asset);
+    let mut config =
+        typed_research_configuration(&service, &scope, &plan, &capture, &snapshot, asset);
+    let version = service
+        .runtime()
+        .storage
+        .list_json("strategy_versions")
+        .unwrap()
+        .into_iter()
+        .map(|(_, v)| v)
+        .find(|v| v["id"] == scope.strategy_version_id)
+        .unwrap();
+    let entry: crate::service::order_plans::Policy = serde_json::from_value(
+        version["spec"]["stages"]["sizing"]["substeps"][0]["config"]["tradeassembly.order_plan"]
+            .clone(),
+    )
+    .unwrap();
+    let exit: crate::service::order_plans::management::ExitPolicy = serde_json::from_value(
+        version["spec"]["stages"]["exit_policy"]["config"]["tradeassembly.managed_exit.v1"].clone(),
+    )
+    .unwrap();
+    let graph = service
+        .runtime()
+        .storage
+        .get_json(
+            crate::service::capability_graph::REVISIONS_NS,
+            &config.capability_graph.revision_id,
+        )
+        .unwrap()
+        .unwrap();
+    let selected: crate::ports::CapabilitySelection = serde_json::from_value(
+        graph["graph"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["nodeId"] == "exec_calc")
+            .unwrap()["selected"]
+            .clone(),
+    )
+    .unwrap();
+    let pin = crate::service::data_binding::pin(&service, &selected).unwrap();
+    use crate::backtest_contracts::*;
+    let c = &mut config;
+    c.execution.order_type = BacktestOrderType::Limit;
+    let b = c.typed_evaluation.as_mut().unwrap();
+    let available = |value: Value| json!({"status":"available","value":value});
+    b.schema_version = "tradeassembly.typed-backtest-binding.v3".into();
+    b.quantity_micros = 0;
+    b.warmup_observations = Some(0);
+    b.calendar_evidence = Some(TypedCalendarEvidence {
+        kind: TypedCalendarEvidenceKind::ProviderBarSessions,
+        calendar: c.dataset.calendar.clone(),
+        timezone: c.dataset.timezone.clone(),
+        purpose: TypedCalendarPurpose::ResearchSimulationOnly,
+        acknowledge_research_assumption: false,
+    });
+    b.order_policy_model = Some(serde_json::from_value(json!({
+        "schemaVersion":"tradeassembly.research-order-policy-model.v1",
+        "policySha256":crate::data_pipeline::canonical_sha256(&entry).unwrap(),"calculationSha256":crate::data_pipeline::canonical_sha256(&pin).unwrap(),"exitPolicySha256":crate::data_pipeline::canonical_sha256(&exit).unwrap(),
+        "metadata":{
+            "schemaVersion":"tradeassembly.execution_instrument_metadata.v1",
+            "instrumentId":"SPY","providerSymbol":"SPY","assetClass":"equity","instrumentFamily":"equity",
+            "time":{"observedAtMs":b.event_start_ms,"knownAtMs":b.as_of_ms,"basis":"host_acquired"},
+            "quantityUnit":available(json!("shares")),"multiplier":available(json!("1")),
+            "quoteCurrency":available(json!({"code":"USD","decimals":2})),
+            "minimumQuantity":available(json!("0.001")),"quantityIncrement":available(json!("0.001")),
+            "priceIncrement":available(json!("0.01")),"tradable":available(json!(true)),
+            "expiresAtMs":available(Value::Null),"standardDeliverable":available(json!(true))
+        },
+        "accountModel":"isolated_long_only_cash","quoteModel":"completed_bar_close_with_declared_half_spread",
+        "halfSpreadMicros":10000,"fillModel":"full_limit_next_observation_within_day_session",
+        "acknowledgeResearchAssumptions":true
+    })).unwrap());
+
+    assert!(config.validate().ready, "{:?}", config.validate());
+    let created = service.handle_http(
+        "POST",
+        "/backtests",
+        json!({"configuration":config,"idempotencyKey":"policy-native-create"}),
+    );
+    assert_eq!(created.status, 202, "{}", created.body);
+    let id = created.body["runId"].as_str().unwrap();
+    let receipts = |s: &crate::service::TradeAssemblyService| {
+        s.runtime()
+            .storage
+            .list_json("typed_backtest_order_calculations_v1")
+            .unwrap()
+    };
+    let mut restored = service.clone();
+    let mut completed = false;
+    for step in 0..16 {
+        let before = receipts(&restored).len();
+        let response = restored.handle_http("POST","/backtests:process",json!({"runId":id,"worker":"policy-native","idempotencyKey":format!("policy-step-{step}")}));
+        assert!(matches!(response.status, 200 | 202), "{}", response.body);
+        let after = receipts(&restored).len();
+        assert!(after <= before + 1, "one bounded calculation per turn");
+        restored = crate::service::TradeAssemblyService::from_runtime(
+            service.db(),
+            (*service.runtime()).clone(),
+        )
+        .for_authenticated_invocation("fixture", "typed-policy-owner", None, None);
+        if response.body["status"] == "completed" {
+            completed = true;
+            break;
+        }
+    }
+    assert!(
+        completed,
+        "policy research must complete after service recreation"
+    );
+    let result = restored
+        .runtime()
+        .backtests
+        .get_result(id)
+        .unwrap()
+        .unwrap();
+    result.verify().unwrap();
+    let evidence = result
+        .content
+        .typed_evaluation
+        .as_ref()
+        .unwrap()
+        .order_policy
+        .as_ref()
+        .unwrap();
+    assert!(!evidence.calculations.is_empty());
+    assert_eq!(receipts(&restored).len(), evidence.calculations.len());
+    assert!(evidence
+        .calculations
+        .iter()
+        .any(|c| c["kind"] == "pinned_pure_calculator"));
+    assert!(evidence
+        .calculations
+        .iter()
+        .any(|c| c["kind"] == "published_managed_close"));
+    assert!(!result.content.fills.is_empty());
+    let manifest = restored
+        .runtime()
+        .backtests
+        .get_manifest(id)
+        .unwrap()
+        .unwrap();
+    let started = restored.handle_http("POST",&format!("/backtests/{id}/recomputations"),json!({"request":{
+        "schemaVersion":"tradeassembly.typed_backtest_recompute_command.v1","kind":"start","scope":scope,"runId":id,
+        "expectedManifestHash":manifest.manifest_hash,"expectedResultHash":result.result_hash,"idempotencyKey":"policy-recompute"}}));
+    assert_eq!(started.status, 202, "{}", started.body);
+    let rid = started.body["recomputationId"].as_str().unwrap();
+    let path = format!("/backtests/{id}/recomputations/{rid}");
+    let mut state = started.body.clone();
+    for step in 0..16 {
+        let request = json!({"request":{"schemaVersion":"tradeassembly.typed_backtest_recompute_command.v1","kind":"advance","scope":scope,"runId":id,"recomputationId":rid,"expectedStateSha256":state["stateSha256"],"idempotencyKey":format!("policy-recompute-{step}")}});
+        let response = restored.handle_http("POST", &format!("{path}/advance"), request.clone());
+        assert!(matches!(response.status, 200 | 202), "{}", response.body);
+        let retained = receipts(&restored);
+        let retry = restored.handle_http("POST", &format!("{path}/advance"), request);
+        assert_eq!(
+            retry.body, response.body,
+            "lost response retries same durable outcome"
+        );
+        assert_eq!(
+            receipts(&restored),
+            retained,
+            "retry cannot calculate next occurrence"
+        );
+        state = response.body;
+        restored = crate::service::TradeAssemblyService::from_runtime(
+            service.db(),
+            (*service.runtime()).clone(),
+        )
+        .for_authenticated_invocation("fixture", "typed-policy-owner", None, None);
+        if state["phase"] == "completed" {
+            break;
+        }
+    }
+    assert_eq!(state["phase"], "completed", "{state}");
+    assert_eq!(
+        restored
+            .runtime()
+            .backtests
+            .get_result(id)
+            .unwrap()
+            .unwrap(),
+        result,
+        "recompute preserves original"
+    );
+}

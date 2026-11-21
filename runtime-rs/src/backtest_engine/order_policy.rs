@@ -32,29 +32,11 @@ pub(crate) fn execute(
     verify_strategy_version(version, manifest)?;
     verify_dataset(snapshot, manifest)?;
     let c = &manifest.content.configuration;
+    let model = validate_model(c)?;
     let binding = c
         .typed_evaluation
         .as_ref()
         .ok_or("typed_backtest_binding_required")?;
-    let model = binding
-        .order_policy_model
-        .as_ref()
-        .ok_or("typed_backtest_order_policy_model_required")?;
-    model.validate()?;
-    validate_typed_cash_model(c)?;
-    if !binding.validate()
-        || c.execution.order_type != BacktestOrderType::Limit
-        || c.execution.fill_policy != FillPolicy::Full
-        || c.end_of_data != EndOfDataPolicy::MarkToMarket
-        || model.metadata.instrument_id != c.instruments[0].instrument_id
-        || model.metadata.instrument_family != c.instruments[0].instrument_family
-        || model.metadata.quote_currency.required()?.code != c.capital.reporting_currency
-        || serde_json::to_value(model.metadata.quantity_unit.required()?)
-            .map_err(|_| "typed_backtest_metadata_invalid")?
-            != json!(c.instruments[0].quantity_unit)
-    {
-        return Err("typed_backtest_limit_model_unsupported".into());
-    }
     validate_typed_crypto_precision(c, snapshot)?;
     let observations = normalized_typed_bars(snapshot, c.liquidity.minimum_volume_micros)?;
     let limits = limit_observations(snapshot, binding, &observations)?;
@@ -132,6 +114,42 @@ pub(crate) fn execute(
         created_at_ms,
         Some(evidence),
     )
+}
+
+pub(crate) fn validate_model(
+    c: &crate::backtest_contracts::BacktestConfiguration,
+) -> Result<&crate::backtest_contracts::order_policy::ResearchOrderPolicyModel, String> {
+    let binding = c
+        .typed_evaluation
+        .as_ref()
+        .ok_or("typed_backtest_binding_required")?;
+    let model = binding
+        .order_policy_model
+        .as_ref()
+        .ok_or("typed_backtest_order_policy_model_required")?;
+    model.validate()?;
+    validate_typed_cash_model(c)?;
+    if !binding.validate()
+        || c.execution.order_type != BacktestOrderType::Limit
+        || c.execution.fill_policy != FillPolicy::Full
+        || c.end_of_data != EndOfDataPolicy::MarkToMarket
+        || model.metadata.instrument_id != c.instruments[0].instrument_id
+        || model.metadata.instrument_family != c.instruments[0].instrument_family
+        || model.metadata.quote_currency.required()?.code != c.capital.reporting_currency
+        || serde_json::to_value(model.metadata.quantity_unit.required()?)
+            .map_err(|_| "typed_backtest_metadata_invalid")?
+            != json!(c.instruments[0].quantity_unit)
+    {
+        return Err("typed_backtest_limit_model_unsupported".into());
+    }
+    if binding
+        .calendar_evidence
+        .as_ref()
+        .is_none_or(|e| e.kind != TypedCalendarEvidenceKind::ProviderBarSessions)
+    {
+        return Err("typed_backtest_limit_provider_sessions_required".into());
+    }
+    Ok(model)
 }
 
 fn limit_observations(

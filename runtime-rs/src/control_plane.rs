@@ -423,8 +423,12 @@ fn http_command_name(method: &str, path: &str) -> String {
         ) => "strategy.position.inspect".into(),
         ("POST", "/product/strategies/positions/register") => "strategy.position.register".into(),
         ("POST", "/product/strategies/positions/advance") => "strategy.position.advance".into(),
-        ("POST", "/product/strategies/positions/control") => "execution.position_lifecycle.manage".into(),
-        ("POST", "/product/strategies/positions/reassignment-preview") => "strategy.data_collection.create".into(),
+        ("POST", "/product/strategies/positions/control") => {
+            "execution.position_lifecycle.manage".into()
+        }
+        ("POST", "/product/strategies/positions/reassignment-preview") => {
+            "strategy.data_collection.create".into()
+        }
         ("POST", "/product/strategies/order-plans/prepare") => "strategy.order_plan.prepare".into(),
         ("POST", "/product/strategies/order-plans/reserve") => "strategy.order_plan.reserve".into(),
         ("POST", "/product/strategies/order-plans/release") => "strategy.order_plan.release".into(),
@@ -548,6 +552,12 @@ fn http_command_name(method: &str, path: &str) -> String {
         ("GET", path) if path.starts_with("/derivatives-analyses/") => {
             "research.derivatives.read".to_string()
         }
+        ("POST", "/backtest-batches") => "backtest.batch.create".to_string(),
+        ("POST", path) if path.starts_with("/backtest-batches/") && path.ends_with("/process") => {
+            "backtest.batch.process".to_string()
+        }
+        ("GET", "/backtest-batches") => "backtest.run.read".to_string(),
+        ("GET", path) if path.starts_with("/backtest-batches/") => "backtest.run.read".to_string(),
         ("POST", "/research-comparisons") => "research.comparison.run".to_string(),
         ("GET", "/research-comparisons") => "research.comparison.read".to_string(),
         ("GET", path) if path.starts_with("/research-comparisons/") => {
@@ -861,6 +871,11 @@ fn mcp_command_name(name: &str) -> String {
         "tradeassembly.backtest.recompute.start" | "tradeassembly.backtest.recompute.advance" => {
             return "backtest.run.execute".to_string()
         }
+        "tradeassembly.backtest.batch.create" => return "backtest.batch.create".to_string(),
+        "tradeassembly.backtest.batch.process" => return "backtest.batch.process".to_string(),
+        "tradeassembly.backtest.batch.get" | "tradeassembly.backtest.batch.list" => {
+            return "backtest.run.read".to_string()
+        }
         "tradeassembly.backtest.run" => {
             return "backtest.run.execute".to_string();
         }
@@ -1052,6 +1067,13 @@ fn mcp_route_path(name: &str, command_name: &str) -> String {
         }
         "tradeassembly.backtest.recompute.inspect" => {
             "/backtests/{run_id}/recomputations/{recomputation_id}".to_string()
+        }
+        "tradeassembly.backtest.batch.create" | "tradeassembly.backtest.batch.list" => {
+            "/backtest-batches".to_string()
+        }
+        "tradeassembly.backtest.batch.get" => "/backtest-batches/{batch_id}".to_string(),
+        "tradeassembly.backtest.batch.process" => {
+            "/backtest-batches/{batch_id}/process".to_string()
         }
         "tradeassembly.backtest.run" => "/product/strategies/backtests/run".to_string(),
         "tradeassembly.backtest.get" => "/backtests/{run_id}".to_string(),
@@ -1293,6 +1315,9 @@ fn graphql_operation_route(operation: &str) -> &str {
         "SightlineFocusNode" => "/product/sightline/nodes/focus",
         "SightlineHighlightNode" => "/product/sightline/nodes/highlight",
         "SightlineEvents" => "/product/sightline/events",
+        "CreateBacktestBatch" | "BacktestBatches" => "/backtest-batches",
+        "BacktestBatch" => "/backtest-batches/{batch_id}",
+        "ProcessBacktestBatch" => "/backtest-batches/{batch_id}/process",
         "RunBacktest" => "/product/strategies/backtests/run",
         "BacktestRuns" => "/backtests",
         "BacktestRun" => "/backtests/{run_id}",
@@ -1840,7 +1865,10 @@ fn idempotency_key_from_body(
 fn implicit_rerunnable_command(command_name: &str) -> bool {
     matches!(
         command_name,
-        "credential.test" | "orders.reconcile" | "plugin.instance.health.refresh"
+        "credential.test"
+            | "orders.reconcile"
+            | "plugin.instance.health.refresh"
+            | "backtest.batch.process"
     )
 }
 

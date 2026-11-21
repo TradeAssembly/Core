@@ -998,3 +998,49 @@ fn variant_batch_graphql_and_mcp_share_the_durable_http_identity() {
     assert_eq!(listed["isError"], false, "{listed}");
     assert_eq!(listed["structuredContent"]["batches"][0]["batchId"], id);
 }
+
+#[test]
+fn variant_batch_command_surfaces_keep_research_authority_and_advance_semantics() {
+    use tradeassembly_runtime::control_plane::{graphql_envelope, http_envelope, mcp_envelope};
+    let create = http_envelope(
+        "http",
+        "POST",
+        "/backtest-batches",
+        &json!({"idempotencyKey":"reviewed"}),
+    )
+    .unwrap();
+    assert_eq!(create.command_name, "backtest.batch.create");
+    assert_eq!(create.side_effect_class, "research");
+    let graphql = graphql_envelope(&json!({"operationName":"CreateBacktestBatch", "query":"mutation CreateBacktestBatch { createBacktestBatch }", "variables":{"request":{"idempotencyKey":"reviewed"}}})).unwrap();
+    let mcp = mcp_envelope(
+        "tradeassembly.backtest.batch.create",
+        &json!({"idempotency_key":"reviewed"}),
+    )
+    .unwrap();
+    assert_eq!(graphql.command_name, create.command_name);
+    assert_eq!(mcp.command_name, create.command_name);
+    assert_eq!(graphql.side_effect_class, "research");
+    assert_eq!(mcp.side_effect_class, "research");
+    let first = http_envelope(
+        "http",
+        "POST",
+        "/backtest-batches/batch/process",
+        &json!({}),
+    )
+    .unwrap();
+    let second = http_envelope(
+        "http",
+        "POST",
+        "/backtest-batches/batch/process",
+        &json!({}),
+    )
+    .unwrap();
+    assert_eq!(first.command_name, "backtest.batch.process");
+    assert_ne!(first.command_id, second.command_id);
+    let explicit = json!({"idempotencyKey":"one-advance"});
+    let first =
+        http_envelope("http", "POST", "/backtest-batches/batch/process", &explicit).unwrap();
+    let second =
+        http_envelope("http", "POST", "/backtest-batches/batch/process", &explicit).unwrap();
+    assert_eq!(first.command_id, second.command_id);
+}

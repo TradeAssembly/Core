@@ -34,6 +34,33 @@ pub(super) fn authorize_private_request(
     let method = method.to_ascii_uppercase();
     let path = super::normalize_path(path);
 
+    // Refuse foreign batch inputs before preparing a command/idempotency
+    // record. A denied caller must not occupy another owner's batch key.
+    if method == "POST" && path == "/backtest-batches" {
+        if let Some(requests) = body.get("requests").and_then(Value::as_array) {
+            for request in requests {
+                let strategy = request
+                    .pointer("/configuration/strategy/strategyId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| string_field(request, &["strategyId", "strategy_id"]));
+                let dataset = request
+                    .pointer("/configuration/dataset/datasetId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| string_field(request, &["datasetId", "dataset_id"]));
+                for (kind, id) in [("strategy", strategy), ("dataset_snapshot", dataset)] {
+                    let Some(id) = id else {
+                        return Some(ServiceResponse::object_unavailable());
+                    };
+                    if let Err(response) = service.require_object(kind, &id) {
+                        return Some(response);
+                    }
+                }
+            }
+        }
+    }
+
     if path == "/product/strategies/share-snapshots/revoke" {
         let Some(id) = string_field(body, &["snapshotId"]) else {
             return Some(ServiceResponse::object_unavailable());
@@ -78,6 +105,7 @@ pub(super) fn authorize_private_request(
                     path.as_str(),
                     "/dataset-ingestions"
                         | "/backtests"
+                        | "/backtest-batches"
                         | "/robustness-runs"
                         | "/derivatives-analyses"
                         | "/research-comparisons"
@@ -131,6 +159,11 @@ pub(super) fn authorize_private_request(
     }
 
     for (prefix, object_type, fields) in [
+        (
+            "/backtest-batches/",
+            "backtest_batch",
+            &["batchId", "batch_id"][..],
+        ),
         (
             "/backtests/",
             "backtest_run",

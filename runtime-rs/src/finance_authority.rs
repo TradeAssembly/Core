@@ -804,7 +804,9 @@ pub fn authority_definition(
         | "research_notebook.create"
         | "research_notebook.compose"
         | "research_notebook.attach" => &RESEARCH_NOTEBOOK,
-        "backtest.run.execute" => &BACKTEST_RUN,
+        "backtest.run.execute" | "backtest.batch.create" | "backtest.batch.process" => {
+            &BACKTEST_RUN
+        }
         "backtest.report.export" => &BACKTEST_EXPORT,
         "research.monte_carlo.run" | "monte_carlo.run" => &MONTE_CARLO_RUN,
         "research.robustness.run" => &ROBUSTNESS_RUN,

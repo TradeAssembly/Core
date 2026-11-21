@@ -44,7 +44,10 @@ impl HostExecutionCapacity {
     }
 
     fn query(&self, owner: &ObjectOwner) -> Result<Option<u64>, String> {
-        let nonce = hex::encode(rand::random::<[u8; 32]>());
+        let nonce: String = rand::random::<[u8; 32]>()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
         let response = self
             .client
             .post(&self.config.url)

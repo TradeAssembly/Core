@@ -4636,22 +4636,38 @@ impl TradeAssemblyService {
                     payload,
                 );
             }
-            "tradeassembly.backtest.batch.create" => backtest_batches::create(
-                self,
-                json!({
-                    "requests":arguments["requests"],"idempotencyKey":arguments["idempotency_key"],
-                }),
-            )
-            .body,
-            "tradeassembly.backtest.batch.list" => {
-                backtest_batches::list(self, &json!({"strategyId":arguments["strategy_id"]})).body
-            }
-            "tradeassembly.backtest.batch.get" => {
-                backtest_batches::get(self, arguments["batch_id"].as_str().unwrap_or_default()).body
-            }
-            "tradeassembly.backtest.batch.process" => {
-                backtest_batches::process(self, arguments["batch_id"].as_str().unwrap_or_default())
-                    .body
+            "tradeassembly.backtest.batch.create"
+            | "tradeassembly.backtest.batch.list"
+            | "tradeassembly.backtest.batch.get"
+            | "tradeassembly.backtest.batch.process" => {
+                let response = match name {
+                    "tradeassembly.backtest.batch.create" => backtest_batches::create(
+                        self,
+                        json!({"requests":arguments["requests"],"idempotencyKey":arguments["idempotency_key"]}),
+                    ),
+                    "tradeassembly.backtest.batch.list" => backtest_batches::list(
+                        self, &json!({"strategyId":arguments["strategy_id"]}),
+                    ),
+                    "tradeassembly.backtest.batch.get" => backtest_batches::get(
+                        self, arguments["batch_id"].as_str().unwrap_or_default(),
+                    ),
+                    _ => backtest_batches::process(
+                        self, arguments["batch_id"].as_str().unwrap_or_default(),
+                    ),
+                };
+                let payload = if response.status >= 400 {
+                    mcp::tool_error(
+                        name,
+                        service_error_code(&response.body).as_deref().unwrap_or("backtest_batch_refused"),
+                        "The research batch request could not be completed.",
+                        Some(json!({"httpStatus":response.status})),
+                    )
+                } else {
+                    mcp::call_tool_with_payload(name, response.body)
+                };
+                return self.complete_mcp_command_or_error(
+                    name, &command_envelope, response.status, payload,
+                );
             }
             "tradeassembly.backtest.run" => {
                 backtest_lifecycle::create(self, nested_graphql_request(&arguments)).body

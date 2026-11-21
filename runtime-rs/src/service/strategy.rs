@@ -650,6 +650,10 @@ pub(crate) fn review_strategy_patch(service: &TradeAssemblyService, body: Value)
 }
 
 pub(crate) fn strategy_proposals(service: &TradeAssemblyService, id: &str) -> Vec<Value> {
+    if service.require_object("strategy", id).is_err() {
+        return Vec::new();
+    }
+    let draft = draft_value(service, id);
     let mut proposals = service
         .runtime()
         .storage
@@ -657,7 +661,35 @@ pub(crate) fn strategy_proposals(service: &TradeAssemblyService, id: &str) -> Ve
         .unwrap_or_default()
         .into_iter()
         .filter(|(_, proposal)| proposal["strategyId"].as_str() == Some(id))
-        .map(|(_, proposal)| proposal)
+        .map(|(_, mut proposal)| {
+            if matches!(proposal["status"].as_str(), Some("pending_review" | "pending")) {
+                if proposal["baseDraftHash"] != draft["draftHash"] {
+                    proposal["status"] = json!("conflict");
+                } else {
+                    let merged = merge_patch(draft["spec"].clone(), proposal["patch"].clone());
+                    let mut revised = draft.clone();
+                    revised["spec"] = merged.clone();
+                    let mut changes = Vec::new();
+                    proposal_value_changes(Some(&draft["spec"]), Some(&merged), &mut Vec::new(), &mut changes);
+                    let bindings = draft.get("capabilityBindings").cloned().unwrap_or_else(|| json!({}));
+                    let before = super::workspace::capability_graph_resolution(service, id, &draft["spec"], &bindings);
+                    let after = super::workspace::capability_graph_resolution(service, id, &merged, &bindings);
+                    let old_requirements = proposal_requirements(&draft["spec"]);
+                    let new_requirements = proposal_requirements(&merged);
+                    proposal["reviewPreview"] = json!({
+                        "baseDraftHash":draft["draftHash"],
+                        "changes":changes,
+                        "validation":validate_draft_report(&revised),
+                        "capabilityImpact":{
+                            "before":before["state"],"after":after["state"],
+                            "added":new_requirements.iter().filter(|item| !old_requirements.contains(item)).collect::<Vec<_>>(),
+                            "removed":old_requirements.iter().filter(|item| !new_requirements.contains(item)).collect::<Vec<_>>()
+                        }
+                    });
+                }
+            }
+            proposal
+        })
         .collect::<Vec<_>>();
     proposals.sort_by(|left, right| {
         left["id"]
@@ -666,6 +698,53 @@ pub(crate) fn strategy_proposals(service: &TradeAssemblyService, id: &str) -> Ve
             .cmp(right["id"].as_str().unwrap_or_default())
     });
     proposals
+}
+
+fn proposal_requirements(spec: &Value) -> Vec<Value> {
+    ["required", "optional"]
+        .into_iter()
+        .flat_map(|declaration| {
+            spec["capability_requirements"][declaration]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(
+                    move |requirement| json!({"declaration":declaration,"requirement":requirement}),
+                )
+        })
+        .collect()
+}
+
+fn proposal_value_changes(
+    before: Option<&Value>,
+    after: Option<&Value>,
+    path: &mut Vec<String>,
+    changes: &mut Vec<Value>,
+) {
+    if before == after {
+        return;
+    }
+    match (before, after) {
+        (Some(Value::Object(left)), Some(Value::Object(right))) => {
+            let keys: std::collections::BTreeSet<_> = left.keys().chain(right.keys()).collect();
+            for key in keys {
+                path.push(key.clone());
+                proposal_value_changes(left.get(key), right.get(key), path, changes);
+                path.pop();
+            }
+        }
+        (Some(Value::Array(left)), Some(Value::Array(right))) => {
+            for index in 0..left.len().max(right.len()) {
+                path.push(index.to_string());
+                proposal_value_changes(left.get(index), right.get(index), path, changes);
+                path.pop();
+            }
+        }
+        _ => changes.push(
+            json!({"path":path,"beforePresent":before.is_some(),"afterPresent":after.is_some(),
+            "before":before.map(redact_sensitive_json),"after":after.map(redact_sensitive_json)}),
+        ),
+    }
 }
 
 pub(crate) fn semantic_sections(strategy_id: &str, draft: &Value) -> Vec<Value> {
@@ -1671,6 +1750,58 @@ fn set_json_path(target: &mut Value, path: &str, value: Value) {
 #[cfg(test)]
 mod proposal_patch_tests {
     use super::*;
+
+    #[test]
+    fn owning_proposal_preview_is_read_only_and_refuses_a_changed_base() {
+        let (_dir, service, scope, _) = super::super::data_plans::tests::fixture_service(None);
+        let id = &scope.strategy_id;
+        let original = draft_value(&service, id);
+        let proposed = propose_strategy_patch(
+            &service,
+            json!({
+                "strategyId":id,"expectedDraftHash":original["draftHash"],
+                "specPatch":{"name":"Reviewed candidate"},"idempotencyKey":"preview-owner"
+            }),
+        );
+        assert_eq!(proposed["ok"], true, "{proposed}");
+        let rows = strategy_proposals(&service, id);
+        let preview = &rows[0]["reviewPreview"];
+        assert_eq!(preview["baseDraftHash"], original["draftHash"]);
+        assert_eq!(
+            preview["changes"],
+            json!([{
+                "path":["name"],"beforePresent":true,"afterPresent":true,
+                "before":original["spec"]["name"],"after":"Reviewed candidate"
+            }])
+        );
+        assert!(preview["validation"]["ok"].is_boolean());
+        assert!(preview["capabilityImpact"]["before"].is_string());
+        assert_eq!(preview["capabilityImpact"]["added"], json!([]));
+        assert_eq!(draft_value(&service, id), original);
+        let mut changed = original["spec"].clone();
+        changed["name"] = json!("Intervening owner edit");
+        let saved = save_builder_draft(&service, json!({"strategyId":id,"spec":changed}));
+        assert_eq!(saved["ok"], true, "{saved}");
+        let stale = strategy_proposals(&service, id);
+        assert_eq!(stale[0]["status"], "conflict");
+        assert!(stale[0].get("reviewPreview").is_none());
+    }
+
+    #[test]
+    fn review_diff_preserves_array_paths_and_distinguishes_null_from_absent() {
+        let before = json!({"steps":[{"threshold":2}],"removed":null});
+        let after = json!({"steps":[{"threshold":4}],"added":null});
+        let mut changes = Vec::new();
+        proposal_value_changes(Some(&before), Some(&after), &mut Vec::new(), &mut changes);
+        assert_eq!(changes.len(), 3);
+        assert_eq!(changes[0]["beforePresent"], false);
+        assert_eq!(changes[0]["afterPresent"], true);
+        assert_eq!(changes[1]["beforePresent"], true);
+        assert_eq!(changes[1]["afterPresent"], false);
+        assert_eq!(changes[2]["path"], json!(["steps", "0", "threshold"]));
+        assert_eq!(changes[2]["before"], 2);
+        assert_eq!(changes[2]["after"], 4);
+    }
 
     #[test]
     fn typed_rule_patch_preserves_array_structure_and_sibling_configuration() {

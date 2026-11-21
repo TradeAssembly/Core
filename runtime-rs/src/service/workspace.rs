@@ -173,7 +173,7 @@ pub(crate) fn builder_state(service: &TradeAssemblyService, strategy_id: &str) -
     })
 }
 
-fn capability_graph_resolution(
+pub(super) fn capability_graph_resolution(
     service: &TradeAssemblyService,
     strategy_id: &str,
     spec: &Value,

@@ -231,7 +231,15 @@ impl Settings {
         ));
         self.serve(&service, ready);
     }
-    pub(super) fn serve(&self, service: &TradeAssemblyService, mut ready: Value) {
+    pub(super) fn serve(&self, service: &TradeAssemblyService, ready: Value) {
+        self.serve_with_agent(service, ready, None);
+    }
+    pub(super) fn serve_with_agent(
+        &self,
+        service: &TradeAssemblyService,
+        mut ready: Value,
+        mut agent: Option<Box<dyn FnMut(Value) -> Value + Send>>,
+    ) {
         assert!(ready["runId"].as_str().is_some());
         assert!(ready["secondRunId"].as_str().is_some());
         let service = self.configure(service);
@@ -254,10 +262,37 @@ impl Settings {
             fs::write(&pending, serde_json::to_vec(&ready).unwrap()).unwrap();
             fs::rename(pending, self.stage.join(name)).unwrap();
             let stop = self.stage.join("stop-core");
+            let agent_request = self.stage.join("agent-command.json");
+            let agent_stage = self.stage.clone();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(420);
             axum::serve(listener, crate::http::build_router(service))
                 .with_graceful_shutdown(async move {
                     while !stop.exists() {
+                        if agent.is_some() {
+                            if agent_request.exists() {
+                                let bytes = fs::read(&agent_request).unwrap();
+                                assert!(bytes.len() <= 8192);
+                                let request: Value = serde_json::from_slice(&bytes).unwrap();
+                                let sequence = request["sequence"].as_u64().unwrap();
+                                assert!((1..=3).contains(&sequence));
+                                fs::remove_file(&agent_request).unwrap();
+                                let mut invoke = agent.take().unwrap();
+                                let (invoke, result) = tokio::task::spawn_blocking(move || {
+                                    let result = invoke(request);
+                                    (invoke, result)
+                                })
+                                .await
+                                .unwrap();
+                                agent = Some(invoke);
+                                let pending = agent_stage.join("agent-result.pending");
+                                fs::write(&pending, serde_json::to_vec(&result).unwrap()).unwrap();
+                                fs::rename(
+                                    pending,
+                                    agent_stage.join(format!("agent-result-{sequence}.json")),
+                                )
+                                .unwrap();
+                            }
+                        }
                         assert!(
                             tokio::time::Instant::now() < deadline,
                             "Studio wire fixture deadline exceeded"

@@ -1636,29 +1636,90 @@ fn set_json_path(target: &mut Value, path: &str, value: Value) {
         .trim_start_matches('/')
         .split('/')
         .filter(|part| !part.is_empty())
+        .map(|part| part.replace("~1", "/").replace("~0", "~"))
         .collect::<Vec<_>>();
-    if parts.is_empty() {
-        *target = value;
-        return;
-    }
-    let mut cursor = target;
-    for part in &parts[..parts.len() - 1] {
-        if !cursor.is_object() {
-            *cursor = json!({});
+    fn set(target: &mut Value, parts: &[String], value: Value) {
+        let Some((part, rest)) = parts.split_first() else {
+            *target = value;
+            return;
+        };
+        if let Value::Array(items) = target {
+            // A numeric path traverses an existing array element. Never
+            // replace the array with an object while walking a typed rule.
+            if let Some(item) = part
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| items.get_mut(index))
+            {
+                set(item, rest, value);
+            }
+            return;
         }
-        cursor = cursor
+        if !target.is_object() {
+            *target = json!({});
+        }
+        let child = target
             .as_object_mut()
             .expect("object")
-            .entry((*part).to_string())
-            .or_insert_with(|| json!({}));
+            .entry(part.clone())
+            .or_insert(Value::Null);
+        set(child, rest, value);
     }
-    if !cursor.is_object() {
-        *cursor = json!({});
+    set(target, &parts, value);
+}
+
+#[cfg(test)]
+mod proposal_patch_tests {
+    use super::*;
+
+    #[test]
+    fn typed_rule_patch_preserves_array_structure_and_sibling_configuration() {
+        let original = json!({"stages":{"evaluate":{"substeps":[
+            {"id":"typed","config":{"tradeassembly.data_strategy":{"entry":{"right":{"value":0}},"exit":{"right":{"value":1}}}}},
+            {"id":"other","config":{"kept":true}}
+        ]}}});
+        let changed = merge_patch(
+            original.clone(),
+            json!([{"op":"replace",
+            "path":"/stages/evaluate/substeps/0/config/tradeassembly.data_strategy/entry/right/value","value":4}]),
+        );
+        assert!(changed["stages"]["evaluate"]["substeps"].is_array());
+        assert_eq!(
+            changed["stages"]["evaluate"]["substeps"][0]["config"]["tradeassembly.data_strategy"]
+                ["entry"]["right"]["value"],
+            4
+        );
+        assert_eq!(
+            changed["stages"]["evaluate"]["substeps"][1],
+            original["stages"]["evaluate"]["substeps"][1]
+        );
+        assert_eq!(
+            changed["stages"]["evaluate"]["substeps"][0]["config"]["tradeassembly.data_strategy"]
+                ["exit"],
+            original["stages"]["evaluate"]["substeps"][0]["config"]["tradeassembly.data_strategy"]
+                ["exit"]
+        );
+        assert_eq!(
+            merge_patch(
+                original.clone(),
+                json!([{"op":"replace","path":"/stages/evaluate/substeps/99/id","value":"invalid"}])
+            ),
+            original
+        );
     }
-    cursor
-        .as_object_mut()
-        .expect("object")
-        .insert(parts[parts.len() - 1].to_string(), value);
+
+    #[test]
+    fn proposal_pointer_decodes_escaped_object_keys() {
+        assert_eq!(
+            merge_patch(
+                json!({"a/b":{"~key":[0]}}),
+                json!([{
+                    "op":"replace","path":"/a~1b/~0key/0","value":2
+                }])
+            ),
+            json!({"a/b":{"~key":[2]}})
+        );
+    }
 }
 
 fn payload_hash(value: &Value) -> String {

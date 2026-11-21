@@ -398,12 +398,39 @@ fn exercise_native_typed_order_policy(
         }),
     );
     if let Some(settings) = wire {
-        let variant_batch = prepare_native_variant_batch(&restored, &scope, &bindings, &config, asset);
         let root = dir.keep();
-        settings.serve(&restored, json!({"dbPath":restored.db(),"fixtureRoot":root,
+        let agent_service = restored.clone();
+        let agent_scope = scope.clone();
+        let mut next_sequence = 1;
+        let agent = move |request: Value| {
+            let sequence = request["sequence"].as_u64().unwrap();
+            assert_eq!(sequence, next_sequence);
+            next_sequence += 1;
+            match sequence {
+                1 => propose_native_variant(&agent_service, &agent_scope.strategy_id, 2.0),
+                2 => {
+                    reviewed_native_version(
+                        &agent_service,
+                        &agent_scope.strategy_id,
+                        request["publishedVersionId"].as_str().unwrap(),
+                        2.0,
+                    );
+                    propose_native_variant(&agent_service, &agent_scope.strategy_id, 4.0)
+                }
+                3 => prepare_native_variant_batch(
+                    &agent_service,
+                    &agent_scope,
+                    &bindings,
+                    &config,
+                    asset,
+                    &request["versionIds"],
+                ),
+                _ => panic!("unexpected agent fixture command"),
+            }
+        };
+        settings.serve_with_agent(&restored, json!({"dbPath":restored.db(),"fixtureRoot":root,
             "strategyId":scope.strategy_id,"runId":id,"secondRunId":consumers["secondBacktest"]["runId"],
-            "paperConfigId":prepared.body["body"]["configId"],"dispatchTemplate":dispatch,
-            "variantBatchId":variant_batch["batchId"]}));
+            "paperConfigId":prepared.body["body"]["configId"],"dispatchTemplate":dispatch}), Some(Box::new(agent)));
     }
 }
 
@@ -526,12 +553,35 @@ fn qualify_native_held_out(
 
 // Native publisher preparation for the signed-in batch journey. This changes
 // the customer's declared entry threshold, not costs or historical inputs.
-fn prepare_native_variant_batch(
+fn propose_native_variant(
     service: &crate::service::TradeAssemblyService,
-    original: &data_plans::PlanScope,
-    bindings: &Value,
-    configuration: &crate::backtest_contracts::BacktestConfiguration,
-    asset: TypedResearchAsset,
+    strategy_id: &str,
+    threshold: f64,
+) -> Value {
+    let builder = service.handle_http(
+        "POST",
+        "/product/strategies/builder-state",
+        json!({"strategyId":strategy_id}),
+    );
+    assert_eq!(builder.status, 200);
+    let result = service.call_mcp_tool("tradeassembly.strategy.draft.propose_patch", json!({
+        "strategyId":strategy_id,"expectedDraftHash":builder.body["draft"]["draftHash"],
+        "specPatch":[{"op":"replace","path":"/stages/evaluate/substeps/0/config/tradeassembly.data_strategy/entry/right/value","value":threshold}],
+        "summary":format!("Review the customer-supplied entry threshold {threshold}"),
+        "purpose":"strategy_authoring","idempotencyKey":format!("agent-variant-{threshold}")
+    }));
+    assert_ne!(result["isError"], true, "{result}");
+    let proposal = &result["structuredContent"]["body"]["proposal"];
+    assert!(proposal["id"].as_str().is_some(), "{result}");
+    assert_eq!(proposal["status"], "pending_review");
+    json!({"proposal":proposal,"threshold":threshold,"mcpTool":"tradeassembly.strategy.draft.propose_patch"})
+}
+
+fn reviewed_native_version(
+    service: &crate::service::TradeAssemblyService,
+    strategy_id: &str,
+    id: &str,
+    threshold: f64,
 ) -> Value {
     let version = service
         .runtime()
@@ -540,94 +590,101 @@ fn prepare_native_variant_batch(
         .unwrap()
         .into_iter()
         .map(|(_, value)| value)
-        .find(|value| value["id"] == original.strategy_version_id)
+        .find(|value| value["id"] == id)
         .unwrap();
-    let mut spec = version["spec"].clone();
-    let program =
-        &mut spec["stages"]["evaluate"]["substeps"][0]["config"][crate::data_strategy::CONFIG_KEY];
-    assert_eq!(program["entry"]["right"]["value"], json!(0.0));
-    program["entry"]["right"]["value"] = json!(4.0);
-    let saved = service.handle_http(
-        "POST",
-        "/product/strategies/save-draft",
-        json!({
-            "strategyId":original.strategy_id,"spec":spec,"idempotencyKey":"native-variant-draft"
-        }),
-    );
-    assert_eq!(saved.body["body"]["draftSaved"], true, "{}", saved.body);
-    let published = service.handle_http("POST", "/product/strategies/publish", json!({
-        "strategyId":original.strategy_id,"expectedDraftHash":saved.body["body"]["draft"]["draftHash"],
-        "idempotencyKey":"native-variant-publish"
-    }));
+    assert_eq!(version["strategyId"], strategy_id);
+    assert_eq!(version["immutable"], true);
     assert_eq!(
-        published.body["body"]["published"], true,
-        "{}",
-        published.body
+        version["spec"]["stages"]["evaluate"]["substeps"][0]["config"]
+            [crate::data_strategy::CONFIG_KEY]["entry"]["right"]["value"],
+        json!(threshold)
     );
-    let variant = &published.body["body"]["version"];
-    let scope = data_plans::PlanScope {
-        strategy_id: original.strategy_id.clone(),
-        strategy_version_id: variant["id"].as_str().unwrap().into(),
-        strategy_spec_hash: variant["specHash"].as_str().unwrap().into(),
-    };
-    assert_ne!(scope.strategy_version_id, original.strategy_version_id);
+    version
+}
+
+fn prepare_native_variant_batch(
+    service: &crate::service::TradeAssemblyService,
+    original: &data_plans::PlanScope,
+    bindings: &Value,
+    configuration: &crate::backtest_contracts::BacktestConfiguration,
+    asset: TypedResearchAsset,
+    version_ids: &Value,
+) -> Value {
+    let ids = version_ids.as_array().unwrap();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
     let prior = configuration.typed_evaluation.as_ref().unwrap();
     let original_capture = crate::service::data_captures::current(
         service,
         &prior.source_captures["research_source"].capture_id,
     )
     .unwrap();
-    let cutoff = crate::service::data_captures::verified_input_witness(&original_capture)
-        .unwrap()
-        .input["cutoff"]
-        .as_i64()
-        .unwrap();
-    let (plan, capture) = typed_research_capture_plan_at(
-        service,
-        &scope,
-        bindings,
-        "backtest",
-        prior.event_start_ms,
-        prior.event_end_ms,
-        asset,
-        cutoff,
-    );
-    assert_eq!(
-        crate::service::data_captures::verified_input_witness(&capture).unwrap().input,
-        crate::service::data_captures::verified_input_witness(&original_capture).unwrap().input,
-        "variants must use the same historical acquisition request"
-    );
-    assert!(capture.acquisition_response.observed_at_ms >= cutoff);
-    assert_eq!(
-        capture.payload_sha256, original_capture.payload_sha256,
-        "variants must acquire the same retained input bytes"
-    );
-    // Both new requests use one honest retrospective knowledge cutoff after
-    // their captures exist. Keep the original retained runs and acquisition
-    // clocks unchanged; copying the older cutoff rejects the newer receipt.
+    let witness = crate::service::data_captures::verified_input_witness(&original_capture).unwrap();
+    let cutoff = witness.input["cutoff"].as_i64().unwrap();
+    let mut configurations = Vec::new();
+    for (index, threshold) in [2.0, 4.0].into_iter().enumerate() {
+        let version = reviewed_native_version(
+            service,
+            &original.strategy_id,
+            ids[index].as_str().unwrap(),
+            threshold,
+        );
+        let scope = data_plans::PlanScope {
+            strategy_id: original.strategy_id.clone(),
+            strategy_version_id: version["id"].as_str().unwrap().into(),
+            strategy_spec_hash: version["specHash"].as_str().unwrap().into(),
+        };
+        assert_ne!(scope.strategy_version_id, original.strategy_version_id);
+        let (plan, capture) = typed_research_capture_plan_at(
+            service,
+            &scope,
+            bindings,
+            "backtest",
+            prior.event_start_ms,
+            prior.event_end_ms,
+            asset,
+            cutoff,
+        );
+        assert_eq!(
+            crate::service::data_captures::verified_input_witness(&capture)
+                .unwrap()
+                .input,
+            witness.input
+        );
+        assert_eq!(
+            capture.payload_sha256, original_capture.payload_sha256,
+            "reviewed variants must use the same retained input bytes"
+        );
+        assert!(capture.acquisition_response.observed_at_ms >= cutoff);
+        let mut next = configuration.clone();
+        next.strategy.strategy_version_id = scope.strategy_version_id;
+        next.strategy.strategy_spec_hash = scope.strategy_spec_hash;
+        next.capability_graph.revision_id =
+            plan.content.plan.request.capability_graph_revision.clone();
+        next.capability_graph.graph_fingerprint =
+            plan.content.plan.capability_graph_fingerprint.clone();
+        let binding = next.typed_evaluation.as_mut().unwrap();
+        binding.plan_revision_id = plan.revision_id;
+        binding.plan_revision_sha256 = plan.revision_sha256;
+        let pin = binding.source_captures.get_mut("research_source").unwrap();
+        pin.capture_id = capture.capture_id;
+        pin.receipt_sha256 = capture.receipt_sha256;
+        configurations.push(next);
+    }
+    // The shared retrospective knowledge cutoff follows both actual acquisitions.
     let common_as_of = service.runtime().clock.trusted_now_ms().unwrap();
-    assert!(common_as_of >= capture.acquisition_response.observed_at_ms);
-    assert!(common_as_of >= capture.replay_observed_at_ms);
-    let mut baseline = configuration.clone();
-    baseline.typed_evaluation.as_mut().unwrap().as_of_ms = common_as_of;
-    let mut next = baseline.clone();
-    next.strategy.strategy_version_id = scope.strategy_version_id.clone();
-    next.strategy.strategy_spec_hash = scope.strategy_spec_hash.clone();
-    next.capability_graph.revision_id = plan.content.plan.request.capability_graph_revision.clone();
-    next.capability_graph.graph_fingerprint =
-        plan.content.plan.capability_graph_fingerprint.clone();
-    let binding = next.typed_evaluation.as_mut().unwrap();
-    binding.plan_revision_id = plan.revision_id;
-    binding.plan_revision_sha256 = plan.revision_sha256;
-    let pin = binding.source_captures.get_mut("research_source").unwrap();
-    pin.capture_id = capture.capture_id;
-    pin.receipt_sha256 = capture.receipt_sha256;
+    let requests: Vec<Value> = configurations
+        .into_iter()
+        .map(|mut configuration| {
+            configuration.typed_evaluation.as_mut().unwrap().as_of_ms = common_as_of;
+            json!({"configuration":configuration})
+        })
+        .collect();
     let created = service.handle_http(
         "POST",
         "/backtest-batches",
         json!({
-            "requests":[{"configuration":baseline},{"configuration":next}],
-            "idempotencyKey":"native-reviewed-variants"
+            "requests":requests,"idempotencyKey":"native-reviewed-variants"
         }),
     );
     assert_eq!(created.status, 200, "{}", created.body);

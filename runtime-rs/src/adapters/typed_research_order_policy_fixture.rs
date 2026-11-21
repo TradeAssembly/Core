@@ -593,6 +593,12 @@ fn prepare_native_variant_batch(
         cutoff,
     );
     assert_eq!(
+        crate::service::data_captures::verified_input_witness(&capture).unwrap().input,
+        crate::service::data_captures::verified_input_witness(&original_capture).unwrap().input,
+        "variants must use the same historical acquisition request"
+    );
+    assert!(capture.acquisition_response.observed_at_ms >= cutoff);
+    assert_eq!(
         capture.payload_sha256, original_capture.payload_sha256,
         "variants must acquire the same retained input bytes"
     );

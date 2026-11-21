@@ -601,19 +601,19 @@ fn native_typed_crypto_spot_backtest_uses_exact_base_units_and_explicit_calendar
 }
 fn exercise_native_typed_research(asset: TypedResearchAsset) {
     crate::build_identity::install("1111111111111111111111111111111111111111").unwrap();
-    let wire = typed_research_wire::Settings::from_env();
-    if let Some(settings) = wire.as_ref().filter(|settings| settings.resume) {
-        settings.resume_server();
+    if let Some(settings) = typed_research_wire::Settings::from_env() {
+        if settings.resume {
+            settings.resume_server();
+        } else {
+            exercise_native_typed_order_policy(Some(&settings));
+        }
         return;
     }
     let operations = Arc::new(ForwardNative::default());
     let (dir, base, _, _) = data_plans::tests::fixture_service(Some(operations.clone()));
-    let (issuer, subject) = wire.as_ref().map(|settings| settings.owner())
-        .unwrap_or_else(|| ("fixture".into(), "typed-research-owner".into()));
-    let base = wire.as_ref().map(|settings| settings.configure(&base)).unwrap_or(base);
+    let (issuer, subject) = ("fixture", "typed-research-owner");
     let service = base.for_authenticated_invocation(&issuer, &subject, None, None);
     let package = install_typed_research_package(&service, dir.path(), asset);
-    let paper = wire.as_ref().map(|_| typed_research_wire::PaperInputs::install(&service, dir.path()));
     for instance in service.runtime().plugins.list_instances().unwrap() {
         service
             .bind_owned_object("plugin_instance", instance["instanceRef"].as_str().unwrap())
@@ -629,7 +629,7 @@ fn exercise_native_typed_research(asset: TypedResearchAsset) {
             Arc::new(TracedFixtureSandbox),
         ),
     );
-    let (scope, bindings) = typed_research_scope(&service, &package, asset, paper.as_ref());
+    let (scope, bindings) = typed_research_scope(&service, &package, asset, None);
     let end = service.runtime().clock.trusted_now_ms().unwrap();
     let start = end - 6000;
     let (plan, capture) =
@@ -914,8 +914,6 @@ fn exercise_native_typed_research(asset: TypedResearchAsset) {
         typed_research_consumers(
             &restored,
             &scope,
-            &plan,
-            &capture,
             &snapshot,
             id,
             &report.body["report"],
@@ -932,21 +930,7 @@ fn exercise_native_typed_research(asset: TypedResearchAsset) {
         "canonical-native-parity.json",
         &json!({"configuration":config,"backtest":completed,"report":report.body,"replay":replay,"paperSignals":paper_signals,"consumers":consumers,"qualification":"actual native synthetic pure plugin subprocesses and canonical typed research queue/state/replay with service recreation in the same Core process; diagnostic sandbox/test identity; no Core OS-process restart, SRT, normal local-owner bootstrap, live provider/history entitlement, full sizing/risk/stop/screen parity or actual pack formula qualification"}),
     );
-    if let Some(settings) = wire {
-        let prepared = restored.handle_http("POST", "/product/strategy-execution-configs/save", json!({
-            "strategyId":scope.strategy_id,"versionId":scope.strategy_version_id,
-            "mode":"paper","accountMode":"paper","idempotencyKey":"wire-paper-prepare",
-            "typedExecution":{"scope":scope,"capabilityGraphRevision":paper_plan.content.plan.request.capability_graph_revision,"brokerRequirementRef":"exec_broker"}
-        }));
-        assert_eq!(prepared.status, 200, "{}", prepared.body);
-        assert!(prepared.body["body"]["configId"].as_str().is_some(), "{}", prepared.body);
-        let root = dir.keep();
-        let ready = json!({"dbPath":restored.db(),"fixtureRoot":root,
-            "strategyId":scope.strategy_id,"runId":id,
-            "paperConfigId":prepared.body["body"]["configId"],
-            "secondRunId":consumers["secondBacktest"]["runId"]});
-        settings.serve(&restored, ready);
-    }
+
 }
 
 // This extension creates both backtests with ordinary typed processing. Only
@@ -955,20 +939,13 @@ fn exercise_native_typed_research(asset: TypedResearchAsset) {
 fn typed_research_consumers(
     s: &crate::service::TradeAssemblyService,
     scope: &data_plans::PlanScope,
-    plan: &data_plans::StoredDataPlan,
-    capture: &crate::service::data_captures::CaptureReceipt,
     snapshot: &crate::historical_data::DatasetSnapshot,
     primary_id: &str,
     primary_report: &Value,
 ) -> Value {
-    let mut config = typed_research_configuration(
-        s,
-        scope,
-        plan,
-        capture,
-        snapshot,
-        TypedResearchAsset::Equity,
-    );
+    // Compare the same retained assumptions, including V3 policy/calculator
+    // identity. Only the explicit cost scenario changes.
+    let mut config = s.runtime().backtests.get_manifest(primary_id).unwrap().unwrap().content.configuration;
     config.costs.notional_fee_bps = 10;
     let created = s.handle_http(
         "POST",
@@ -978,7 +955,7 @@ fn typed_research_consumers(
     assert_eq!(created.status, 202, "{}", created.body);
     let second_id = created.body["runId"].as_str().unwrap().to_string();
     let mut done = Value::Null;
-    for index in 0..5 {
+    for index in 0..16 {
         std::thread::sleep(std::time::Duration::from_millis(5));
         let step = s.handle_http("POST", "/backtests:process", json!({"runId":second_id,"worker":"typed-owner-cost-case","idempotencyKey":format!("typed-cost-{index}")}));
         assert!(matches!(step.status, 200 | 202), "{}", step.body);

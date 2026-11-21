@@ -2,11 +2,20 @@
 #[test]
 #[ignore = "requires native fixture plugin build"]
 fn native_typed_order_policy_retains_calculations_across_restart_and_recompute() {
+    exercise_native_typed_order_policy(None);
+}
+fn exercise_native_typed_order_policy(wire: Option<&typed_research_wire::Settings>) {
     crate::build_identity::install("1111111111111111111111111111111111111111").unwrap();
     let asset = TypedResearchAsset::Equity;
     let operations = Arc::new(ForwardNative::default());
     let (dir, base, _, _) = data_plans::tests::fixture_service(Some(operations.clone()));
-    let service = base.for_authenticated_invocation("fixture", "typed-policy-owner", None, None);
+    let (issuer, subject) = wire
+        .map(|settings| settings.owner())
+        .unwrap_or_else(|| ("fixture".into(), "typed-policy-owner".into()));
+    let base = wire
+        .map(|settings| settings.configure(&base))
+        .unwrap_or(base);
+    let service = base.for_authenticated_invocation(&issuer, &subject, None, None);
     let package = install_typed_research_package(&service, dir.path(), asset);
     let paper = typed_research_wire::PaperInputs::install_research(&service, dir.path());
     for instance in service.runtime().plugins.list_instances().unwrap() {
@@ -129,7 +138,7 @@ fn native_typed_order_policy_retains_calculations_across_restart_and_recompute()
             service.db(),
             (*service.runtime()).clone(),
         )
-        .for_authenticated_invocation("fixture", "typed-policy-owner", None, None);
+        .for_authenticated_invocation(&issuer, &subject, None, None);
         if response.body["status"] == "completed" {
             completed = true;
             break;
@@ -205,7 +214,7 @@ fn native_typed_order_policy_retains_calculations_across_restart_and_recompute()
             service.db(),
             (*service.runtime()).clone(),
         )
-        .for_authenticated_invocation("fixture", "typed-policy-owner", None, None);
+        .for_authenticated_invocation(&issuer, &subject, None, None);
         if state["phase"] == "completed" {
             break;
         }
@@ -221,4 +230,42 @@ fn native_typed_order_policy_retains_calculations_across_restart_and_recompute()
         result,
         "recompute preserves original"
     );
+    let report = restored.handle_http("GET", &format!("/backtests/{id}/report"), json!({}));
+    assert_eq!(report.status, 200, "{}", report.body);
+    let consumers =
+        typed_research_consumers(&restored, &scope, &snapshot, id, &report.body["report"]);
+    let (paper_plan, _) =
+        typed_research_capture_plan(&restored, &scope, &bindings, "paper", start, end, asset);
+    let prepared = restored.handle_http("POST", "/product/strategy-execution-configs/save", json!({
+        "strategyId":scope.strategy_id,"versionId":scope.strategy_version_id,
+        "mode":"paper","accountMode":"paper","idempotencyKey":"wire-paper-prepare",
+        "typedExecution":{"scope":scope,"capabilityGraphRevision":paper_plan.content.plan.request.capability_graph_revision,"brokerRequirementRef":"exec_broker"}
+    }));
+    assert_eq!(prepared.status, 200, "{}", prepared.body);
+    assert!(
+        prepared.body["body"]["configId"].as_str().is_some(),
+        "{}",
+        prepared.body
+    );
+    assert!(restored
+        .runtime()
+        .storage
+        .list_json("execution_order_plan_submissions_v2")
+        .unwrap()
+        .is_empty());
+    write_screen_interface_evidence(
+        "typed_policy_research",
+        "canonical-native-policy.json",
+        &json!({
+            "configuration":config,"result":result,"report":report.body,"recomputation":state,
+            "consumers":consumers,"paperPreparation":prepared.body,
+            "qualification":"native synthetic publisher, modeled historical ledger, published managed reversal policy; service recreation and exact result recomputation; no actual broker calls or installed-product qualification"
+        }),
+    );
+    if let Some(settings) = wire {
+        let root = dir.keep();
+        settings.serve(&restored, json!({"dbPath":restored.db(),"fixtureRoot":root,
+            "strategyId":scope.strategy_id,"runId":id,"secondRunId":consumers["secondBacktest"]["runId"],
+            "paperConfigId":prepared.body["body"]["configId"]}));
+    }
 }

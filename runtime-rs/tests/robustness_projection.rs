@@ -166,3 +166,177 @@ fn public_evidence_is_typed_and_preserves_all_source_hashes() {
     assert_eq!(evidence.source.source_report_hash, "sha256:report");
     assert_eq!(evidence.source.source_dataset_hash, "sha256:dataset");
 }
+
+use std::collections::BTreeMap;
+use tradeassembly_runtime::backtest_contracts::*;
+use tradeassembly_runtime::historical_data::DatasetTimeSlice;
+
+fn held_out_configuration() -> BacktestConfiguration {
+    BacktestConfiguration {
+        typed_evaluation: None,
+        schema: BACKTEST_CONFIGURATION_SCHEMA.to_string(),
+        strategy: StrategyVersionBinding {
+            strategy_id: "strategy_fixture".to_string(),
+            strategy_version_id: "version_fixture_1".to_string(),
+            strategy_spec_hash: "sha256:spec".to_string(),
+        },
+        dataset: DatasetBinding {
+            dataset_id: "dataset_fixture".to_string(),
+            snapshot_ref: "tradeassembly://datasets/dataset_fixture".to_string(),
+            content_hash: "sha256:dataset".to_string(),
+            schema: "tradeassembly.dataset-snapshot.v1".to_string(),
+            source_plugin_ref: "tradeassembly.local-data".to_string(),
+            source_plugin_instance_ref: "local-data".to_string(),
+            source_operation_id: "marketdata.bars.read_v1".to_string(),
+            source_manifest_fingerprint: "sha256:plugin".to_string(),
+            source_class: "test".to_string(),
+            capability_graph_revision_id: "graph_fixture".to_string(),
+            capability_graph_fingerprint: "sha256:graph".to_string(),
+            instruments: vec!["BTC/USD".to_string()],
+            selected_time_slice: DatasetTimeSlice {
+                start: "2026-01-01T00:00:00Z".to_string(),
+                end: "2026-01-03T00:00:00Z".to_string(),
+            },
+            granularity: "1h".to_string(),
+            calendar: "CRYPTO_24X7".to_string(),
+            timezone: "UTC".to_string(),
+            corporate_action_policy: "not_applicable".to_string(),
+            benchmark: None,
+        },
+        capability_graph: CapabilityGraphBinding {
+            revision_id: "caprev-1".to_string(),
+            graph_fingerprint: "sha256:capability-graph".to_string(),
+        },
+        capital: CapitalConfiguration {
+            starting_cash_micros: 10_000_000_000,
+            reporting_currency: "USD".to_string(),
+            account_model: AccountModel::Cash,
+            maximum_leverage_micros: 1_000_000,
+            margin_policy: "none".to_string(),
+        },
+        execution: ExecutionConfiguration {
+            evaluation_timing: EvaluationTiming::BarClose,
+            fill_timing: FillTiming::NextBar,
+            fill_price_source: PriceSource::Open,
+            order_type: BacktestOrderType::Market,
+            time_in_force: "day".to_string(),
+            fill_policy: FillPolicy::Full,
+            reject_on_insufficient_capital: true,
+            reject_on_insufficient_liquidity: true,
+            stale_data_policy: MissingDataPolicy::Reject,
+            missing_data_policy: MissingDataPolicy::Reject,
+        },
+        costs: CostConfiguration {
+            fixed_fee_micros: 100_000,
+            per_unit_fee_micros: 10,
+            notional_fee_bps: 1,
+            spread_bps: 2,
+            slippage_bps: 3,
+        },
+        liquidity: LiquidityConfiguration {
+            maximum_participation_bps: 1_000,
+            minimum_volume_micros: 1,
+        },
+        instruments: vec![InstrumentConfiguration {
+            instrument_id: "BTC/USD".to_string(),
+            instrument_family: "crypto_spot".to_string(),
+            quantity_unit: "base_asset".to_string(),
+            quantity_scale: 6,
+            price_scale: 6,
+            contract_multiplier_micros: 1_000_000,
+            settlement: "cash".to_string(),
+            metadata: BTreeMap::new(),
+        }],
+        risk: BacktestRiskConfiguration {
+            maximum_position_notional_micros: 5_000_000_000,
+            maximum_order_quantity_micros: 1_000_000,
+            maximum_loss_micros: 1_000_000_000,
+            maximum_open_positions: 1,
+        },
+        end_of_data: EndOfDataPolicy::MarkToMarket,
+        evaluator_version: "strategy-kernel-v1".to_string(),
+        compiler_version: "strategy-spec-v3-compiler-v1".to_string(),
+        plugin_fingerprints: BTreeMap::from([(
+            "local-data".to_string(),
+            "sha256:plugin".to_string(),
+        )]),
+        variable_overrides: BTreeMap::new(),
+    }
+}
+
+#[test]
+fn held_out_sources_require_disjoint_periods_and_unchanged_selected_strategy() {
+    let training = held_out_configuration();
+    let mut held_out = training.clone();
+    held_out.dataset.selected_time_slice.start = "2026-01-04T00:00:00Z".into();
+    held_out.dataset.selected_time_slice.end = "2026-01-05T00:00:00Z".into();
+    held_out.dataset.dataset_id = "held-out-period".into();
+    assert_eq!(
+        projection::verify_walk_forward_pair(&training, &held_out),
+        Ok(())
+    );
+    assert!(projection::verify_walk_forward_pair(&training, &training).is_err());
+    assert!(projection::verify_walk_forward_pair(&held_out, &training).is_err());
+    let mut overlap = held_out.clone();
+    overlap.dataset.selected_time_slice.start = training.dataset.selected_time_slice.end.clone();
+    assert!(projection::verify_walk_forward_pair(&training, &overlap).is_err());
+    // Normalize offsets before comparing, not the lexical timestamp spelling.
+    overlap.dataset.selected_time_slice.start = "2026-01-03T01:00:00+02:00".into();
+    assert!(projection::verify_walk_forward_pair(&training, &overlap).is_err());
+    let mut changed = held_out.clone();
+    changed
+        .variable_overrides
+        .insert("threshold".into(), serde_json::json!(2));
+    assert!(projection::verify_walk_forward_pair(&training, &changed).is_err());
+    changed = held_out.clone();
+    changed.strategy.strategy_version_id = "different-selected-version".into();
+    assert!(projection::verify_walk_forward_pair(&training, &changed).is_err());
+    changed = held_out.clone();
+    changed.costs.slippage_bps += 1;
+    assert!(projection::verify_walk_forward_pair(&training, &changed).is_err());
+    changed = held_out;
+    changed.dataset.selected_time_slice.start = "unverifiable".into();
+    assert!(projection::verify_walk_forward_pair(&training, &changed).is_err());
+}
+
+#[test]
+fn typed_held_out_periods_use_evaluated_bounds_and_keep_the_selected_plan() {
+    let mut training = held_out_configuration();
+    training.typed_evaluation = Some(TypedBacktestBinding {
+        schema_version: "tradeassembly.typed-backtest-binding.v1".into(),
+        plan_revision_id: "plan".into(),
+        plan_revision_sha256: "sha256:plan".into(),
+        source_captures: BTreeMap::new(),
+        event_start_ms: 1000,
+        event_end_ms: 2000,
+        as_of_ms: 4000,
+        interval_ms: 100,
+        max_frames_per_step: 10,
+        maximum_frames: 10,
+        quantity_micros: 100,
+        initial_position: "flat".into(),
+        knowledge_policy: "retrospective".into(),
+        fill_timestamp_basis: "event_end".into(),
+        warmup_observations: None,
+        calendar_evidence: None,
+        order_policy_model: None,
+    });
+    let mut held_out = training.clone();
+    let typed = held_out.typed_evaluation.as_mut().unwrap();
+    typed.event_start_ms = 2000;
+    typed.event_end_ms = 3000;
+    // Typed intervals may abut: the training interval ends where holdout starts.
+    assert_eq!(
+        projection::verify_walk_forward_pair(&training, &held_out),
+        Ok(())
+    );
+    held_out.typed_evaluation.as_mut().unwrap().event_start_ms = 1999;
+    assert!(projection::verify_walk_forward_pair(&training, &held_out).is_err());
+    held_out.typed_evaluation.as_mut().unwrap().event_start_ms = 2000;
+    held_out
+        .typed_evaluation
+        .as_mut()
+        .unwrap()
+        .plan_revision_sha256 = "sha256:other".into();
+    assert!(projection::verify_walk_forward_pair(&training, &held_out).is_err());
+}

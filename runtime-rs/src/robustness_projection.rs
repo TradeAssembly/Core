@@ -1,6 +1,8 @@
 //! Integrity-bound projection from a completed backtest into a robustness result.
 
-use crate::backtest_contracts::{canonical_hash, BacktestResult, BacktestRunManifest};
+use crate::backtest_contracts::{
+    canonical_hash, BacktestConfiguration, BacktestResult, BacktestRunManifest,
+};
 use crate::backtest_report::BacktestReport;
 use crate::domain::BacktestRunState;
 use crate::historical_data::{DatasetSnapshot, HistoricalObservationData};
@@ -339,6 +341,72 @@ pub(crate) fn parse_study(manifest: &RobustnessRunManifest) -> Result<StudyInput
     Ok(study)
 }
 
+// A caller's window labels cannot establish held-out data. Use the immutable
+// source configurations, whose artifact bindings have already been verified.
+pub(crate) fn verify_walk_forward_pair(
+    training: &BacktestConfiguration,
+    held_out: &BacktestConfiguration,
+) -> Result<(), String> {
+    fn period(config: &BacktestConfiguration) -> Result<(i64, i64, bool), String> {
+        if let Some(typed) = &config.typed_evaluation {
+            return Ok((typed.event_start_ms, typed.event_end_ms, false));
+        }
+        let parse = |value: &str| {
+            chrono::DateTime::parse_from_rfc3339(value)
+                .map(|time| time.timestamp_millis())
+                .map_err(|_| "robustness_walk_forward_period_unverifiable".to_string())
+        };
+        Ok((
+            parse(&config.dataset.selected_time_slice.start)?,
+            parse(&config.dataset.selected_time_slice.end)?,
+            true,
+        ))
+    }
+    let (training_start, training_end, inclusive) = period(training)?;
+    let (held_start, held_end, _) = period(held_out)?;
+    if training_start >= training_end
+        || held_start >= held_end
+        || training_end > held_start
+        || (inclusive && training_end == held_start)
+    {
+        return Err("robustness_walk_forward_periods_overlap_or_reversed".into());
+    }
+    let assumptions = |config: &BacktestConfiguration| {
+        serde_json::json!({
+            "strategy": config.strategy,
+            "parameters": config.variable_overrides,
+            "capital": config.capital,
+            "execution": config.execution,
+            "costs": config.costs,
+            "liquidity": config.liquidity,
+            "risk": config.risk,
+            "instruments": config.instruments,
+            "endOfData": config.end_of_data,
+            "evaluator": config.evaluator_version,
+            "compiler": config.compiler_version,
+            "plugins": config.plugin_fingerprints,
+            "granularity": config.dataset.granularity,
+            "calendar": config.dataset.calendar,
+            "corporateActions": config.dataset.corporate_action_policy,
+            "typed": config.typed_evaluation.as_ref().map(|typed| serde_json::json!({
+                "plan": typed.plan_revision_sha256,
+                "quantity": typed.quantity_micros,
+                "initialPosition": typed.initial_position,
+                "knowledgePolicy": typed.knowledge_policy,
+                "fillTimestampBasis": typed.fill_timestamp_basis,
+                "intervalMs": typed.interval_ms,
+                "orderPolicy": typed.order_policy_model,
+                "warmup": typed.warmup_observations,
+                "calendarEvidence": typed.calendar_evidence,
+            })),
+        })
+    };
+    if assumptions(training) != assumptions(held_out) {
+        return Err("robustness_walk_forward_strategy_or_assumptions_changed".into());
+    }
+    Ok(())
+}
+
 fn compile_study(
     manifest: &RobustnessRunManifest,
     artifacts: &[RobustnessSourceArtifacts],
@@ -404,6 +472,12 @@ fn compile_study(
                 let out_of_sample = required_source(&catalog, &window.out_of_sample_source_run_id)?;
                 let in_artifacts =
                     required_artifacts(&artifact_catalog, &window.in_sample_source_run_id)?;
+                let out_artifacts =
+                    required_artifacts(&artifact_catalog, &window.out_of_sample_source_run_id)?;
+                verify_walk_forward_pair(
+                    &in_artifacts.manifest.content.configuration,
+                    &out_artifacts.manifest.content.configuration,
+                )?;
                 window.in_sample_returns = source_returns(in_sample);
                 window.out_of_sample_returns = source_returns(out_of_sample);
                 window.selected_parameters = numeric_overrides(

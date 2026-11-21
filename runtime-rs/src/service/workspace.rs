@@ -150,6 +150,7 @@ pub(crate) fn builder_state(service: &TradeAssemblyService, strategy_id: &str) -
     let capability_resolutions = capability_resolutions(service, strategy_id, &draft["spec"]);
     let capability_graph_resolution =
         capability_graph_resolution(service, strategy_id, &draft["spec"], &capability_bindings);
+    let proposals = super::strategy::strategy_proposals(service, strategy_id);
     json!({
         "strategy": service.strategy_value(strategy_id),
         "latestVersion": latest_version,
@@ -168,8 +169,8 @@ pub(crate) fn builder_state(service: &TradeAssemblyService, strategy_id: &str) -
         "activationReadiness": {"ready": false, "blockedReasons": ["execution_config_required", "human_acknowledgement_required"]},
         "providers": service.providers(),
         "acknowledgements": [],
-        "aiSessions": super::strategy::strategy_proposals(service, strategy_id),
-        "proposals": super::strategy::strategy_proposals(service, strategy_id),
+        "aiSessions": proposals,
+        "proposals": proposals,
     })
 }
 

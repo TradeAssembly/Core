@@ -279,12 +279,24 @@ fn exercise_native_typed_order_policy(wire: Option<&typed_research_wire::Setting
         "eventStartMs":start,"eventEndMs":end,"intervalMs":1000,"maxFramesPerStep":2,
         "sourceCapturesBySubject":{(asset.instrument()):{"research_source":paper_capture.capture_id}}});
     assert!(dispatch["occurrenceId"].as_str().is_some(), "{}", schedule.body);
+    let mut scheduled_evaluation = Value::Null;
+    if wire.is_none() {
+        let request = serde_json::from_value(dispatch.clone()).unwrap();
+        let job = crate::service::session_dispatch::enqueue(&restored, request).unwrap();
+        let mut current = job;
+        for _ in 0..16 {
+            current = crate::service::session_dispatch::advance(&restored, &current.job_id).unwrap();
+            if matches!(current.status, crate::service::session_dispatch::Status::Complete) { break; }
+        }
+        assert_eq!(current.status, crate::service::session_dispatch::Status::Complete, "{current:?}");
+        scheduled_evaluation = serde_json::to_value(current).unwrap();
+    }
     write_screen_interface_evidence(
         "typed_policy_research",
         "canonical-native-policy.json",
         &json!({
             "configuration":config,"result":result,"report":report.body,"recomputation":state,
-            "consumers":consumers,"paperPreparation":prepared.body,"paperSchedule":schedule.body,"dispatchTemplate":dispatch,
+            "consumers":consumers,"paperPreparation":prepared.body,"paperSchedule":schedule.body,"dispatchTemplate":dispatch,"scheduledEvaluation":scheduled_evaluation,
             "qualification":"native synthetic publisher, modeled historical ledger, published managed reversal policy; service recreation and exact result recomputation; no actual broker calls or installed-product qualification"
         }),
     );

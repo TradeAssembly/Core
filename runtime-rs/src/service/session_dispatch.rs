@@ -339,7 +339,7 @@ fn validate_request(
         return Err("session_dispatch_schedule_binding_mismatch".into());
     }
     let (spec, template) =
-        selection_plans::template(s, &r.scope)?.ok_or("session_dispatch_template_missing")?;
+        selection_plans::schedulable_template(s, &r.scope)?.ok_or("session_dispatch_template_missing")?;
     let trigger = spec
         .stages
         .market_clock
@@ -502,7 +502,7 @@ fn cycle_continuation(j: &Job, c: &Child, body: &Value) -> Result<Option<Child>,
 fn next(s: &TradeAssemblyService, j: &mut Job) -> Result<Option<Child>, String> {
     let r = &j.request;
     let (spec, template) =
-        selection_plans::template(s, &r.scope)?.ok_or("session_dispatch_template_missing")?;
+        selection_plans::schedulable_template(s, &r.scope)?.ok_or("session_dispatch_template_missing")?;
     let mut selections = BTreeMap::new();
     for (alias, b) in &template.selections {
         let market = spec
@@ -917,7 +917,7 @@ pub fn advance(s: &TradeAssemblyService, id: &str) -> Result<Job, String> {
     if now < due || now < j.next_attempt_at_ms {
         return Ok(j);
     }
-    let (spec, _) = selection_plans::template(s, &j.request.scope)?
+    let (spec, _) = selection_plans::schedulable_template(s, &j.request.scope)?
         .ok_or("session_dispatch_template_missing")?;
     let retry = spec
         .stages

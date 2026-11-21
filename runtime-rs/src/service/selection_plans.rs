@@ -57,6 +57,21 @@ pub(super) fn template(
     service: &TradeAssemblyService,
     scope: &data_plans::PlanScope,
 ) -> Result<Option<(StrategySpec, SelectionStrategy)>, String> {
+    template_inner(service, scope, false)
+}
+/// Explicit selection/scheduler preparation may adapt a fixed program. Ordinary
+/// data plans must keep their original wire and never acquire a selection requirement.
+pub(super) fn schedulable_template(
+    service: &TradeAssemblyService,
+    scope: &data_plans::PlanScope,
+) -> Result<Option<(StrategySpec, SelectionStrategy)>, String> {
+    template_inner(service, scope, true)
+}
+fn template_inner(
+    service: &TradeAssemblyService,
+    scope: &data_plans::PlanScope,
+    allow_fixed: bool,
+) -> Result<Option<(StrategySpec, SelectionStrategy)>, String> {
     service
         .require_object("strategy", &scope.strategy_id)
         .map_err(|_| "selection_plan_not_available")?;
@@ -70,7 +85,7 @@ pub(super) fn template(
         .ok_or("selection_plan_stage_invalid")?;
     let mut values = steps.iter().filter_map(|s| s["config"].get(CONFIG_KEY));
     let value = values.next();
-    let fixed = if value.is_none() {
+    let fixed = if allow_fixed && value.is_none() {
         steps
             .first()
             .and_then(|step| step["config"].get(crate::data_strategy::CONFIG_KEY))
@@ -212,7 +227,7 @@ fn resolve_bound_with_subject(
         return Err("selection_plan_command_invalid".into());
     }
     let (spec, template) =
-        super::order_plans::measured("selected_plan.template", || template(service, &c.scope))?
+        super::order_plans::measured("selected_plan.template", || schedulable_template(service, &c.scope))?
             .ok_or("selection_plan_template_missing")?;
     if c.selection_receipts
         .keys()

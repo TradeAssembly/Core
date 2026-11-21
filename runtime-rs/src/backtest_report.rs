@@ -629,6 +629,9 @@ pub fn project_with_strategy_spec(
                 "providerBarSessionsUsed":!declared,
                 "venueEligibilityQualified":false
             });
+            if calendar.acknowledge_each_bar_instead_of_session_triggers {
+                report.metadata.warnings.push("Explicit research scheduling assumption: evaluate each completed bar instead of the published session-trigger cadence. This result does not simulate deployment timing, missed occurrences or worker availability. Review the actual Paper schedule separately before starting execution.".into());
+            }
             if declared {
                 report.metadata.warnings.push("Explicit declared-dataset research calendar assumption (crypto_24x7/UTC daily); source bars are unchanged and no provider sessions are synthesized. This is not venue availability, trading eligibility or historical point-in-time qualification.".into());
             }

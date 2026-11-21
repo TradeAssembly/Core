@@ -46,6 +46,10 @@ pub struct TypedCalendarEvidence {
     pub timezone: String,
     pub purpose: TypedCalendarPurpose,
     pub acknowledge_research_assumption: bool,
+    /// Explicit V3 research assumption: evaluate completed bars, not the live
+    /// session-trigger cadence. Retained in the manifest and report provenance.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub acknowledge_each_bar_instead_of_session_triggers: bool,
 }
 impl TypedCalendarEvidence {
     pub fn validate(&self) -> bool {
@@ -193,6 +197,9 @@ impl TypedBacktestBinding {
             ("tradeassembly.typed-backtest-binding.v2", Some(warmup), Some(calendar), None)
             | ("tradeassembly.typed-backtest-binding.v3", Some(warmup), Some(calendar), Some(_)) => {
                 calendar.validate()
+                    && (!calendar.acknowledge_each_bar_instead_of_session_triggers
+                        || (self.schema_version == "tradeassembly.typed-backtest-binding.v3"
+                            && calendar.kind == TypedCalendarEvidenceKind::ProviderBarSessions))
                     && warmup <= 255
                     && self.interval_ms > 0
                     && self.event_end_ms > self.event_start_ms

@@ -201,7 +201,15 @@ fn validate_strategy(
         || order.conditional_orders_allowed
         || spec.stages.price_policy.policy.expression.is_some()
         || spec.stages.price_policy.policy.tick_size.is_some()
-        || !spec.stages.market_clock.policy.session_triggers.is_empty()
+        || (!spec.stages.market_clock.policy.session_triggers.is_empty()
+            && !c.typed_evaluation.as_ref().is_some_and(|binding| {
+                binding.schema_version == "tradeassembly.typed-backtest-binding.v3"
+                    && binding.validate()
+                    && binding.calendar_evidence.as_ref().is_some_and(|calendar| {
+                        calendar.kind == TypedCalendarEvidenceKind::ProviderBarSessions
+                            && calendar.acknowledge_each_bar_instead_of_session_triggers
+                    })
+            }))
         || spec
             .stages
             .market_clock

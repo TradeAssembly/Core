@@ -93,6 +93,7 @@ fn exercise_native_typed_order_policy(wire: Option<&typed_research_wire::Setting
         timezone: c.dataset.timezone.clone(),
         purpose: TypedCalendarPurpose::ResearchSimulationOnly,
         acknowledge_research_assumption: false,
+        acknowledge_each_bar_instead_of_session_triggers: true,
     });
     b.order_policy_model = Some(serde_json::from_value(json!({
         "schemaVersion":"tradeassembly.research-order-policy-model.v1",
@@ -113,6 +114,13 @@ fn exercise_native_typed_order_policy(wire: Option<&typed_research_wire::Setting
     })).unwrap());
 
     assert!(config.validate().ready, "{:?}", config.validate());
+    let mut unacknowledged = config.clone();
+    unacknowledged.typed_evaluation.as_mut().unwrap().calendar_evidence.as_mut().unwrap()
+        .acknowledge_each_bar_instead_of_session_triggers = false;
+    let denied = service.handle_http("POST", "/backtests",
+        json!({"configuration":unacknowledged,"idempotencyKey":"policy-native-unmodeled-schedule"}));
+    assert_eq!(denied.status, 400, "{}", denied.body);
+    assert_eq!(denied.body["error"]["code"], "typed_backtest_required_stage_unsupported");
     let created = service.handle_http(
         "POST",
         "/backtests",

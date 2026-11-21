@@ -38,6 +38,7 @@ fn qualify_limit_result_projection(
         timezone: c.dataset.timezone.clone(),
         purpose: TypedCalendarPurpose::ResearchSimulationOnly,
         acknowledge_research_assumption: false,
+        acknowledge_each_bar_instead_of_session_triggers: false,
     });
     b.order_policy_model = Some(serde_json::from_value(json!({
         "schemaVersion":"tradeassembly.research-order-policy-model.v1",

@@ -216,6 +216,7 @@ pub fn list(service: &TradeAssemblyService) -> ServiceResponse {
                 .map(|run| run_value(service, run, false))
                 .collect::<Vec<_>>(),
             "noAdvice": LEGAL_BOUNDARY,
+            "capacity": super::research_admission::status(service, crate::ports::ResearchAdmissionKind::RobustnessStudy),
         })),
         Err(code) => ServiceResponse::conflict(&code),
     }

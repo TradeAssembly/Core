@@ -4740,7 +4740,17 @@ impl TradeAssemblyService {
             }
 
             "tradeassembly.robustness.run" => {
-                robustness::create(self, nested_graphql_request(&arguments)).body
+                let response = robustness::create(self, nested_graphql_request(&arguments));
+                if response.status >= 400 {
+                    let payload = mcp::tool_error(
+                        name,
+                        service_error_code(&response.body).as_deref().unwrap_or("research_admission_refused"),
+                        "The research study request could not be completed.",
+                        Some(json!({"httpStatus":response.status})),
+                    );
+                    return self.complete_mcp_command_or_error(name, &command_envelope, response.status, payload);
+                }
+                response.body
             }
             "tradeassembly.robustness.list" => robustness::list(self).body,
             "tradeassembly.robustness.get" => {

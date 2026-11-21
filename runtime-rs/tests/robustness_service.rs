@@ -76,3 +76,19 @@ fn studio_origin_is_trusted_once_and_rejects_unsafe_forms() {
     .with_studio_base_url("http://example.invalid:3001")
     .is_err());
 }
+
+#[test]
+fn refused_robustness_start_is_an_mcp_tool_error_not_a_created_study() {
+    let file = NamedTempFile::new().expect("db");
+    let service = TradeAssemblyService::test_local(file.path().to_string_lossy());
+    let result = service.call_mcp_tool(
+        "tradeassembly.robustness.run",
+        json!({"idempotencyKey":"refused-study"}),
+    );
+    assert_eq!(result["isError"], true, "{result}");
+    assert_eq!(
+        result["structuredContent"]["error"]["code"],
+        "robustness_request_invalid"
+    );
+    assert!(service.runtime().robustness.list_runs().unwrap().is_empty());
+}

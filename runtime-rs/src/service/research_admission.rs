@@ -87,6 +87,56 @@ pub(super) fn reserve(
     }
 }
 
+/// Read-only owner projection. A failed lookup is not an unlimited allowance.
+pub(super) fn status(service: &TradeAssemblyService, kind: ResearchAdmissionKind) -> Value {
+    let runtime = service.runtime();
+    let Some(policy) = &runtime.research_capacity else {
+        return json!({"state":"unrestricted","kind":kind});
+    };
+    let read = || -> Result<Value, String> {
+        let owner = service
+            .invocation_owner()
+            .ok_or("research_admission_owner_required")?;
+        let key = hash(&json!([owner, kind]))?;
+        let maximum = policy.maximum_starts(&owner, kind)?;
+        let used = match runtime.storage.get_json(USAGE, &key)? {
+            None => 0,
+            Some(value) => value["starts"]
+                .as_u64()
+                .ok_or("research_admission_usage_invalid")?,
+        };
+        Ok(
+            json!({"state":if maximum.is_some() {"limited"} else {"unlimited"},
+            "kind":kind,"usedStarts":used,"maximumStarts":maximum,
+            "remainingStarts":maximum.map(|maximum| maximum.saturating_sub(used))}),
+        )
+    };
+    read().unwrap_or_else(|_| json!({"state":"unavailable","kind":kind}))
+}
+
+pub(super) fn admitted(
+    service: &TradeAssemblyService,
+    kind: ResearchAdmissionKind,
+    identity: &str,
+    manifest_hash: &str,
+) -> Result<bool, String> {
+    let runtime = service.runtime();
+    if runtime.research_capacity.is_none() {
+        return Ok(false);
+    }
+    let owner = service
+        .invocation_owner()
+        .ok_or("research_admission_owner_required")?;
+    let key = hash(&json!([owner, kind, identity]))?;
+    let expected = json!({"schema":"research-admission.v1", "owner":owner,
+        "kind":kind,"identity":identity,"manifestHash":manifest_hash});
+    match runtime.storage.get_json(ADMISSIONS, &key)? {
+        None => Ok(false),
+        Some(value) if value == expected => Ok(true),
+        Some(_) => Err("research_admission_conflict".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,6 +172,8 @@ mod tests {
         let limit = Arc::new(Limit(AtomicU64::new(1)));
         {
             let alice = service(db, limit.clone(), "alice");
+            assert_eq!(status(&alice, BATCH)["remainingStarts"], 1);
+            assert!(!admitted(&alice, BATCH, "first", "manifest-a").unwrap());
             reserve(&alice, BATCH, "first", "manifest-a").unwrap();
             reserve(&alice, BATCH, "first", "manifest-a").unwrap();
             assert_eq!(
@@ -143,6 +195,9 @@ mod tests {
         let alice = service(db, limit.clone(), "alice");
         limit.0.store(0, Ordering::SeqCst);
         reserve(&alice, BATCH, "first", "manifest-a").unwrap();
+        assert!(admitted(&alice, BATCH, "first", "manifest-a").unwrap());
+        assert_eq!(status(&alice, BATCH)["usedStarts"], 1);
+        assert_eq!(status(&alice, BATCH)["remainingStarts"], 0);
         assert_eq!(
             reserve(&alice, BATCH, "second", "manifest-b").unwrap_err(),
             "research_capacity_reached"
@@ -150,6 +205,8 @@ mod tests {
         drop(alice);
         limit.0.store(1, Ordering::SeqCst);
         let bob = service(db, limit, "bob");
+        assert_eq!(status(&bob, BATCH)["usedStarts"], 0);
+        assert!(!admitted(&bob, BATCH, "first", "manifest-a").unwrap());
         reserve(&bob, BATCH, "first", "manifest-b").unwrap();
         assert_eq!(
             bob.runtime().storage.list_json(ADMISSIONS).unwrap().len(),
@@ -202,6 +259,7 @@ mod tests {
         let db = path.to_str().unwrap();
         let service =
             TradeAssemblyService::from_runtime(db, crate::adapters::local::test_runtime(db));
+        assert_eq!(status(&service, BATCH)["state"], "unrestricted");
         reserve(&service, BATCH, "one", "manifest").unwrap();
         reserve(&service, BATCH, "two", "manifest").unwrap();
         assert!(service

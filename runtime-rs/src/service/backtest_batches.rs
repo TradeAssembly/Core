@@ -268,7 +268,13 @@ pub fn get(service: &TradeAssemblyService, id: &str) -> ServiceResponse {
     } else {
         "running"
     };
-    ServiceResponse::ok(json!({"batchId":id,"state":state,"manifest":batch,"cases":runs}))
+    let admitted = match super::research_admission::admitted(
+        service, crate::ports::ResearchAdmissionKind::VariantBatch, &batch.batch_id, &batch.manifest_hash,
+    ) {
+        Ok(admitted) => admitted,
+        Err(code) => return ServiceResponse::conflict(&code),
+    };
+    ServiceResponse::ok(json!({"batchId":id,"state":state,"manifest":batch,"cases":runs,"admitted":admitted}))
 }
 /// One bounded action per call; child queue leases fence concurrent workers.
 /// Losing a response or restarting reuses the same manifest and child identity.
@@ -349,5 +355,6 @@ pub fn list(service: &TradeAssemblyService, body: &Value) -> ServiceResponse {
         }
         batches.push(response.body);
     }
-    ServiceResponse::ok(json!({"batches":batches}))
+    let capacity = super::research_admission::status(service, crate::ports::ResearchAdmissionKind::VariantBatch);
+    ServiceResponse::ok(json!({"batches":batches,"capacity":capacity}))
 }

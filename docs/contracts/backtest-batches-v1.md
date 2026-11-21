@@ -85,3 +85,12 @@ foreign, stale-nonce or unavailable responses use the configured finite
 fallback for that kind. Configuring this policy on a nonlocal profile fails.
 No URL, credential or product entitlement is included in the public runtime
 summary; only whether the optional policy is configured is reported.
+
+Batch and robustness list responses expose an owner-scoped `capacity` projection
+with its research kind, state, starts used, maximum and remaining starts. No host
+policy is explicitly `unrestricted`; failed reads are `unavailable`, never an
+invented unlimited allowance. Batch detail also exposes `admitted`, verified
+against that batch's immutable manifest. These are review evidence, not permits:
+new processing/creation still checks current authority and reserves atomically.
+Already-admitted batch continuation does not consume another start. A refused
+MCP batch or study call returns a tool error and retains its service status.

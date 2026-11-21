@@ -9,12 +9,22 @@ fn exercise_native_typed_order_policy(wire: Option<&typed_research_wire::Setting
     let asset = TypedResearchAsset::Equity;
     let operations = Arc::new(ForwardNative::default());
     let (dir, base, _, _) = data_plans::tests::fixture_service(Some(operations.clone()));
-    let (issuer, subject) = wire
-        .map(|settings| settings.owner())
-        .unwrap_or_else(|| ("fixture".into(), "typed-policy-owner".into()));
-    let base = wire
-        .map(|settings| settings.configure(&base))
-        .unwrap_or(base);
+    let (base, issuer, subject) = if let Some(settings) = wire {
+        let (issuer, subject) = settings.owner();
+        (settings.configure(&base), issuer, subject)
+    } else {
+        // The native fixture uses actual local-process identity, just like the
+        // owning dispatch fixtures. A synthetic invocation label cannot resolve
+        // through the runtime identity port and must not admit scheduled work.
+        let db = std::path::Path::new(base.db()).canonicalize().unwrap();
+        let owner = crate::local_owner_identity::LocalOwnerIdentity::for_database(&db).unwrap();
+        let mut runtime = (*base.runtime()).clone();
+        runtime.identity = Arc::new(
+            crate::adapters::local::system::LocalOwnerIdentityPort::new(db.to_str().unwrap()).unwrap(),
+        );
+        (crate::service::TradeAssemblyService::from_runtime(base.db(), runtime),
+            owner.issuer, owner.stable_identity_id)
+    };
     let service = base.for_authenticated_invocation(&issuer, &subject, None, None);
     let package = install_typed_research_package(&service, dir.path(), asset);
     let paper = typed_research_wire::PaperInputs::install_research(&service, dir.path());

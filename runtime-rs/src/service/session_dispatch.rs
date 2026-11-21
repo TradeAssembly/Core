@@ -1108,7 +1108,16 @@ pub(crate) fn observe_activation(s: &TradeAssemblyService, activation_id: &str) 
             continue;
         }
         let (job, _) = read(s, &id)?;
+        // Never turn a queue retry timestamp into a calendar due time. A stale
+        // or unavailable schedule leaves historical outcomes readable.
+        let scheduled_due = session_schedules::current(s, &job.request.occurrence_id)
+            .ok()
+            .filter(|schedule| schedule.receipt_sha256 == job.schedule_sha256
+                && schedule.command.scope == job.request.scope
+                && schedule.command.capability_graph_revision == job.request.capability_graph_revision)
+            .and_then(|schedule| schedule.occurrence.due_at_ms);
         jobs.push(json!({
+            "scheduledDueAtMs": scheduled_due,
             "job": job,
             "worker": worker::status(s, &id),
             "nextAttemptAtMs": if !job.paused && !job.status.terminal() {

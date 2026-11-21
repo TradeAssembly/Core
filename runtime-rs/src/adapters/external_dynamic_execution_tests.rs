@@ -192,6 +192,12 @@ fn exercise_native_managed_close(s:&crate::service::TradeAssemblyService,scope:&
 fn native_automatic_entry_owned_exit_final_proceeds_and_journal(){crate::build_identity::install("1111111111111111111111111111111111111111").unwrap();native_execution_plan_fixture(Some("financial_screen_auto_managed"));}
 fn exercise_native_background_management(s:&crate::service::TradeAssemblyService,scope:&data_plans::PlanScope,id:&str,root:&std::path::Path){
  use crate::service::{session_dispatch as dispatch,order_plans as plans};
+ let observation=dispatch::observe_activation(s,"fixture-v2-activation").unwrap();
+ let observed=observation["jobs"].as_array().unwrap().iter().find(|entry|entry["job"]["jobId"]==id).unwrap();
+ let occurrence=observed["job"]["request"]["occurrenceId"].as_str().unwrap();
+ let schedule=crate::service::session_schedules::current(s,occurrence).unwrap();
+ assert_eq!(observed["scheduledDueAtMs"],json!(schedule.occurrence.due_at_ms));
+ assert!(observed["scheduledDueAtMs"].as_i64().is_some());
  let start=s.execute_graphql(json!({"operationName":"SchedulerRun","query":"mutation SchedulerRun { SchedulerRun }","variables":{"accountMode":"paper","sessionDispatch":{"kind":"start_worker","jobId":id},"idempotencyKey":"managed-background-start"}}));assert_eq!(start["data"]["schedulerRun"]["ok"],true,"{start}");assert_eq!(start["data"]["schedulerRun"]["body"]["job"]["jobId"],id,"{start}");
  let deadline=std::time::Instant::now()+std::time::Duration::from_secs(180);let mut restarted=false;
  let final_position=loop{

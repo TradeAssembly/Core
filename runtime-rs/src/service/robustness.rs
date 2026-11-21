@@ -120,7 +120,7 @@ pub fn create(service: &TradeAssemblyService, body: Value) -> ServiceResponse {
         &run_id,
         &request_hash,
     ) {
-        return ServiceResponse::conflict(&code);
+        return super::research_admission::refusal(&code);
     }
     match robustness_lifecycle::create(
         service.runtime().as_ref(),

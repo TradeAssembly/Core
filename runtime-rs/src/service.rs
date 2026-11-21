@@ -4656,11 +4656,12 @@ impl TradeAssemblyService {
                     ),
                 };
                 let payload = if response.status >= 400 {
-                    mcp::tool_error(
+                    mcp::tool_error_with_retryability(
                         name,
                         service_error_code(&response.body).as_deref().unwrap_or("backtest_batch_refused"),
                         "The research batch request could not be completed.",
                         Some(json!({"httpStatus":response.status})),
+                        response.body["error"]["retryable"] == true,
                     )
                 } else {
                     mcp::call_tool_with_payload(name, response.body)
@@ -4742,11 +4743,12 @@ impl TradeAssemblyService {
             "tradeassembly.robustness.run" => {
                 let response = robustness::create(self, nested_graphql_request(&arguments));
                 if response.status >= 400 {
-                    let payload = mcp::tool_error(
+                    let payload = mcp::tool_error_with_retryability(
                         name,
                         service_error_code(&response.body).as_deref().unwrap_or("research_admission_refused"),
                         "The research study request could not be completed.",
                         Some(json!({"httpStatus":response.status})),
+                        response.body["error"]["retryable"] == true,
                     );
                     return self.complete_mcp_command_or_error(name, &command_envelope, response.status, payload);
                 }

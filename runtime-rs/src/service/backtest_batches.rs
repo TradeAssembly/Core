@@ -289,7 +289,7 @@ pub fn process(service: &TradeAssemblyService, id: &str) -> ServiceResponse {
         &batch.batch_id,
         &batch.manifest_hash,
     ) {
-        return ServiceResponse::conflict(&code);
+        return super::research_admission::refusal(&code);
     }
     for (index, configuration) in batch.configurations.iter().enumerate() {
         let run_id = child_id(&batch, index);

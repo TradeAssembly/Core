@@ -1,7 +1,7 @@
 // Copyright (c) 2026 OptionLab LLC. All rights reserved.
 //! A durable admission survives retries, restart and a later host-policy change.
 //! Reserving an admission and advancing usage is one atomic storage operation.
-use super::TradeAssemblyService;
+use super::{ServiceResponse, TradeAssemblyService};
 use crate::backtest_contracts::canonical_hash;
 use crate::ports::{
     AuthorityContext, ComparePutOutcome, IdempotencyKey, ResearchAdmissionKind, SideEffectContext,
@@ -54,6 +54,9 @@ pub(super) fn reserve(
             .ok_or("research_admission_usage_invalid")?,
     };
     if maximum.is_some_and(|maximum| used >= maximum) {
+        if runtime.storage.get_json(ADMISSIONS, &admission_key)? == Some(admission) {
+            return Ok(());
+        }
         return Err("research_capacity_reached".into());
     }
     let starts = used.checked_add(1).ok_or("research_admission_overflow")?;
@@ -84,6 +87,22 @@ pub(super) fn reserve(
         Ok(())
     } else {
         Err("research_admission_contention".into())
+    }
+}
+
+/// These decisions may change without changing the requested research identity.
+/// Do not retain them as terminal command outcomes or force a new request key.
+pub(super) fn refusal(code: &str) -> ServiceResponse {
+    if matches!(
+        code,
+        "research_capacity_reached" | "research_admission_contention"
+    ) {
+        ServiceResponse {
+            status: 503,
+            body: json!({"detail":code,"error":{"code":code,"retryable":true}}),
+        }
+    } else {
+        ServiceResponse::conflict(code)
     }
 }
 

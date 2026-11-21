@@ -1193,14 +1193,15 @@ fn host_research_admission_is_shared_by_http_and_mcp_and_preserves_admitted_work
     let loser = &results.iter().find(|(_, admitted)| !*admitted).unwrap().0;
     let refused = service.call_mcp_tool(
         "tradeassembly.backtest.batch.process",
-        json!({"batch_id":loser}),
+        json!({"batch_id":loser,"idempotency_key":"retry-after-upgrade"}),
     );
     assert_eq!(refused["isError"], true, "{refused}");
+    assert_eq!(refused["structuredContent"]["error"]["retryable"], true);
     assert_eq!(service.runtime().backtests.list_runs().unwrap().len(), 1);
     limit.0.store(2, Ordering::SeqCst);
     let upgraded = service.call_mcp_tool(
         "tradeassembly.backtest.batch.process",
-        json!({"batch_id":loser}),
+        json!({"batch_id":loser,"idempotency_key":"retry-after-upgrade"}),
     );
     assert_eq!(upgraded["isError"], false, "{upgraded}");
     assert_eq!(

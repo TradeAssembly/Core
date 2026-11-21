@@ -1333,13 +1333,23 @@ fn is_sensitive_key(key: &str) -> bool {
 }
 
 pub fn tool_error(name: &str, code: &str, message: &str, details: Option<Value>) -> Value {
+    tool_error_with_retryability(name, code, message, details, false)
+}
+
+pub fn tool_error_with_retryability(
+    name: &str,
+    code: &str,
+    message: &str,
+    details: Option<Value>,
+    retryable: bool,
+) -> Value {
     let details = details.map(redact_sensitive_payload);
     let mut payload = json!({
         "ok": false,
         "error": {
             "code": code,
             "message": message,
-            "retryable": false
+            "retryable": retryable
         },
         "tool": name,
         "noAdviceNotice": NO_ADVICE_NOTICE

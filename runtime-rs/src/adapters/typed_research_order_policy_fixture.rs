@@ -254,12 +254,11 @@ fn exercise_native_typed_order_policy(wire: Option<&typed_research_wire::Setting
         typed_research_consumers(&restored, &scope, &snapshot, id, &report.body["report"]);
     let (paper_plan, paper_capture) =
         typed_research_capture_plan(&restored, &scope, &bindings, "paper", start, end, asset);
-    let prepared = restored.handle_http("POST", "/product/strategy-execution-configs/save", json!({
+    let mut prepared_request = json!({
         "strategyId":scope.strategy_id,"versionId":scope.strategy_version_id,
         "mode":"paper","accountMode":"paper","idempotencyKey":"wire-paper-prepare",
         "typedExecution":{"scope":scope,"capabilityGraphRevision":paper_plan.content.plan.request.capability_graph_revision,"brokerRequirementRef":"exec_broker",
             "automaticExecution":{"sourceInputs":{"account_data":{},"instrument_metadata":{},"pricing_quote":{}},"maxSubjectsPerOccurrence":1,
-                "accountHealthRefresh":{"schemaVersion":"tradeassembly.automatic_account_health_refresh.v1","refreshIntervalMs":60000},
                 "management":{"cadenceMs":1000,"maxPositionsPerRound":1,
                     "sourceInputs":{"account_data":{},"instrument_metadata":{},"pricing_quote":{}},
                     "reversalEvaluation":{"schemaVersion":"tradeassembly.management_reversal_evaluation.v1",
@@ -269,7 +268,10 @@ fn exercise_native_typed_order_policy(wire: Option<&typed_research_wire::Setting
                             "input":{"instrument":{"kind":"trade_instrument_id"},"start":{"kind":"event_start_ms"},
                                 "end":{"kind":"event_end_ms"},"origin":{"kind":"origin_start_ms"},"cutoff":{"kind":"as_of_ms"},
                                 "interval":{"kind":"interval_ms"},"feed":{"kind":"literal","value":asset.feed()}}}}}}}}
-    }));
+    });
+    prepared_request["typedExecution"]["automaticExecution"]["accountHealthRefresh"] =
+        json!({"schemaVersion":"tradeassembly.automatic_account_health_refresh.v1","refreshIntervalMs":60000});
+    let prepared = restored.handle_http("POST", "/product/strategy-execution-configs/save", prepared_request);
     assert_eq!(prepared.status, 200, "{}", prepared.body);
     assert!(
         prepared.body["body"]["configId"].as_str().is_some(),

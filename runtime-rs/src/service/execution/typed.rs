@@ -320,6 +320,26 @@ pub(super) fn readiness(s: &TradeAssemblyService, config: &Value) -> Value {
     }
 }
 
+// Recovery may run with expired account observations, so it cannot call build()
+// (which requires fresh trading evidence). Preserve the saved configuration's
+// owner-bound identity while re-verifying any research provenance independently.
+pub(super) fn verify_saved_identity(
+    s: &TradeAssemblyService,
+    config: &Value,
+    unbound_id: &str,
+) -> Result<(), String> {
+    if config.get("researchSelection").is_some() {
+        let mut expected = config.clone();
+        super::bind_research_selection(s, config, &mut expected)?;
+        if expected != *config {
+            return Err("typed_execution_config_stale".into());
+        }
+    } else if text(config, "configId")? != unbound_id {
+        return Err("typed_execution_config_stale".into());
+    }
+    Ok(())
+}
+
 pub(super) fn config_id(
     s: &TradeAssemblyService,
     command: &ConfigCommand,

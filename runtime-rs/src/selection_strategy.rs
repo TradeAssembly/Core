@@ -100,6 +100,101 @@ pub struct SelectionStrategy {
     pub entry: RuleTemplate,
     pub exit: RuleTemplate,
 }
+/// Lift one fixed-instrument program without changing any calculation context or rule.
+/// The caller must bind its instrument to an exact published static selector.
+pub(crate) fn fixed_program(
+    program: &DataStrategy,
+    binding: SelectorRef,
+) -> Result<SelectionStrategy, String> {
+    if program.version != 1 || program.trade_instruments.len() != 1 {
+        return Err("selection_strategy_fixed_program_unsupported".into());
+    }
+    fn operand(value: &Operand) -> OperandTemplate {
+        match value {
+            Operand::Output {
+                node,
+                port,
+                instrument,
+                sample,
+            } => OperandTemplate::Output {
+                node: node.clone(),
+                port: port.clone(),
+                instrument: InstrumentRef::Literal {
+                    instrument_id: instrument.clone(),
+                },
+                sample: sample.clone(),
+            },
+            Operand::Number { value } => OperandTemplate::Number { value: *value },
+            Operand::Boolean { value } => OperandTemplate::Boolean { value: *value },
+        }
+    }
+    fn rule(value: &Rule, depth: usize) -> Result<RuleTemplate, String> {
+        if depth > 8 {
+            return Err("selection_strategy_rule_limit".into());
+        }
+        Ok(match value {
+            Rule::Compare { left, op, right } => RuleTemplate::Compare {
+                left: operand(left),
+                op: op.clone(),
+                right: operand(right),
+            },
+            Rule::IsTrue { value } => RuleTemplate::IsTrue {
+                value: operand(value),
+            },
+            Rule::All { rules } => RuleTemplate::All {
+                rules: rules
+                    .iter()
+                    .map(|v| rule(v, depth + 1))
+                    .collect::<Result<_, _>>()?,
+            },
+            Rule::Any { rules } => RuleTemplate::Any {
+                rules: rules
+                    .iter()
+                    .map(|v| rule(v, depth + 1))
+                    .collect::<Result<_, _>>()?,
+            },
+            Rule::Not { rule: r } => RuleTemplate::Not {
+                rule: Box::new(rule(r, depth + 1)?),
+            },
+        })
+    }
+    let template = SelectionStrategy {
+        schema_version: "tradeassembly.selection_strategy.v1".into(),
+        selections: BTreeMap::from([("fixed".into(), binding)]),
+        trade_selection_ref: "fixed".into(),
+        nodes: program
+            .nodes
+            .iter()
+            .map(|node| NodeTemplate {
+                graph_node_id: node.graph_node_id.clone(),
+                parameters: node.parameters.clone(),
+                context: ContextTemplate::Literal {
+                    context: node.context.clone(),
+                },
+                input_contexts: node
+                    .input_contexts
+                    .iter()
+                    .map(|(key, context)| {
+                        (
+                            key.clone(),
+                            ContextTemplate::Literal {
+                                context: context.clone(),
+                            },
+                        )
+                    })
+                    .collect(),
+            })
+            .collect(),
+        bindings: program.bindings.clone(),
+        entry: rule(&program.entry, 0)?,
+        exit: rule(&program.exit, 0)?,
+    };
+    let selected = BTreeMap::from([("fixed".into(), program.trade_instruments.clone())]);
+    if template.resolve(&selected, &program.trade_instruments[0].instrument_id)? != *program {
+        return Err("selection_strategy_fixed_program_changed".into());
+    }
+    Ok(template)
+}
 fn operand(t: &OperandTemplate, subject: &str) -> Operand {
     match t {
         OperandTemplate::Output {
@@ -259,6 +354,40 @@ impl SelectionStrategy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fixed_program_keeps_literal_contexts_rules_and_exact_trade_membership() {
+        let selected = BTreeMap::from([
+            ("primary".into(), vec![instrument("B")]),
+            ("underlying".into(), vec![instrument("SPY")]),
+        ]);
+        let original = template().resolve(&selected, "B").unwrap();
+        let lifted = fixed_program(
+            &original,
+            SelectorRef {
+                market_requirement_ref: "trade".into(),
+                selector_ref: "fixed_b".into(),
+            },
+        )
+        .unwrap();
+        let fixed = BTreeMap::from([("fixed".into(), vec![instrument("B")])]);
+        assert_eq!(lifted.resolve(&fixed, "B").unwrap(), original);
+        assert!(
+            lifted.resolve(&fixed, "SPY").is_err(),
+            "context is never a trade subject"
+        );
+        assert_eq!(
+            lifted.nodes[1].context,
+            ContextTemplate::Literal {
+                context: original.nodes[1].context.clone()
+            }
+        );
+        let mut multiple = original.clone();
+        multiple.trade_instruments.push(instrument("SPY"));
+        assert!(fixed_program(&multiple, lifted.selections["fixed"].clone()).is_err());
+        let mut future = original;
+        future.version = 2;
+        assert!(fixed_program(&future, lifted.selections["fixed"].clone()).is_err());
+    }
     #[test]
     fn selection_template_version_does_not_extend_the_legacy_wire() {
         let value = serde_json::json!({"schemaVersion":"tradeassembly.selection_strategy.v1","selections":{"primary":{"marketRequirementRef":"primary","selectorRef":"symbol"}},"tradeSelectionRef":"primary","nodes":[{"graphNodeId":"n","parameters":{},"context":{"kind":"subject","intervalMs":86400000},"inputContexts":{}}],"bindings":[],"entry":{"kind":"is_true","value":{"kind":"boolean","value":true}},"exit":{"kind":"is_true","value":{"kind":"boolean","value":false}}});

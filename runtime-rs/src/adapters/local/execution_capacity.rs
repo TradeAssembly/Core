@@ -48,11 +48,17 @@ impl HostExecutionCapacity {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
+        let bytes =
+            self.request(&serde_json::json!({"schemaVersion":SCHEMA,"owner":owner,"nonce":nonce}))?;
+        decode(&bytes, owner, &nonce)
+    }
+
+    pub(super) fn request(&self, body: &serde_json::Value) -> Result<Vec<u8>, String> {
         let response = self
             .client
             .post(&self.config.url)
             .bearer_auth(&self.credential)
-            .json(&serde_json::json!({"schemaVersion":SCHEMA,"owner":owner,"nonce":nonce}))
+            .json(body)
             .send()
             .map_err(|_| "execution_capacity_host_unavailable")?;
         if !response.status().is_success() {
@@ -66,7 +72,7 @@ impl HostExecutionCapacity {
         if bytes.len() > 16_384 {
             return Err("execution_capacity_response_invalid".into());
         }
-        decode(&bytes, owner, &nonce)
+        Ok(bytes)
     }
 }
 

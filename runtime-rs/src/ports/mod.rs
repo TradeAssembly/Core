@@ -145,7 +145,7 @@ pub trait ExecutionCapacityPort: Send + Sync {
 }
 
 /// Optional host admission for durable advanced research. Core owns no plan or price.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResearchAdmissionKind {
     VariantBatch,

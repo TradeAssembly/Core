@@ -73,3 +73,15 @@ creation uses the same admission mechanism with its own study kind and request
 hash. Ordinary individual backtests are unchanged. This Core boundary supplies
 no product price or commercial limit; Desktop policy, allowance presentation,
 and exact installed acceptance remain separate requirements.
+
+Local hosts configure `researchCapacity` (or the JSON environment value
+`TRADEASSEMBLY_RESEARCH_CAPACITY_POLICY`) with a loopback URL, protected
+`credentialRef`, `fallbackMaximumBatches` and `fallbackMaximumStudies`.
+The adapter uses the existing bounded, no-proxy, no-redirect host transport.
+`tradeassembly.host-research-capacity.v1` requests and replies bind the owner,
+nonce and research kind; replies must contain explicit `maximumStarts` (a
+nonnegative count or null for verified unlimited access). Missing, malformed,
+foreign, stale-nonce or unavailable responses use the configured finite
+fallback for that kind. Configuring this policy on a nonlocal profile fails.
+No URL, credential or product entitlement is included in the public runtime
+summary; only whether the optional policy is configured is reported.

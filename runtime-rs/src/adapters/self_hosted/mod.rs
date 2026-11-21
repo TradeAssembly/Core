@@ -260,6 +260,7 @@ pub fn runtime_from_config_with_authority(
         )?,
     );
     Ok(ServiceRuntime {
+        execution_capacity: None,
         storage: state.clone(),
         object_authorization: Arc::new(
             crate::adapters::object_authorization::StorageObjectAuthorization::new(state.clone()),

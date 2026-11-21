@@ -1,4 +1,5 @@
 pub(crate) mod automatic_health;
+mod capacity;
 pub(crate) mod typed;
 pub(crate) mod typed_cycle;
 use super::{
@@ -2098,6 +2099,9 @@ pub(crate) fn activate(service: &TradeAssemblyService, body: Value) -> Value {
             idempotency_record,
             "capability-idempotency",
         ));
+    }
+    if let Err(code) = capacity::reserve(service, &config, &body, &mut writes, &mut expectations) {
+        return activation_dependency_failure(&code);
     }
     let evidence_context = control_side_effect_context(&body, "activation-evidence");
     if service

@@ -138,8 +138,15 @@ impl SideEffectContext {
     }
 }
 
+/// Optional host policy. Standalone runtimes have no product capacity limit.
+/// Implementations must derive allowances from verified authority, not requests.
+pub trait ExecutionCapacityPort: Send + Sync {
+    fn maximum_active_paper(&self, owner: &ObjectOwner) -> Result<Option<u64>, String>;
+}
+
 #[derive(Clone)]
 pub struct ServiceRuntime {
+    pub execution_capacity: Option<Arc<dyn ExecutionCapacityPort>>,
     pub storage: Arc<dyn StoragePort>,
     pub object_authorization: Arc<dyn ObjectAuthorizationPort>,
     pub finance_authority: Arc<dyn FinanceAuthorityPort>,

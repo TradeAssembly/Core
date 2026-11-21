@@ -2637,6 +2637,10 @@ impl TradeAssemblyService {
                 path,
                 &authorization_body,
             ) {
+                if matches!(op.as_str(), "CreateBacktestBatch" | "BacktestBatches" | "BacktestBatch" | "ProcessBacktestBatch") {
+                    let code = service_error_code(&response.body).unwrap_or_else(|| "object_not_available".into());
+                    return json!({"errors":[{"message":code,"extensions":{"code":code}}]});
+                }
                 return response.body;
             }
         }

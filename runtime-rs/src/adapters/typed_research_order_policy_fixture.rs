@@ -467,7 +467,24 @@ fn qualify_native_held_out(
         "/robustness-runs:process",
         json!({"runId":study_id,"worker":"held-out-report-worker","idempotencyKey":"held-out-process"}),
     );
+    let held = service
+        .runtime()
+        .backtests
+        .get_manifest(held_id)
+        .unwrap()
+        .unwrap();
+    write_screen_interface_evidence(
+        "typed-held-out",
+        "processing.json",
+        &json!({"training":training,"heldOut":held,"processed":processed.body}),
+    );
     assert_eq!(processed.status, 200, "{}", processed.body);
+    assert_eq!(
+        processed.body["state"], "completed",
+        "held-out processing: {}",
+        processed.body
+    );
+
     let report = service.handle_http(
         "GET",
         &format!("/robustness-runs/{study_id}/report"),

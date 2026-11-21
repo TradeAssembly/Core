@@ -443,8 +443,23 @@ fn typed_research_capture_plan(
     data_plans::StoredDataPlan,
     crate::service::data_captures::CaptureReceipt,
 ) {
+    typed_research_capture_plan_at(s, scope, bindings, mode, start, end, asset, s.runtime().clock.trusted_now_ms().unwrap())
+}
+fn typed_research_capture_plan_at(
+    s: &crate::service::TradeAssemblyService,
+    scope: &data_plans::PlanScope,
+    bindings: &Value,
+    mode: &str,
+    start: i64,
+    end: i64,
+    asset: TypedResearchAsset,
+    cutoff: i64,
+) -> (
+    data_plans::StoredDataPlan,
+    crate::service::data_captures::CaptureReceipt,
+) {
     let response=s.handle_http("POST","/capability-graph-revisions",
-        json!({"strategyId":scope.strategy_id,"strategyVersionId":scope.strategy_version_id,"strategySpecHash":scope.strategy_spec_hash,"mode":mode,"bindings":bindings,"idempotencyKey":format!("typed-graph-{mode}")}),
+        json!({"strategyId":scope.strategy_id,"strategyVersionId":scope.strategy_version_id,"strategySpecHash":scope.strategy_spec_hash,"mode":mode,"bindings":bindings,"idempotencyKey":format!("typed-graph-{mode}-{}", scope.strategy_version_id)}),
     );
     assert_eq!(response.status, 200, "{}", response.body);
     let graph = response.body;
@@ -471,7 +486,7 @@ fn typed_research_capture_plan(
         "normal graph ID must match the published typed program"
     );
     assert_eq!(resolved_node("research_counter"), "research_counter");
-    let captured=s.handle_http("POST","/product/strategies/data-captures/create",json!({"capture":{"receiptVersion":"tradeassembly.data_capture_receipt.v2","policy":{"scope":scope,"capabilityGraphRevision":revision,"mode":mode,"acquisitionNode":acquisition_node,"replayNode":source_node,"parameterExtracts":{"snapshot":"/snapshot","digest":"/digest"},"context":{"instruments":[{"instrumentId":asset.instrument(),"assetClass":asset.asset_class(),"instrumentFamily":asset.family()}],"intervalMs":1000},"eventStartMs":start,"eventEndMs":end,"gapPolicy":"strict_fixed_interval"},"input":{"instrument":asset.instrument(),"start":start,"end":end,"origin":start,"cutoff":s.runtime().clock.trusted_now_ms().unwrap(),"interval":1000,"feed":asset.feed()}},"accountMode":"paper","idempotencyKey":format!("typed-capture-{mode}-{start}-{end}")}));
+    let captured=s.handle_http("POST","/product/strategies/data-captures/create",json!({"capture":{"receiptVersion":"tradeassembly.data_capture_receipt.v2","policy":{"scope":scope,"capabilityGraphRevision":revision,"mode":mode,"acquisitionNode":acquisition_node,"replayNode":source_node,"parameterExtracts":{"snapshot":"/snapshot","digest":"/digest"},"context":{"instruments":[{"instrumentId":asset.instrument(),"assetClass":asset.asset_class(),"instrumentFamily":asset.family()}],"intervalMs":1000},"eventStartMs":start,"eventEndMs":end,"gapPolicy":"strict_fixed_interval"},"input":{"instrument":asset.instrument(),"start":start,"end":end,"origin":start,"cutoff":cutoff,"interval":1000,"feed":asset.feed()}},"accountMode":"paper","idempotencyKey":format!("typed-capture-{mode}-{start}-{end}-{}", scope.strategy_version_id)}));
     assert_eq!(captured.status, 200, "{}", captured.body);
     let capture = crate::service::data_captures::current(
         s,
@@ -480,7 +495,7 @@ fn typed_research_capture_plan(
     .unwrap();
     assert!(capture.input_witness.is_some());
     assert_eq!(capture.replay_response.outputs["value"].points.len(), 6);
-    let prepared=s.handle_http("POST","/product/strategies/data-plans/prepare",json!({"scope":scope,"capabilityGraphRevisionId":revision,"mode":mode,"sourceCaptures":{(source_node):capture.capture_id},"idempotencyKey":format!("typed-prepare-{mode}-{start}-{end}")}));
+    let prepared=s.handle_http("POST","/product/strategies/data-plans/prepare",json!({"scope":scope,"capabilityGraphRevisionId":revision,"mode":mode,"sourceCaptures":{(source_node):capture.capture_id},"idempotencyKey":format!("typed-prepare-{mode}-{start}-{end}-{}", scope.strategy_version_id)}));
     assert_eq!(prepared.status, 200, "{}", prepared.body);
     (
         serde_json::from_value(prepared.body["plan"].clone()).unwrap(),

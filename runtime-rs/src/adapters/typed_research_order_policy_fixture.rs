@@ -398,10 +398,12 @@ fn exercise_native_typed_order_policy(
         }),
     );
     if let Some(settings) = wire {
+        let variant_batch = prepare_native_variant_batch(&restored, &scope, &bindings, &config, asset);
         let root = dir.keep();
         settings.serve(&restored, json!({"dbPath":restored.db(),"fixtureRoot":root,
             "strategyId":scope.strategy_id,"runId":id,"secondRunId":consumers["secondBacktest"]["runId"],
-            "paperConfigId":prepared.body["body"]["configId"],"dispatchTemplate":dispatch}));
+            "paperConfigId":prepared.body["body"]["configId"],"dispatchTemplate":dispatch,
+            "variantBatchId":variant_batch["batchId"]}));
     }
 }
 
@@ -519,4 +521,108 @@ fn qualify_native_held_out(
         "training":training,"heldOut":held,"study":report.body,
         "qualification":"real bounded backtests and durable walk-forward projection with synthetic captured data; not customer-agent, UI or installed-product acceptance"}),
     );
+}
+
+
+// Native publisher preparation for the signed-in batch journey. This changes
+// the customer's declared entry threshold, not costs or historical inputs.
+fn prepare_native_variant_batch(
+    service: &crate::service::TradeAssemblyService,
+    original: &data_plans::PlanScope,
+    bindings: &Value,
+    configuration: &crate::backtest_contracts::BacktestConfiguration,
+    asset: TypedResearchAsset,
+) -> Value {
+    let version = service
+        .runtime()
+        .storage
+        .list_json("strategy_versions")
+        .unwrap()
+        .into_iter()
+        .map(|(_, value)| value)
+        .find(|value| value["id"] == original.strategy_version_id)
+        .unwrap();
+    let mut spec = version["spec"].clone();
+    let program =
+        &mut spec["stages"]["evaluate"]["substeps"][0]["config"][crate::data_strategy::CONFIG_KEY];
+    assert_eq!(program["entry"]["right"]["value"], json!(0.0));
+    program["entry"]["right"]["value"] = json!(4.0);
+    let saved = service.handle_http(
+        "POST",
+        "/product/strategies/save-draft",
+        json!({
+            "strategyId":original.strategy_id,"spec":spec,"idempotencyKey":"native-variant-draft"
+        }),
+    );
+    assert_eq!(saved.body["body"]["draftSaved"], true, "{}", saved.body);
+    let published = service.handle_http("POST", "/product/strategies/publish", json!({
+        "strategyId":original.strategy_id,"expectedDraftHash":saved.body["body"]["draft"]["draftHash"],
+        "idempotencyKey":"native-variant-publish"
+    }));
+    assert_eq!(
+        published.body["body"]["published"], true,
+        "{}",
+        published.body
+    );
+    let variant = &published.body["body"]["version"];
+    let scope = data_plans::PlanScope {
+        strategy_id: original.strategy_id.clone(),
+        strategy_version_id: variant["id"].as_str().unwrap().into(),
+        strategy_spec_hash: variant["specHash"].as_str().unwrap().into(),
+    };
+    assert_ne!(scope.strategy_version_id, original.strategy_version_id);
+    let prior = configuration.typed_evaluation.as_ref().unwrap();
+    let original_capture = crate::service::data_captures::current(
+        service,
+        &prior.source_captures["research_source"].capture_id,
+    )
+    .unwrap();
+    let cutoff = crate::service::data_captures::verified_input_witness(&original_capture)
+        .unwrap()
+        .input["cutoff"]
+        .as_i64()
+        .unwrap();
+    let (plan, capture) = typed_research_capture_plan_at(
+        service,
+        &scope,
+        bindings,
+        "backtest",
+        prior.event_start_ms,
+        prior.event_end_ms,
+        asset,
+        cutoff,
+    );
+    assert_eq!(
+        capture.payload_sha256, original_capture.payload_sha256,
+        "variants must acquire the same retained input bytes"
+    );
+    let mut next = configuration.clone();
+    next.strategy.strategy_version_id = scope.strategy_version_id.clone();
+    next.strategy.strategy_spec_hash = scope.strategy_spec_hash.clone();
+    next.capability_graph.revision_id = plan.content.plan.request.capability_graph_revision.clone();
+    next.capability_graph.graph_fingerprint =
+        plan.content.plan.capability_graph_fingerprint.clone();
+    let binding = next.typed_evaluation.as_mut().unwrap();
+    binding.plan_revision_id = plan.revision_id;
+    binding.plan_revision_sha256 = plan.revision_sha256;
+    let pin = binding.source_captures.get_mut("research_source").unwrap();
+    pin.capture_id = capture.capture_id;
+    pin.receipt_sha256 = capture.receipt_sha256;
+    let created = service.handle_http(
+        "POST",
+        "/backtest-batches",
+        json!({
+            "requests":[{"configuration":configuration},{"configuration":next}],
+            "idempotencyKey":"native-reviewed-variants"
+        }),
+    );
+    assert_eq!(created.status, 200, "{}", created.body);
+    assert_eq!(created.body["state"], "queued");
+    assert!(created.body["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|case| case["run"]["status"] == "not_started"));
+    write_screen_interface_evidence("typed_policy_research", "variant-batch.json", &created.body);
+    created.body
 }

@@ -76,7 +76,7 @@ impl ResearchOrderPolicyModel {
             m.quantity_increment.required()?,
             m.price_increment.required()?,
         ] {
-            value.round(6, Rounding::Exact)?;
+            value.multiply("1".parse()?)?.round(6, Rounding::Exact)?;
         }
         Ok(())
     }

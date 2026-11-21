@@ -611,7 +611,7 @@ fn exercise_native_typed_research(asset: TypedResearchAsset) {
     }
     let operations = Arc::new(ForwardNative::default());
     let (dir, base, _, _) = data_plans::tests::fixture_service(Some(operations.clone()));
-    let (issuer, subject) = ("fixture", "typed-research-owner");
+    let (issuer, subject) = (String::from("fixture"), String::from("typed-research-owner"));
     let service = base.for_authenticated_invocation(&issuer, &subject, None, None);
     let package = install_typed_research_package(&service, dir.path(), asset);
     for instance in service.runtime().plugins.list_instances().unwrap() {

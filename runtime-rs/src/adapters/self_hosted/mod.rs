@@ -260,6 +260,7 @@ pub fn runtime_from_config_with_authority(
         )?,
     );
     Ok(ServiceRuntime {
+        research_capacity: None,
         execution_capacity: None,
         storage: state.clone(),
         object_authorization: Arc::new(

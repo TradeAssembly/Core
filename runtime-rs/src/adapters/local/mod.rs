@@ -185,6 +185,7 @@ pub fn runtime_from_config_with_authority(
         )?,
     );
     Ok(ServiceRuntime {
+        research_capacity: None,
         execution_capacity: config
             .execution_capacity
             .as_ref()

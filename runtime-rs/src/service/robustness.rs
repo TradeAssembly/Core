@@ -114,6 +114,14 @@ pub fn create(service: &TradeAssemblyService, body: Value) -> ServiceResponse {
     {
         return ServiceResponse::object_unavailable();
     }
+    if let Err(code) = super::research_admission::reserve(
+        service,
+        crate::ports::ResearchAdmissionKind::RobustnessStudy,
+        &run_id,
+        &request_hash,
+    ) {
+        return ServiceResponse::conflict(&code);
+    }
     match robustness_lifecycle::create(
         service.runtime().as_ref(),
         robustness_lifecycle::CreateRobustnessRun {

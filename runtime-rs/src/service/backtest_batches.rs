@@ -277,6 +277,14 @@ pub fn process(service: &TradeAssemblyService, id: &str) -> ServiceResponse {
         Ok(batch) => batch,
         Err(response) => return response,
     };
+    if let Err(code) = super::research_admission::reserve(
+        service,
+        crate::ports::ResearchAdmissionKind::VariantBatch,
+        &batch.batch_id,
+        &batch.manifest_hash,
+    ) {
+        return ServiceResponse::conflict(&code);
+    }
     for (index, configuration) in batch.configurations.iter().enumerate() {
         let run_id = child_id(&batch, index);
         match service.runtime().backtests.get_run(&run_id) {

@@ -16,6 +16,7 @@ mod agent_orders;
 mod attribution_journal;
 mod backtest;
 mod backtest_batches;
+mod research_admission;
 pub mod backtest_lifecycle;
 pub(crate) mod backtest_recomputations;
 mod broker_onboarding;

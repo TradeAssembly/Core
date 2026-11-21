@@ -56,3 +56,20 @@ per case, shared-input refusal, duplicate-version refusal and foreign-owner
 refusal across HTTP, GraphQL and MCP. Typed capture comparability, customer-agent
 variant review, Studio controls and allowance enforcement require separate
 workflow evidence; these unit/integration cases do not qualify those outcomes.
+
+## Optional host research admission
+
+A host may provide a `ResearchCapacityPort`. Standalone runtimes leave it absent
+and retain unrestricted local research. Saving a batch does not consume a start.
+Its first processing request reserves a durable owner/kind/identity admission
+bound to the immutable manifest and atomically increments owner usage. A retry
+of that identity reuses the admission; a changed manifest conflicts. Concurrent
+starts cannot each consume the final allowance. Usage includes admitted starts
+under unlimited policy so a later reduced policy has an accurate count.
+
+Already admitted work continues without a new host decision after restart,
+outage or downgrade. A new start obtains current host authority. Robustness
+creation uses the same admission mechanism with its own study kind and request
+hash. Ordinary individual backtests are unchanged. This Core boundary supplies
+no product price or commercial limit; Desktop policy, allowance presentation,
+and exact installed acceptance remain separate requirements.

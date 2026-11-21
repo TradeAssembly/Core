@@ -1063,3 +1063,147 @@ fn variant_batch_command_surfaces_keep_research_authority_and_advance_semantics(
         http_envelope("http", "POST", "/backtest-batches/batch/process", &explicit).unwrap();
     assert_eq!(first.command_id, second.command_id);
 }
+
+#[test]
+fn host_research_admission_is_shared_by_http_and_mcp_and_preserves_admitted_work() {
+    use std::sync::{atomic::AtomicU64, Barrier};
+    use tradeassembly_runtime::ports::{
+        ObjectOwner, ObjectScope, ResearchAdmissionKind, ResearchCapacityPort,
+    };
+    struct Limit(AtomicU64);
+    impl ResearchCapacityPort for Limit {
+        fn maximum_starts(
+            &self,
+            _: &ObjectOwner,
+            _: ResearchAdmissionKind,
+        ) -> Result<Option<u64>, String> {
+            Ok(Some(self.0.load(Ordering::SeqCst)))
+        }
+    }
+    let (_file, path) = service_path();
+    let base = TradeAssemblyService::test_local(&path);
+    let request = batch_request(&base, "admission-surfaces");
+    let owner = ObjectOwner {
+        issuer: "https://batch.example".into(),
+        subject: "alice".into(),
+        tenant_ref: "personal:https://batch.example:alice".into(),
+    };
+    for (kind, id) in [
+        ("strategy", "strategy-1"),
+        (
+            "dataset_snapshot",
+            request["requests"][0]["configuration"]["dataset"]["datasetId"]
+                .as_str()
+                .unwrap(),
+        ),
+    ] {
+        base.runtime()
+            .object_authorization
+            .bind(
+                &ObjectScope {
+                    object_type: kind.into(),
+                    object_id: id.into(),
+                    owner: owner.clone(),
+                    parent_type: None,
+                    parent_id: None,
+                },
+                &context(&format!("admission-owner-{kind}")),
+            )
+            .unwrap();
+    }
+    let limit = Arc::new(Limit(AtomicU64::new(1)));
+    let mut runtime = (*base.runtime()).clone();
+    runtime.research_capacity = Some(limit.clone());
+    let service = TradeAssemblyService::from_runtime(&path, runtime).for_authenticated_invocation(
+        "https://batch.example",
+        "alice",
+        None,
+        None,
+    );
+    let mut ids = Vec::new();
+    for key in ["batch-one", "batch-two"] {
+        let mut body = request.clone();
+        body["idempotencyKey"] = json!(key);
+        let created = service.handle_http("POST", "/backtest-batches", body);
+        assert_eq!(created.status, 200, "{}", created.body);
+        ids.push(created.body["batchId"].as_str().unwrap().to_string());
+    }
+    assert!(service
+        .runtime()
+        .storage
+        .list_json("research_usage_v1")
+        .unwrap()
+        .is_empty());
+    let barrier = Arc::new(Barrier::new(2));
+    let handles: Vec<_> = ids
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(index, id)| {
+            let service = service.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                let admitted = if index == 0 {
+                    service
+                        .handle_http(
+                            "POST",
+                            &format!("/backtest-batches/{id}/process"),
+                            json!({}),
+                        )
+                        .status
+                        == 200
+                } else {
+                    service.call_mcp_tool(
+                        "tradeassembly.backtest.batch.process",
+                        json!({"batch_id":id}),
+                    )["isError"]
+                        == false
+                };
+                (id, admitted)
+            })
+        })
+        .collect();
+    let results: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect();
+    assert_eq!(
+        results.iter().filter(|(_, admitted)| *admitted).count(),
+        1,
+        "{results:?}"
+    );
+    assert_eq!(service.runtime().backtests.list_runs().unwrap().len(), 1);
+    limit.0.store(0, Ordering::SeqCst);
+    let winner = &results.iter().find(|(_, admitted)| *admitted).unwrap().0;
+    let resumed = service.execute_graphql(json!({
+        "operationName":"ProcessBacktestBatch", "query":"mutation ProcessBacktestBatch { processBacktestBatch }",
+        "variables":{"batchId":winner}
+    }));
+    assert!(resumed.get("errors").is_none(), "{resumed}");
+    assert_eq!(
+        service
+            .runtime()
+            .storage
+            .list_json("research_usage_v1")
+            .unwrap()[0]
+            .1["starts"],
+        1
+    );
+    limit.0.store(2, Ordering::SeqCst);
+    let loser = &results.iter().find(|(_, admitted)| !*admitted).unwrap().0;
+    let upgraded = service.call_mcp_tool(
+        "tradeassembly.backtest.batch.process",
+        json!({"batch_id":loser}),
+    );
+    assert_eq!(upgraded["isError"], false, "{upgraded}");
+    assert_eq!(
+        service
+            .runtime()
+            .storage
+            .list_json("research_usage_v1")
+            .unwrap()[0]
+            .1["starts"],
+        2
+    );
+}

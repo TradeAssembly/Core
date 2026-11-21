@@ -951,6 +951,22 @@ fn variant_batch_keeps_owner_authority_on_create_read_and_process() {
     }));
     assert!(denied.get("errors").is_some(), "{denied}");
     assert!(base.runtime().backtests.list_runs().unwrap().is_empty());
+    let advanced = alice.handle_http(
+        "POST",
+        &format!("/backtest-batches/{id}/process"),
+        json!({}),
+    );
+    assert_eq!(advanced.status, 200, "{}", advanced.body);
+    let child = advanced.body["cases"][0]["run"]["runId"].as_str().unwrap();
+    assert!(child.contains(":case:"));
+    let read = alice.handle_http("GET", &format!("/backtests/{child}"), json!({}));
+    assert_eq!(read.status, 200, "{}", read.body);
+    assert_eq!(read.body["runId"], child);
+    assert!(
+        bob.handle_http("GET", &format!("/backtests/{child}"), json!({}))
+            .status
+            >= 400
+    );
 }
 
 #[test]

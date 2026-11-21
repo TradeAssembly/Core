@@ -199,7 +199,18 @@ pub(super) fn authorize_private_request(
         ("/exports/", "export", &["exportId", "export_id"][..]),
     ] {
         if path.starts_with(prefix) {
-            let object_id = path_id(&path, prefix).or_else(|| string_field(body, fields));
+            // Backtest IDs can contain colons (durable batch child IDs).
+            // These routes use slash-delimited actions, not colon suffixes.
+            let object_id = if object_type == "backtest_run" {
+                path.strip_prefix(prefix)
+                    .and_then(|suffix| suffix.split('/').next())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty() && !value.contains(['{', '}']))
+                    .map(str::to_string)
+            } else {
+                path_id(&path, prefix)
+            }
+            .or_else(|| string_field(body, fields));
             if let Some(response) = guard(service, object_type, object_id) {
                 return Some(response);
             }

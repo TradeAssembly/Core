@@ -471,7 +471,7 @@ fn typed_research_capture_plan(
         "normal graph ID must match the published typed program"
     );
     assert_eq!(resolved_node("research_counter"), "research_counter");
-    let captured=s.handle_http("POST","/product/strategies/data-captures/create",json!({"capture":{"receiptVersion":"tradeassembly.data_capture_receipt.v2","policy":{"scope":scope,"capabilityGraphRevision":revision,"mode":mode,"acquisitionNode":acquisition_node,"replayNode":source_node,"parameterExtracts":{"snapshot":"/snapshot","digest":"/digest"},"context":{"instruments":[{"instrumentId":asset.instrument(),"assetClass":asset.asset_class(),"instrumentFamily":asset.family()}],"intervalMs":1000},"eventStartMs":start,"eventEndMs":end,"gapPolicy":"strict_fixed_interval"},"input":{"instrument":asset.instrument(),"start":start,"end":end,"origin":start,"cutoff":s.runtime().clock.trusted_now_ms().unwrap(),"interval":1000,"feed":asset.feed()}},"accountMode":"paper","idempotencyKey":format!("typed-capture-{mode}")}));
+    let captured=s.handle_http("POST","/product/strategies/data-captures/create",json!({"capture":{"receiptVersion":"tradeassembly.data_capture_receipt.v2","policy":{"scope":scope,"capabilityGraphRevision":revision,"mode":mode,"acquisitionNode":acquisition_node,"replayNode":source_node,"parameterExtracts":{"snapshot":"/snapshot","digest":"/digest"},"context":{"instruments":[{"instrumentId":asset.instrument(),"assetClass":asset.asset_class(),"instrumentFamily":asset.family()}],"intervalMs":1000},"eventStartMs":start,"eventEndMs":end,"gapPolicy":"strict_fixed_interval"},"input":{"instrument":asset.instrument(),"start":start,"end":end,"origin":start,"cutoff":s.runtime().clock.trusted_now_ms().unwrap(),"interval":1000,"feed":asset.feed()}},"accountMode":"paper","idempotencyKey":format!("typed-capture-{mode}-{start}-{end}")}));
     assert_eq!(captured.status, 200, "{}", captured.body);
     let capture = crate::service::data_captures::current(
         s,
@@ -480,7 +480,7 @@ fn typed_research_capture_plan(
     .unwrap();
     assert!(capture.input_witness.is_some());
     assert_eq!(capture.replay_response.outputs["value"].points.len(), 6);
-    let prepared=s.handle_http("POST","/product/strategies/data-plans/prepare",json!({"scope":scope,"capabilityGraphRevisionId":revision,"mode":mode,"sourceCaptures":{(source_node):capture.capture_id},"idempotencyKey":format!("typed-prepare-{mode}")}));
+    let prepared=s.handle_http("POST","/product/strategies/data-plans/prepare",json!({"scope":scope,"capabilityGraphRevisionId":revision,"mode":mode,"sourceCaptures":{(source_node):capture.capture_id},"idempotencyKey":format!("typed-prepare-{mode}-{start}-{end}")}));
     assert_eq!(prepared.status, 200, "{}", prepared.body);
     (
         serde_json::from_value(prepared.body["plan"].clone()).unwrap(),
@@ -637,7 +637,7 @@ fn exercise_native_typed_research(asset: TypedResearchAsset) {
         if settings.resume {
             settings.resume_server();
         } else {
-            exercise_native_typed_order_policy(Some(&settings));
+            exercise_native_typed_order_policy(Some(&settings), false);
         }
         return;
     }

@@ -389,7 +389,6 @@ pub(crate) fn verify_walk_forward_pair(
             "calendar": config.dataset.calendar,
             "corporateActions": config.dataset.corporate_action_policy,
             "typed": config.typed_evaluation.as_ref().map(|typed| serde_json::json!({
-                "plan": typed.plan_revision_sha256,
                 "quantity": typed.quantity_micros,
                 "initialPosition": typed.initial_position,
                 "knowledgePolicy": typed.knowledge_policy,

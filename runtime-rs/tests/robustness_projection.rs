@@ -300,7 +300,7 @@ fn held_out_sources_require_disjoint_periods_and_unchanged_selected_strategy() {
 }
 
 #[test]
-fn typed_held_out_periods_use_evaluated_bounds_and_keep_the_selected_plan() {
+fn typed_held_out_periods_use_evaluated_bounds_and_keep_execution_assumptions() {
     let mut training = held_out_configuration();
     training.typed_evaluation = Some(TypedBacktestBinding {
         schema_version: "tradeassembly.typed-backtest-binding.v1".into(),
@@ -338,5 +338,12 @@ fn typed_held_out_periods_use_evaluated_bounds_and_keep_the_selected_plan() {
         .as_mut()
         .unwrap()
         .plan_revision_sha256 = "sha256:other".into();
+    // A later capture has a separately verified data plan. Its immutable
+    // strategy and execution assumptions must remain unchanged.
+    assert_eq!(
+        projection::verify_walk_forward_pair(&training, &held_out),
+        Ok(())
+    );
+    held_out.typed_evaluation.as_mut().unwrap().quantity_micros += 1;
     assert!(projection::verify_walk_forward_pair(&training, &held_out).is_err());
 }

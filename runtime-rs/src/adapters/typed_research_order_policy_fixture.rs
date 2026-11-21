@@ -2,16 +2,28 @@
 #[test]
 #[ignore = "requires native fixture plugin build"]
 fn native_typed_order_policy_retains_calculations_across_restart_and_recompute() {
-    exercise_native_typed_order_policy(None);
+    exercise_native_typed_order_policy(None, false);
 }
-fn exercise_native_typed_order_policy(wire: Option<&typed_research_wire::Settings>) {
+#[test]
+#[ignore = "requires native fixture plugin build"]
+fn native_typed_held_out_uses_later_verified_data_with_fixed_strategy() {
+    exercise_native_typed_order_policy(None, true);
+}
+fn exercise_native_typed_order_policy(
+    wire: Option<&typed_research_wire::Settings>,
+    qualify_holdout: bool,
+) {
     crate::build_identity::install("1111111111111111111111111111111111111111").unwrap();
     let asset = TypedResearchAsset::Equity;
     let operations = Arc::new(ForwardNative::default());
     let (dir, base, _, _) = data_plans::tests::fixture_service(Some(operations.clone()));
     let (base, issuer, subject) = if let Some(settings) = wire {
         let (issuer, subject) = settings.owner();
-        (settings.with_checkpoint_interrupt(&settings.configure(&base)), issuer, subject)
+        (
+            settings.with_checkpoint_interrupt(&settings.configure(&base)),
+            issuer,
+            subject,
+        )
     } else {
         // The native fixture uses actual local-process identity, just like the
         // owning dispatch fixtures. A synthetic invocation label cannot resolve
@@ -20,10 +32,14 @@ fn exercise_native_typed_order_policy(wire: Option<&typed_research_wire::Setting
         let owner = crate::local_owner_identity::LocalOwnerIdentity::for_database(&db).unwrap();
         let mut runtime = (*base.runtime()).clone();
         runtime.identity = Arc::new(
-            crate::adapters::local::system::LocalOwnerIdentityPort::new(db.to_str().unwrap()).unwrap(),
+            crate::adapters::local::system::LocalOwnerIdentityPort::new(db.to_str().unwrap())
+                .unwrap(),
         );
-        (crate::service::TradeAssemblyService::from_runtime(base.db(), runtime),
-            owner.issuer, owner.stable_identity_id)
+        (
+            crate::service::TradeAssemblyService::from_runtime(base.db(), runtime),
+            owner.issuer,
+            owner.stable_identity_id,
+        )
     };
     let service = base.for_authenticated_invocation(&issuer, &subject, None, None);
     let package = install_typed_research_package(&service, dir.path(), asset);
@@ -33,15 +49,14 @@ fn exercise_native_typed_order_policy(wire: Option<&typed_research_wire::Setting
             .bind_owned_object("plugin_instance", instance["instanceRef"].as_str().unwrap())
             .unwrap();
     }
-    let mut native =
-        crate::adapters::plugin_operations::LocalPluginOperations::with_external_host(
-            service.runtime().storage.clone(),
-            service.runtime().plugins.clone(),
-            service.runtime().credentials.clone(),
-            service.runtime().plugin_packages.clone(),
-            service.runtime().clock.clone(),
-            Arc::new(TracedFixtureSandbox),
-        );
+    let mut native = crate::adapters::plugin_operations::LocalPluginOperations::with_external_host(
+        service.runtime().storage.clone(),
+        service.runtime().plugins.clone(),
+        service.runtime().credentials.clone(),
+        service.runtime().plugin_packages.clone(),
+        service.runtime().clock.clone(),
+        Arc::new(TracedFixtureSandbox),
+    );
     if let Some(settings) = wire {
         native = native.with_broker_boundary(settings.broker_boundary(&service));
     }
@@ -50,7 +65,8 @@ fn exercise_native_typed_order_policy(wire: Option<&typed_research_wire::Setting
     // through the existing read boundary before opting into automatic refresh.
     refresh_managed_math_account_health(&service, dir.path(), "bootstrap");
     let (scope, bindings) = typed_research_scope(&service, &package, asset, Some(&paper));
-    let end = service.runtime().clock.trusted_now_ms().unwrap();
+    let end =
+        service.runtime().clock.trusted_now_ms().unwrap() - if qualify_holdout { 6000 } else { 0 };
     let start = end - 6000;
     let (plan, capture) =
         typed_research_capture_plan(&service, &scope, &bindings, "backtest", start, end, asset);
@@ -131,12 +147,24 @@ fn exercise_native_typed_order_policy(wire: Option<&typed_research_wire::Setting
 
     assert!(config.validate().ready, "{:?}", config.validate());
     let mut unacknowledged = config.clone();
-    unacknowledged.typed_evaluation.as_mut().unwrap().calendar_evidence.as_mut().unwrap()
+    unacknowledged
+        .typed_evaluation
+        .as_mut()
+        .unwrap()
+        .calendar_evidence
+        .as_mut()
+        .unwrap()
         .acknowledge_each_bar_instead_of_session_triggers = false;
-    let denied = service.handle_http("POST", "/backtests",
-        json!({"configuration":unacknowledged,"idempotencyKey":"policy-native-unmodeled-schedule"}));
+    let denied = service.handle_http(
+        "POST",
+        "/backtests",
+        json!({"configuration":unacknowledged,"idempotencyKey":"policy-native-unmodeled-schedule"}),
+    );
     assert_eq!(denied.status, 400, "{}", denied.body);
-    assert_eq!(denied.body["error"]["code"], "typed_backtest_required_stage_unsupported");
+    assert_eq!(
+        denied.body["error"]["code"],
+        "typed_backtest_required_stage_unsupported"
+    );
     let created = service.handle_http(
         "POST",
         "/backtests",
@@ -256,6 +284,9 @@ fn exercise_native_typed_order_policy(wire: Option<&typed_research_wire::Setting
     );
     let report = restored.handle_http("GET", &format!("/backtests/{id}/report"), json!({}));
     assert_eq!(report.status, 200, "{}", report.body);
+    if qualify_holdout {
+        qualify_native_held_out(&restored, &scope, &bindings, id, end, end + 6000, asset);
+    }
     let consumers =
         typed_research_consumers(&restored, &scope, &snapshot, id, &report.body["report"]);
     let (paper_plan, paper_capture) =
@@ -275,9 +306,12 @@ fn exercise_native_typed_order_policy(wire: Option<&typed_research_wire::Setting
                                 "end":{"kind":"event_end_ms"},"origin":{"kind":"origin_start_ms"},"cutoff":{"kind":"as_of_ms"},
                                 "interval":{"kind":"interval_ms"},"feed":{"kind":"literal","value":asset.feed()}}}}}}}}
     });
-    prepared_request["typedExecution"]["automaticExecution"]["accountHealthRefresh"] =
-        json!({"schemaVersion":"tradeassembly.automatic_account_health_refresh.v1","refreshIntervalMs":60000});
-    let prepared = restored.handle_http("POST", "/product/strategy-execution-configs/save", prepared_request);
+    prepared_request["typedExecution"]["automaticExecution"]["accountHealthRefresh"] = json!({"schemaVersion":"tradeassembly.automatic_account_health_refresh.v1","refreshIntervalMs":60000});
+    let prepared = restored.handle_http(
+        "POST",
+        "/product/strategy-execution-configs/save",
+        prepared_request,
+    );
     assert_eq!(prepared.status, 200, "{}", prepared.body);
     assert!(
         prepared.body["body"]["configId"].as_str().is_some(),
@@ -291,40 +325,67 @@ fn exercise_native_typed_order_policy(wire: Option<&typed_research_wire::Setting
         .unwrap()
         .is_empty());
     let now = restored.runtime().clock.now_ms();
-    let date = chrono::DateTime::from_timestamp_millis(now).unwrap().date_naive().to_string();
+    let date = chrono::DateTime::from_timestamp_millis(now)
+        .unwrap()
+        .date_naive()
+        .to_string();
     let revision = &paper_plan.content.plan.request.capability_graph_revision;
-    let calendar = crate::service::data_collections::acquire(&restored,
+    let calendar = crate::service::data_collections::acquire(
+        &restored,
         crate::service::data_collections::CollectionCommand {
-            scope:scope.clone(), capability_graph_revision:revision.clone(),
-            acquisition_node:"research_calendar".into(), mode:"paper".into(),
-            response_schema_ref:tradeassembly_plugin_sdk::session_calendar::SESSION_CALENDAR_SCHEMA.into(),
-            input:json!({"sessionDate":date}),
-        }, &ctx("research-paper-calendar")).unwrap();
-    let schedule = restored.handle_http("POST", "/product/strategies/session-schedules/prepare",
+            scope: scope.clone(),
+            capability_graph_revision: revision.clone(),
+            acquisition_node: "research_calendar".into(),
+            mode: "paper".into(),
+            response_schema_ref:
+                tradeassembly_plugin_sdk::session_calendar::SESSION_CALENDAR_SCHEMA.into(),
+            input: json!({"sessionDate":date}),
+        },
+        &ctx("research-paper-calendar"),
+    )
+    .unwrap();
+    let schedule = restored.handle_http(
+        "POST",
+        "/product/strategies/session-schedules/prepare",
         json!({"schedule":crate::service::session_schedules::ScheduleCommand {
             scope:scope.clone(), capability_graph_revision:revision.clone(),mode:"paper".into(),
             trigger_ref:"research_paper".into(), session_date:date,
             calendar_collection_id:calendar.collection_id.clone(),
             execution_calendar_collection_id:calendar.collection_id,
             knowledge_cutoff_ms:restored.runtime().clock.now_ms(),
-        }, "idempotencyKey":"research-paper-schedule"}));
+        }, "idempotencyKey":"research-paper-schedule"}),
+    );
     assert_eq!(schedule.status, 200, "{}", schedule.body);
     let dispatch = json!({"occurrenceId":schedule.body["schedule"]["occurrence"]["occurrenceId"],
         "scope":scope,"capabilityGraphRevision":revision,"mode":"paper",
         "subjects":{"kind":"explicit","instruments":[asset.instrument()]},
         "eventStartMs":start,"eventEndMs":end,"intervalMs":1000,"maxFramesPerStep":2,
         "sourceCapturesBySubject":{(asset.instrument()):{"research_source":paper_capture.capture_id}}});
-    assert!(dispatch["occurrenceId"].as_str().is_some(), "{}", schedule.body);
+    assert!(
+        dispatch["occurrenceId"].as_str().is_some(),
+        "{}",
+        schedule.body
+    );
     let mut scheduled_evaluation = Value::Null;
     if wire.is_none() {
         let request = serde_json::from_value(dispatch.clone()).unwrap();
         let job = crate::service::session_dispatch::enqueue(&restored, request).unwrap();
         let mut current = job;
         for _ in 0..16 {
-            current = crate::service::session_dispatch::advance(&restored, &current.job_id).unwrap();
-            if matches!(current.status, crate::service::session_dispatch::Status::Complete) { break; }
+            current =
+                crate::service::session_dispatch::advance(&restored, &current.job_id).unwrap();
+            if matches!(
+                current.status,
+                crate::service::session_dispatch::Status::Complete
+            ) {
+                break;
+            }
         }
-        assert_eq!(current.status, crate::service::session_dispatch::Status::Complete, "{current:?}");
+        assert_eq!(
+            current.status,
+            crate::service::session_dispatch::Status::Complete,
+            "{current:?}"
+        );
         scheduled_evaluation = serde_json::to_value(current).unwrap();
     }
     write_screen_interface_evidence(
@@ -342,4 +403,107 @@ fn exercise_native_typed_order_policy(wire: Option<&typed_research_wire::Setting
             "strategyId":scope.strategy_id,"runId":id,"secondRunId":consumers["secondBacktest"]["runId"],
             "paperConfigId":prepared.body["body"]["configId"],"dispatchTemplate":dispatch}));
     }
+}
+
+fn qualify_native_held_out(
+    service: &crate::service::TradeAssemblyService,
+    scope: &data_plans::PlanScope,
+    bindings: &Value,
+    training_id: &str,
+    start: i64,
+    end: i64,
+    asset: TypedResearchAsset,
+) {
+    let (plan, capture) =
+        typed_research_capture_plan(service, scope, bindings, "backtest", start, end, asset);
+    let snapshot = typed_research_fill_series(service, scope, &plan, start, end, asset);
+    let source = typed_research_configuration(service, scope, &plan, &capture, &snapshot, asset);
+    let training = service
+        .runtime()
+        .backtests
+        .get_manifest(training_id)
+        .unwrap()
+        .unwrap();
+    let mut config = training.content.configuration.clone();
+    config.dataset = source.dataset;
+    config.capability_graph = source.capability_graph;
+    let fresh = source.typed_evaluation.unwrap();
+    let binding = config.typed_evaluation.as_mut().unwrap();
+    binding.plan_revision_id = fresh.plan_revision_id;
+    binding.plan_revision_sha256 = fresh.plan_revision_sha256;
+    binding.source_captures = fresh.source_captures;
+    binding.event_start_ms = fresh.event_start_ms;
+    binding.event_end_ms = fresh.event_end_ms;
+    binding.as_of_ms = fresh.as_of_ms;
+    let created = service.handle_http(
+        "POST",
+        "/backtests",
+        json!({"configuration":config,"idempotencyKey":"held-out-source"}),
+    );
+    assert_eq!(created.status, 202, "{}", created.body);
+    let held_id = created.body["runId"].as_str().unwrap();
+    let mut completed = false;
+    for index in 0..16 {
+        let step = service.handle_http("POST", "/backtests:process", json!({"runId":held_id,"worker":"held-out-owner","idempotencyKey":format!("held-out-step-{index}")}));
+        assert!(matches!(step.status, 200 | 202), "{}", step.body);
+        if step.body["status"] == "completed" {
+            completed = true;
+            break;
+        }
+    }
+    assert!(completed, "held-out backtest did not complete");
+    let queued = service.handle_http("POST", "/robustness-runs", json!({
+        "sourceRunId":training_id,"sourceRunIds":[held_id],"studyKind":"walk_forward",
+        "assumptions":{"study":"walk_forward","input":{"windows":[{
+            "windowId":"held-out","inSampleSourceRunId":training_id,"outOfSampleSourceRunId":held_id,
+            "startSequence":1,"endSequence":12,"inSampleReturns":[],"outOfSampleReturns":[],
+            "selectedParameters":{},"evidenceRefs":[]}],"minimumOosReturnRatio":0}},
+        "budget":{"maximumSamples":32,"maximumGridPoints":8,"maximumWindows":1,"maximumScenarios":1,"maximumOutputBytes":1000000,"maximumAttempts":1},
+        "deterministicSeed":7,"idempotencyKey":"held-out-study"}));
+    assert_eq!(queued.status, 202, "{}", queued.body);
+    let study_id = queued.body["runId"].as_str().unwrap();
+    let worker = crate::service::TradeAssemblyService::from_runtime(
+        service.db(),
+        (*service.runtime()).clone(),
+    );
+    let processed = worker.handle_http(
+        "POST",
+        "/robustness-runs:process",
+        json!({"worker":"held-out-report-worker","idempotencyKey":"held-out-process"}),
+    );
+    assert_eq!(processed.status, 200, "{}", processed.body);
+    let report = service.handle_http(
+        "GET",
+        &format!("/robustness-runs/{study_id}/report"),
+        json!({}),
+    );
+    assert_eq!(report.status, 200, "{}", report.body);
+    let output = &report.body["result"]["content"]["output"]["output"];
+    assert_eq!(
+        output["result"]["windows"].as_array().map(Vec::len),
+        Some(1),
+        "{}",
+        report.body
+    );
+    let held = service
+        .runtime()
+        .backtests
+        .get_manifest(held_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        training.content.configuration.strategy,
+        held.content.configuration.strategy
+    );
+    assert_ne!(
+        training.content.configuration.dataset.dataset_id,
+        held.content.configuration.dataset.dataset_id
+    );
+    write_screen_interface_evidence(
+        "typed-held-out",
+        "receipt.json",
+        &json!({
+        "training":training,"heldOut":held,"study":report.body,
+        "qualification":"real bounded backtests and durable walk-forward projection with synthetic captured data; not customer-agent, UI or installed-product acceptance"}),
+    );
 }

@@ -43,6 +43,9 @@ fn exercise_native_typed_order_policy(wire: Option<&typed_research_wire::Setting
             Arc::new(TracedFixtureSandbox),
         ),
     );
+    // Establish the genuine credential-generation and account-health receipt
+    // through the existing read boundary before opting into automatic refresh.
+    refresh_managed_math_account_health(&service, dir.path(), "bootstrap");
     let (scope, bindings) = typed_research_scope(&service, &package, asset, Some(&paper));
     let end = service.runtime().clock.trusted_now_ms().unwrap();
     let start = end - 6000;

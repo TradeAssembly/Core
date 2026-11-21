@@ -165,6 +165,14 @@ pub(crate) fn execute_typed(
 pub(crate) fn validate_typed_model(
     c: &crate::backtest_contracts::BacktestConfiguration,
 ) -> Result<(), String> {
+    // Never route a declared order-policy model into fixed-quantity market
+    // simulation. Admission opens only when the owning limit/replay adapter exists.
+    if c.typed_evaluation
+        .as_ref()
+        .is_some_and(|b| b.order_policy_model.is_some())
+    {
+        return Err("typed_backtest_order_policy_adapter_required".into());
+    }
     if c.capital.account_model != AccountModel::Cash
         || c.capital.maximum_leverage_micros != UNIT
         || c.capital.margin_policy != "none"

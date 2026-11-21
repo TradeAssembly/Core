@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+pub mod order_policy;
+use order_policy::ResearchOrderPolicyModel;
+
 pub const BACKTEST_CONFIGURATION_SCHEMA: &str = "tradeassembly.backtest-configuration.v1";
 pub const BACKTEST_MANIFEST_SCHEMA: &str = "tradeassembly.backtest-run-manifest.v1";
 pub const BACKTEST_RESULT_SCHEMA: &str = "tradeassembly.backtest-result.v1";
@@ -75,7 +78,7 @@ pub struct TypedBacktestBinding {
     pub initial_position: String,
     pub knowledge_policy: String,
     pub fill_timestamp_basis: String,
-    /// V2 only: evaluated observations that cannot generate simulated orders.
+    /// V2 and V3: evaluated observations that cannot generate simulated orders.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -88,6 +91,13 @@ pub struct TypedBacktestBinding {
         deserialize_with = "present_typed_value"
     )]
     pub calendar_evidence: Option<TypedCalendarEvidence>,
+    /// V3 only. Fixed quantity is zero; the pinned calculator supplies sizing.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_typed_value"
+    )]
+    pub order_policy_model: Option<ResearchOrderPolicyModel>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -110,6 +120,8 @@ struct TypedBacktestBindingWire {
     warmup_observations: Option<u64>,
     #[serde(default, deserialize_with = "present_typed_value")]
     calendar_evidence: Option<TypedCalendarEvidence>,
+    #[serde(default, deserialize_with = "present_typed_value")]
+    order_policy_model: Option<ResearchOrderPolicyModel>,
 }
 impl<'de> Deserialize<'de> for TypedBacktestBinding {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -124,9 +136,11 @@ impl TryFrom<TypedBacktestBindingWire> for TypedBacktestBinding {
             w.schema_version.as_str(),
             w.warmup_observations,
             &w.calendar_evidence,
+            &w.order_policy_model,
         ) {
-            ("tradeassembly.typed-backtest-binding.v1", None, None)
-            | ("tradeassembly.typed-backtest-binding.v2", Some(_), Some(_)) => {}
+            ("tradeassembly.typed-backtest-binding.v1", None, None, None)
+            | ("tradeassembly.typed-backtest-binding.v2", Some(_), Some(_), None)
+            | ("tradeassembly.typed-backtest-binding.v3", Some(_), Some(_), Some(_)) => {}
             _ => return Err("typed_backtest_binding_version_fields_invalid".into()),
         }
         Ok(Self {
@@ -146,6 +160,7 @@ impl TryFrom<TypedBacktestBindingWire> for TypedBacktestBinding {
             fill_timestamp_basis: w.fill_timestamp_basis,
             warmup_observations: w.warmup_observations,
             calendar_evidence: w.calendar_evidence,
+            order_policy_model: w.order_policy_model,
         })
     }
 }
@@ -172,9 +187,11 @@ impl TypedBacktestBinding {
             self.schema_version.as_str(),
             self.warmup_observations,
             &self.calendar_evidence,
+            &self.order_policy_model,
         ) {
-            ("tradeassembly.typed-backtest-binding.v1", None, None) => true,
-            ("tradeassembly.typed-backtest-binding.v2", Some(warmup), Some(calendar)) => {
+            ("tradeassembly.typed-backtest-binding.v1", None, None, None) => true,
+            ("tradeassembly.typed-backtest-binding.v2", Some(warmup), Some(calendar), None)
+            | ("tradeassembly.typed-backtest-binding.v3", Some(warmup), Some(calendar), Some(_)) => {
                 calendar.validate()
                     && warmup <= 255
                     && self.interval_ms > 0
@@ -202,7 +219,10 @@ impl TypedBacktestBinding {
             && self.interval_ms <= max as u64
             && (1..=64).contains(&self.max_frames_per_step)
             && (1..=256).contains(&self.maximum_frames)
-            && self.quantity_micros > 0
+            && match &self.order_policy_model {
+                Some(model) => self.quantity_micros == 0 && model.validate().is_ok(),
+                None => self.quantity_micros > 0,
+            }
             && !self.plan_revision_id.is_empty()
             && self.plan_revision_id.len() <= 128
             && digest(&self.plan_revision_sha256)

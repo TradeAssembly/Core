@@ -760,6 +760,7 @@ fn evidence(
             max_drawdown_bps: 0,
             knowledge_policy: b.knowledge_policy.clone(),
             point_in_time_qualified: false,
+            order_policy: None,
         },
         signals,
     ))

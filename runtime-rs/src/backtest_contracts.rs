@@ -264,6 +264,17 @@ pub struct TypedEquityPoint {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TypedOrderPolicyEvidence {
+    pub schema_version: String,
+    pub model_sha256: String,
+    pub calculation_receipts: Vec<String>,
+    /// Exact modeled inputs and semantic outputs, including refusal reasons.
+    pub calculations: Vec<serde_json::Value>,
+    /// Includes pending-at-end, session expiry and policy-refused orders.
+    pub orders: Vec<serde_json::Value>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TypedBacktestEvidence {
     pub schema_version: String,
     pub plan_revision_id: String,
@@ -278,6 +289,12 @@ pub struct TypedBacktestEvidence {
     pub max_drawdown_bps: i64,
     pub knowledge_policy: String,
     pub point_in_time_qualified: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_typed_value"
+    )]
+    pub order_policy: Option<TypedOrderPolicyEvidence>,
 }
 
 pub const BACKTEST_RUN_SCHEMA: &str = "tradeassembly.backtest-run.v2";
@@ -335,6 +352,7 @@ pub enum EndOfDataPolicy {
 #[serde(rename_all = "snake_case")]
 pub enum BacktestOrderType {
     Market,
+    Limit,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

@@ -257,3 +257,59 @@ fn warmup_and_missing_signals_do_not_call_policy_and_exits_remain_full_position(
     )
     .is_err());
 }
+
+#[test]
+fn policy_refusal_records_an_outcome_without_filling_or_consuming_cash() {
+    let input = bars(&[
+        (100, 90, 110, "a"),
+        (100, 90, 110, "a"),
+        (100, 90, 110, "a"),
+    ]);
+    let mut calls = vec![];
+    let result = run_with_admission(
+        &input,
+        &signals(3, &[0, 1], &[]),
+        config(),
+        0,
+        |bar, _, position, cash| {
+            calls.push((bar.bar.bar_index, position, cash));
+            Ok(if bar.bar.bar_index == 0 {
+                ProposalAdmission::Refuse {
+                    proposal: buy(),
+                    reason: PolicyRefusal::PublishedRiskLimit,
+                }
+            } else {
+                ProposalAdmission::Admit(buy())
+            })
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, vec![(0, 0, 1_000_000_000), (1, 0, 1_000_000_000)]);
+    assert_eq!(result.orders.len(), 2);
+    assert_eq!(
+        result.orders[0].outcome,
+        Outcome::RejectedPolicy {
+            reason: PolicyRefusal::PublishedRiskLimit
+        }
+    );
+    assert!(matches!(
+        result.orders[1].outcome,
+        Outcome::Filled { bar_index: 2, .. }
+    ));
+    assert_eq!(result.kernel.fills.len(), 1);
+    assert_eq!(result.kernel.ending_cash_micros, 899_990_000);
+    assert_eq!(result.kernel.orders.len(), 1);
+    let invalid = run_with_admission(&input, &signals(3, &[0], &[]), config(), 0, |_, _, _, _| {
+        Ok(ProposalAdmission::Refuse {
+            proposal: Proposal {
+                quantity: 0,
+                ..buy()
+            },
+            reason: PolicyRefusal::PublishedRiskLimit,
+        })
+    });
+    assert!(
+        invalid.is_err(),
+        "malformed calculation must not hide behind a refusal"
+    );
+}

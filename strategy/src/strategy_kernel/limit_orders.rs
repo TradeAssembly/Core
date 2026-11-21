@@ -17,9 +17,25 @@ pub struct Proposal {
     pub quantity: Quantity,
     pub limit_price_micros: PriceMicros,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PolicyRefusal {
+    PublishedRiskLimit,
+    CloseFeeCashUnavailable,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProposalAdmission {
+    Admit(Proposal),
+    Refuse {
+        proposal: Proposal,
+        reason: PolicyRefusal,
+    },
+}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Outcome {
     Pending,
+    RejectedPolicy {
+        reason: PolicyRefusal,
+    },
     Filled {
         bar_index: usize,
         price_micros: PriceMicros,
@@ -66,6 +82,31 @@ pub fn run(
         Quantity,
         MoneyMicros,
     ) -> Result<Proposal, KernelError>,
+) -> Result<ResultRecord, KernelError> {
+    run_with_admission(
+        observations,
+        signals,
+        config,
+        warmup,
+        |bar, side, position, cash| {
+            propose(bar, side, position, cash).map(ProposalAdmission::Admit)
+        },
+    )
+}
+
+/// Host-admitted proposals retain ordinary policy refusals as outcomes. A
+/// malformed proposal or failed calculation remains an error, never a refusal.
+pub fn run_with_admission(
+    observations: &[LimitObservation],
+    signals: &[BooleanSignal],
+    config: SimulationConfig,
+    warmup: u64,
+    mut propose: impl FnMut(
+        &LimitObservation,
+        OrderSide,
+        Quantity,
+        MoneyMicros,
+    ) -> Result<ProposalAdmission, KernelError>,
 ) -> Result<ResultRecord, KernelError> {
     validate_simulation_config(config)?;
     if observations.is_empty()
@@ -154,12 +195,16 @@ pub fn run(
             });
             continue;
         };
-        let proposal = propose(
+        let admission = propose(
             observation,
             side,
             position,
             result.kernel.ending_cash_micros,
         )?;
+        let (proposal, refusal) = match admission {
+            ProposalAdmission::Admit(proposal) => (proposal, None),
+            ProposalAdmission::Refuse { proposal, reason } => (proposal, Some(reason)),
+        };
         if proposal.quantity <= 0
             || proposal.limit_price_micros <= 0
             || (side == OrderSide::Sell && proposal.quantity != position)
@@ -180,12 +225,16 @@ pub fn run(
             .kernel
             .decisions
             .push(Decision::OrderIntent(intent.clone()));
-        pending = Some(result.orders.len());
+        if refusal.is_none() {
+            pending = Some(result.orders.len());
+        }
         result.orders.push(OrderRecord {
             intent,
             limit_price_micros: proposal.limit_price_micros,
             session_id: observation.session_id.clone(),
-            outcome: Outcome::Pending,
+            outcome: refusal.map_or(Outcome::Pending, |reason| Outcome::RejectedPolicy {
+                reason,
+            }),
         });
     }
     if let Some(index) = pending {

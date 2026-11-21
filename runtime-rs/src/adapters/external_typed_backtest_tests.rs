@@ -734,6 +734,9 @@ fn exercise_native_typed_research(asset: TypedResearchAsset) {
         .get_result(id)
         .unwrap()
         .unwrap();
+    if asset == TypedResearchAsset::Equity {
+        qualify_limit_result_projection(&restored, id, &snapshot, &result);
+    }
     let evidence = result.content.typed_evaluation.as_ref().unwrap();
     assert_eq!(evidence.frames_processed, 6);
     assert_eq!(evidence.warming_frames, 1);
@@ -1217,3 +1220,5 @@ fn typed_research_consumers(
 include!("typed_recompute_fixture.rs");
 
 mod typed_research_wire { include!("typed_research_studio_fixture.rs"); }
+
+include!("typed_research_limit_result_fixture.rs");

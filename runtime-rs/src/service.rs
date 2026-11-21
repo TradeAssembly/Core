@@ -2129,11 +2129,14 @@ impl TradeAssemblyService {
                     .unwrap_or("reportJson"),
             ),
             ("POST", "/robustness-runs") => robustness::create(self, body),
-            ("POST", "/robustness-runs:process") => robustness::process(
+            ("POST", "/robustness-runs:process") => robustness::process_request(
                 self,
                 body.get("worker")
                     .and_then(Value::as_str)
                     .unwrap_or("local-robustness-worker"),
+                body.get("runId")
+                    .or_else(|| body.get("run_id"))
+                    .and_then(Value::as_str),
             ),
             ("GET", "/robustness-runs") => robustness::list(self),
             ("GET", path) if path.starts_with("/robustness-runs/") && path.ends_with("/report") => {
@@ -3265,20 +3268,14 @@ impl TradeAssemblyService {
                 robustness::report(self, variables["runId"].as_str().unwrap_or_default()).body
             }
             "ProcessRobustnessRun" => {
-                let run_id = variables["runId"].as_str().unwrap_or_default().to_string();
-                if let Err(response) = self.require_object("robustness_run", &run_id) {
-                    response.body
-                } else {
-                    let mut worker_service = self.clone();
-                    worker_service.invocation_principal = None;
-                    let processed =
-                        worker_service.dispatch_http("POST", "/robustness-runs:process", variables);
-                    if processed.body["runId"].as_str() == Some(run_id.as_str()) {
-                        processed.body
-                    } else {
-                        robustness::get(self, &run_id).body
-                    }
-                }
+                robustness::process_request(
+                    self,
+                    variables["worker"]
+                        .as_str()
+                        .unwrap_or("studio-local-robustness-worker"),
+                    Some(variables["runId"].as_str().unwrap_or_default()),
+                )
+                .body
             }
             "CancelRobustnessRun" => {
                 let run_id = variables["runId"].as_str().unwrap_or_default().to_string();
@@ -4682,11 +4679,15 @@ impl TradeAssemblyService {
                 robustness::get(self, arguments["run_id"].as_str().unwrap_or_default()).body
             }
             "tradeassembly.robustness.process" => {
-                robustness::process(
+                robustness::process_request(
                     self,
                     arguments["worker"]
                         .as_str()
                         .unwrap_or("local-robustness-worker"),
+                    arguments
+                        .get("run_id")
+                        .or_else(|| arguments.get("runId"))
+                        .and_then(Value::as_str),
                 )
                 .body
             }

@@ -462,14 +462,10 @@ fn qualify_native_held_out(
         "deterministicSeed":7,"idempotencyKey":"held-out-study"}));
     assert_eq!(queued.status, 202, "{}", queued.body);
     let study_id = queued.body["runId"].as_str().unwrap();
-    let worker = crate::service::TradeAssemblyService::from_runtime(
-        service.db(),
-        (*service.runtime()).clone(),
-    );
-    let processed = worker.handle_http(
+    let processed = service.handle_http(
         "POST",
         "/robustness-runs:process",
-        json!({"worker":"held-out-report-worker","idempotencyKey":"held-out-process"}),
+        json!({"runId":study_id,"worker":"held-out-report-worker","idempotencyKey":"held-out-process"}),
     );
     assert_eq!(processed.status, 200, "{}", processed.body);
     let report = service.handle_http(

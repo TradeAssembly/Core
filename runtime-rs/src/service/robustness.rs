@@ -422,12 +422,21 @@ pub fn retry(service: &TradeAssemblyService, run_id: &str, body: Value) -> Servi
     }
 }
 
-pub fn process(service: &TradeAssemblyService, worker: &str) -> ServiceResponse {
-    if service.invocation_owner().is_some() {
+pub fn process_request(
+    service: &TradeAssemblyService,
+    worker: &str,
+    run_id: Option<&str>,
+) -> ServiceResponse {
+    if let Some(id) = run_id {
+        if let Err(response) = service.require_object("robustness_run", id) {
+            return response;
+        }
+    } else if service.invocation_owner().is_some() {
         return ServiceResponse::object_unavailable();
     }
     let runtime = service.runtime();
-    match robustness_lifecycle::process_with(runtime.as_ref(), worker, &|manifest, _| {
+    let execute = |manifest: &crate::robustness_contracts::RobustnessRunManifest,
+                   _: &crate::robustness_contracts::RobustnessAttempt| {
         let sources = std::iter::once(&manifest.content.source)
             .chain(manifest.content.supporting_sources.iter())
             .map(|binding| source_artifacts(runtime.as_ref(), binding))
@@ -437,11 +446,19 @@ pub fn process(service: &TradeAssemblyService, worker: &str) -> ServiceResponse 
             &sources,
             runtime.clock.now_ms(),
         )
-    }) {
+    };
+    let result = match run_id {
+        Some(id) => robustness_lifecycle::process_run_with(runtime.as_ref(), worker, id, &execute),
+        None => robustness_lifecycle::process_with(runtime.as_ref(), worker, &execute),
+    };
+    match result {
         Ok(Some(run)) => ServiceResponse::ok(run_value(service, run, true)),
-        Ok(None) => ServiceResponse {
-            status: 202,
-            body: json!({"state":"idle","noAdvice":LEGAL_BOUNDARY}),
+        Ok(None) => match run_id {
+            Some(id) => get(service, id),
+            None => ServiceResponse {
+                status: 202,
+                body: json!({"state":"idle","noAdvice":LEGAL_BOUNDARY}),
+            },
         },
         Err(code)
             if code == "robustness_not_found" || code == "robustness_source_integrity_failed" =>

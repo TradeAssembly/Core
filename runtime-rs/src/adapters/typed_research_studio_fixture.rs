@@ -187,6 +187,16 @@ impl Settings {
         });
         TradeAssemblyService::from_runtime(service.db(), runtime)
     }
+    pub(super) fn with_research_policy(&self, service: &TradeAssemblyService) -> TradeAssemblyService {
+        use crate::adapters::local::research_capacity::{HostResearchCapacity, HostResearchCapacityConfig};
+        let Ok(raw) = std::env::var("F2_STUDIO_TYPED_WIRE_RESEARCH_POLICY") else {
+            return service.clone();
+        };
+        let config: HostResearchCapacityConfig = serde_json::from_str(&raw).expect("wire research policy");
+        let mut runtime = (*service.runtime()).clone();
+        runtime.research_capacity = Some(Arc::new(HostResearchCapacity::new(&config).unwrap()));
+        service.clone().with_test_runtime(runtime)
+    }
     pub(super) fn broker_boundary(&self, service: &TradeAssemblyService) -> Arc<dyn crate::ports::BrokerSubmissionPort> {
         let runtime = service.runtime();
         Arc::new(crate::broker_submission::AuthenticatedPaperBrokerSubmissionBoundary::new(
@@ -242,7 +252,7 @@ impl Settings {
     ) {
         assert!(ready["runId"].as_str().is_some());
         assert!(ready["secondRunId"].as_str().is_some());
-        let service = self.configure(service);
+        let service = self.with_research_policy(&self.configure(service));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

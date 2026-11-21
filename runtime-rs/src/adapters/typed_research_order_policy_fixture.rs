@@ -399,6 +399,9 @@ fn exercise_native_typed_order_policy(
     );
     if let Some(settings) = wire {
         let root = dir.keep();
+        // Seeded diagnostics are not customer starts. From this boundary onward,
+        // MCP and Studio HTTP use the same optional host admission policy.
+        let restored = settings.with_research_policy(&restored);
         let agent_service = restored.clone();
         let agent_scope = scope.clone();
         let mut next_sequence = 1;

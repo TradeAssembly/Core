@@ -66,7 +66,7 @@ fn exercise_native_typed_order_policy(
     refresh_managed_math_account_health(&service, dir.path(), "bootstrap");
     let (scope, bindings) = typed_research_scope(&service, &package, asset, Some(&paper));
     let end =
-        service.runtime().clock.trusted_now_ms().unwrap() - if qualify_holdout { 6000 } else { 0 };
+        service.runtime().clock.trusted_now_ms().unwrap() - if qualify_holdout || wire.is_some() { 6000 } else { 0 };
     let start = end - 6000;
     let (plan, capture) =
         typed_research_capture_plan(&service, &scope, &bindings, "backtest", start, end, asset);
@@ -437,26 +437,20 @@ fn exercise_native_typed_order_policy(
     }
 }
 
-fn qualify_native_held_out(
+fn prepare_native_held_out_source(
     service: &crate::service::TradeAssemblyService,
     scope: &data_plans::PlanScope,
     bindings: &Value,
-    training_id: &str,
+    configuration: &crate::backtest_contracts::BacktestConfiguration,
     start: i64,
     end: i64,
     asset: TypedResearchAsset,
-) {
+) -> String {
     let (plan, capture) =
         typed_research_capture_plan(service, scope, bindings, "backtest", start, end, asset);
     let snapshot = typed_research_fill_series(service, scope, &plan, start, end, asset);
     let source = typed_research_configuration(service, scope, &plan, &capture, &snapshot, asset);
-    let training = service
-        .runtime()
-        .backtests
-        .get_manifest(training_id)
-        .unwrap()
-        .unwrap();
-    let mut config = training.content.configuration.clone();
+    let mut config = configuration.clone();
     config.dataset = source.dataset;
     config.capability_graph = source.capability_graph;
     let fresh = source.typed_evaluation.unwrap();
@@ -484,6 +478,28 @@ fn qualify_native_held_out(
         }
     }
     assert!(completed, "held-out backtest did not complete");
+    held_id.to_string()
+}
+
+fn qualify_native_held_out(
+    service: &crate::service::TradeAssemblyService,
+    scope: &data_plans::PlanScope,
+    bindings: &Value,
+    training_id: &str,
+    start: i64,
+    end: i64,
+    asset: TypedResearchAsset,
+) {
+    let training = service
+        .runtime()
+        .backtests
+        .get_manifest(training_id)
+        .unwrap()
+        .unwrap();
+    let held_id = prepare_native_held_out_source(
+        service, scope, bindings, &training.content.configuration, start, end, asset,
+    );
+    let held_id = held_id.as_str();
     let queued = service.handle_http("POST", "/robustness-runs", json!({
         "sourceRunId":training_id,"sourceRunIds":[held_id],"studyKind":"walk_forward",
         "assumptions":{"study":"walk_forward","input":{"windows":[{
@@ -625,6 +641,7 @@ fn prepare_native_variant_batch(
     let witness = crate::service::data_captures::verified_input_witness(&original_capture).unwrap();
     let cutoff = witness.input["cutoff"].as_i64().unwrap();
     let mut configurations = Vec::new();
+    let mut held_out_run_id = None;
     for (index, threshold) in [2.0, 4.0].into_iter().enumerate() {
         let version = reviewed_native_version(
             service,
@@ -660,8 +677,8 @@ fn prepare_native_variant_batch(
         );
         assert!(capture.acquisition_response.observed_at_ms >= cutoff);
         let mut next = configuration.clone();
-        next.strategy.strategy_version_id = scope.strategy_version_id;
-        next.strategy.strategy_spec_hash = scope.strategy_spec_hash;
+        next.strategy.strategy_version_id = scope.strategy_version_id.clone();
+        next.strategy.strategy_spec_hash = scope.strategy_spec_hash.clone();
         next.capability_graph.revision_id =
             plan.content.plan.request.capability_graph_revision.clone();
         next.capability_graph.graph_fingerprint =
@@ -672,6 +689,12 @@ fn prepare_native_variant_batch(
         let pin = binding.source_captures.get_mut("research_source").unwrap();
         pin.capture_id = capture.capture_id;
         pin.receipt_sha256 = capture.receipt_sha256;
+        if index == 0 {
+            held_out_run_id = Some(prepare_native_held_out_source(
+                service, &scope, bindings, &next,
+                prior.event_end_ms, prior.event_end_ms + 6000, asset,
+            ));
+        }
         configurations.push(next);
     }
     // The shared retrospective knowledge cutoff follows both actual acquisitions.
@@ -698,5 +721,8 @@ fn prepare_native_variant_batch(
         .iter()
         .all(|case| case["run"]["status"] == "not_started"));
     write_screen_interface_evidence("typed_policy_research", "variant-batch.json", &created.body);
-    created.body
+    let mut result = created.body;
+    result["heldOutRunId"] = json!(held_out_run_id.unwrap());
+    result["heldOutVersionId"] = ids[0].clone();
+    result
 }

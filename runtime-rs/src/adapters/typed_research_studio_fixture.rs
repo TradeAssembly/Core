@@ -22,9 +22,9 @@ impl PaperInputs {
 
     pub(super) fn install_research(s: &TradeAssemblyService, root: &std::path::Path) -> Self {
         Self {
-            facts: super::install_execution_package(s, root, false),
+            facts: super::install_execution_package_with_health(s, root, false, true),
             sizing: super::install_execution_package_with_modes(s, root, true, false, true),
-            broker: super::install_v2_broker_fixture(s, root, "reject"),
+            broker: super::install_v2_broker_fixture(s, root, "settlement_reject"),
             research: true,
         }
     }

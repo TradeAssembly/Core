@@ -259,6 +259,7 @@ fn exercise_native_typed_order_policy(wire: Option<&typed_research_wire::Setting
         "mode":"paper","accountMode":"paper","idempotencyKey":"wire-paper-prepare",
         "typedExecution":{"scope":scope,"capabilityGraphRevision":paper_plan.content.plan.request.capability_graph_revision,"brokerRequirementRef":"exec_broker",
             "automaticExecution":{"sourceInputs":{"account_data":{},"instrument_metadata":{},"pricing_quote":{}},"maxSubjectsPerOccurrence":1,
+                "accountHealthRefresh":{"schemaVersion":"tradeassembly.automatic_account_health_refresh.v1","refreshIntervalMs":60000},
                 "management":{"cadenceMs":1000,"maxPositionsPerRound":1,
                     "sourceInputs":{"account_data":{},"instrument_metadata":{},"pricing_quote":{}},
                     "reversalEvaluation":{"schemaVersion":"tradeassembly.management_reversal_evaluation.v1",

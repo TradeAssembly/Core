@@ -162,7 +162,7 @@ fn run_external_activation(lose_response: bool, via_mcp: bool, mode: &str, order
         capability_resolver: service.runtime().capability_resolver.clone(),
         clock: service.runtime().clock.clone(),
         leases: service.runtime().leases.clone(),
-        owner: owner.clone(),
+        owner: owner.clone().into(),
     };
     let operations = Arc::new(
         crate::adapters::plugin_operations::LocalPluginOperations::with_external_host(
@@ -1255,7 +1255,7 @@ fn run_scenario(scenario: Scenario) {
         capability_resolver: service.runtime().capability_resolver.clone(),
         clock: service.runtime().clock.clone(),
         leases: service.runtime().leases.clone(),
-        owner: owner.clone(),
+        owner: owner.clone().into(),
     };
     let boundary =
         super::LocalBrokerSubmissionBoundary::new(deps.clone(), Arc::new(warden.authority.clone()));
@@ -1756,7 +1756,7 @@ fn scheduler_original_cycle_real_adapter_restore_never_resubmits() {
             capability_resolver: service.runtime().capability_resolver.clone(),
             clock: service.runtime().clock.clone(),
             leases: service.runtime().leases.clone(),
-            owner: owner.clone(),
+            owner: owner.clone().into(),
         };
         let make_operations = || {
             crate::adapters::plugin_operations::LocalPluginOperations::with_external_host(

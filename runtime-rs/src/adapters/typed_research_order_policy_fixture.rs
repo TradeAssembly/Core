@@ -33,7 +33,7 @@ fn exercise_native_typed_order_policy(wire: Option<&typed_research_wire::Setting
             .bind_owned_object("plugin_instance", instance["instanceRef"].as_str().unwrap())
             .unwrap();
     }
-    *operations.0.lock().unwrap() = Some(
+    let mut native =
         crate::adapters::plugin_operations::LocalPluginOperations::with_external_host(
             service.runtime().storage.clone(),
             service.runtime().plugins.clone(),
@@ -41,8 +41,11 @@ fn exercise_native_typed_order_policy(wire: Option<&typed_research_wire::Setting
             service.runtime().plugin_packages.clone(),
             service.runtime().clock.clone(),
             Arc::new(TracedFixtureSandbox),
-        ),
-    );
+        );
+    if let Some(settings) = wire {
+        native = native.with_broker_boundary(settings.broker_boundary(&service));
+    }
+    *operations.0.lock().unwrap() = Some(native);
     // Establish the genuine credential-generation and account-health receipt
     // through the existing read boundary before opting into automatic refresh.
     refresh_managed_math_account_health(&service, dir.path(), "bootstrap");

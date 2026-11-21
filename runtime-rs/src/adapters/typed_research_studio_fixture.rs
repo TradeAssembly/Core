@@ -132,6 +132,7 @@ pub(super) struct Settings {
     credential: String,
     port: u16,
     pub(super) resume: bool,
+    warden: crate::finance_authority::tests::MockServer,
 }
 impl Settings {
     pub(super) fn from_env() -> Option<Self> {
@@ -155,6 +156,7 @@ impl Settings {
             credential,
             port,
             resume: std::env::var("F2_STUDIO_TYPED_WIRE_RESUME").as_deref() == Ok("1"),
+            warden: crate::finance_authority::tests::spawn_mock_warden(crate::finance_authority::tests::MockBehavior::Allow),
         })
     }
     pub(super) fn owner(&self) -> (String, String) {
@@ -185,6 +187,19 @@ impl Settings {
         });
         TradeAssemblyService::from_runtime(service.db(), runtime)
     }
+    pub(super) fn broker_boundary(&self, service: &TradeAssemblyService) -> Arc<dyn crate::ports::BrokerSubmissionPort> {
+        let runtime = service.runtime();
+        Arc::new(crate::broker_submission::AuthenticatedPaperBrokerSubmissionBoundary::new(
+            crate::broker_submission::AuthenticatedPaperPorts {
+                storage: runtime.storage.clone(), plugins: runtime.plugins.clone(), plugin_packages: runtime.plugin_packages.clone(),
+                credentials: runtime.credentials.clone(), capability_resolver: runtime.capability_resolver.clone(),
+                clock: runtime.clock.clone(), leases: runtime.leases.clone(), identity: runtime.identity.clone(),
+            }, Arc::new(crate::finance_authority::WardenSidecarAuthority::new(
+                &self.warden.base_url, "test-warden-token-with-at-least-32-bytes",
+                crate::finance_authority::REQUIRED_WARDEN_SERVICE_VERSION,
+            ).unwrap()),
+        ))
+    }
     pub(super) fn resume_server(&self) {
         let ready: Value =
             serde_json::from_slice(&fs::read(self.stage.join("core-ready.json")).unwrap()).unwrap();
@@ -199,6 +214,8 @@ impl Settings {
             )
             .unwrap(),
         );
+        let base = self.configure(&TradeAssemblyService::from_runtime(db.to_str().unwrap(), runtime));
+        let mut runtime = (*base.runtime()).clone();
         // Reopen the same installed synthetic packages through the same native
         // fixture host. This is deliberately not production sandbox evidence.
         runtime.plugin_operations = Arc::new(
@@ -206,7 +223,7 @@ impl Settings {
                 runtime.storage.clone(), runtime.plugins.clone(), runtime.credentials.clone(),
                 runtime.plugin_packages.clone(), runtime.clock.clone(),
                 Arc::new(super::TracedFixtureSandbox),
-            ),
+            ).with_broker_boundary(self.broker_boundary(&base)),
         );
         let service = self.configure(&TradeAssemblyService::from_runtime(
             db.to_str().unwrap(),

@@ -175,45 +175,52 @@ pub fn replay(service: &TradeAssemblyService, run_id: &str) -> ServiceResponse {
     }
 }
 
-pub fn create(service: &TradeAssemblyService, body: Value) -> ServiceResponse {
+pub(super) fn prepare_configuration(
+    service: &TradeAssemblyService,
+    body: &Value,
+) -> Result<BacktestConfiguration, ServiceResponse> {
     let mut configuration: BacktestConfiguration = match body.get("configuration") {
         Some(configuration) => match serde_json::from_value(configuration.clone()) {
             Ok(configuration) => configuration,
-            Err(_) => return ServiceResponse::bad_request("backtest_config_invalid"),
+            Err(_) => return Err(ServiceResponse::bad_request("backtest_config_invalid")),
         },
-        None => match compatibility_configuration(service, &body) {
+        None => match compatibility_configuration(service, body) {
             Ok(configuration) => configuration,
-            Err(code) => return ServiceResponse::bad_request(&code),
+            Err(code) => return Err(ServiceResponse::bad_request(&code)),
         },
     };
-    if let Err(code) = resolve_capability_graph(service, &body, &mut configuration) {
-        return ServiceResponse::bad_request(&code);
+    if let Err(code) = resolve_capability_graph(service, body, &mut configuration) {
+        return Err(ServiceResponse::bad_request(&code));
     }
     if let Err(response) = service.require_object("strategy", &configuration.strategy.strategy_id) {
-        return response;
+        return Err(response);
     }
     if let Err(response) =
         service.require_object("dataset_snapshot", &configuration.dataset.dataset_id)
     {
-        return response;
+        return Err(response);
     }
     let validation = configuration.validate();
     if !validation.ready {
-        return ServiceResponse::bad_request_with_details(
+        return Err(ServiceResponse::bad_request_with_details(
             "backtest_config_invalid",
             json!({"diagnostics": validation.diagnostics}),
-        );
+        ));
     }
     if !strategy_version_matches(service, &configuration) {
-        return ServiceResponse::bad_request("backtest_strategy_version_required");
+        return Err(ServiceResponse::bad_request(
+            "backtest_strategy_version_required",
+        ));
     }
     let Some(strategy_version) = exact_strategy_version_for_configuration(service, &configuration)
     else {
-        return ServiceResponse::bad_request("backtest_strategy_version_required");
+        return Err(ServiceResponse::bad_request(
+            "backtest_strategy_version_required",
+        ));
     };
     if configuration.typed_evaluation.is_some() {
         if let Err(code) = super::typed_backtest::validate_configuration(service, &configuration) {
-            return ServiceResponse::bad_request(&code);
+            return Err(ServiceResponse::bad_request(&code));
         }
     } else if strategy_version
         .get("spec")
@@ -221,7 +228,9 @@ pub fn create(service: &TradeAssemblyService, body: Value) -> ServiceResponse {
         .and_then(|spec| ResearchProgram::compile_json(spec).map_err(|_| ()))
         .is_err()
     {
-        return ServiceResponse::bad_request("backtest_strategy_semantics_unsupported");
+        return Err(ServiceResponse::bad_request(
+            "backtest_strategy_semantics_unsupported",
+        ));
     }
     let snapshot = match service
         .runtime()
@@ -234,20 +243,35 @@ pub fn create(service: &TradeAssemblyService, body: Value) -> ServiceResponse {
         {
             snapshot
         }
-        _ => return ServiceResponse::bad_request("backtest_dataset_integrity_failed"),
+        _ => {
+            return Err(ServiceResponse::bad_request(
+                "backtest_dataset_integrity_failed",
+            ))
+        }
     };
     if snapshot.snapshot_ref != configuration.dataset.snapshot_ref
         || snapshot.content_hash != configuration.dataset.content_hash
     {
-        return ServiceResponse::bad_request("backtest_dataset_integrity_failed");
+        return Err(ServiceResponse::bad_request(
+            "backtest_dataset_integrity_failed",
+        ));
     }
     if configuration.typed_evaluation.is_some() {
         if let Err(code) =
             super::typed_backtest::validate_dataset(service, &configuration, &snapshot)
         {
-            return ServiceResponse::bad_request(&code);
+            return Err(ServiceResponse::bad_request(&code));
         }
     }
+    Ok(configuration)
+}
+
+pub fn create(service: &TradeAssemblyService, body: Value) -> ServiceResponse {
+    let configuration = match prepare_configuration(service, &body) {
+        Ok(configuration) => configuration,
+        Err(response) => return response,
+    };
+    let validation = configuration.validate();
     let idempotency_key = match body
         .get("idempotencyKey")
         .or_else(|| body.get("idempotency_key"))

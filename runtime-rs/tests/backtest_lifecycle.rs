@@ -745,3 +745,172 @@ fn expired_executor_without_result_does_not_retry_or_release_a_newer_fence() {
         .unwrap()
         .is_none());
 }
+
+fn batch_request(service: &TradeAssemblyService, key: &str) -> Value {
+    let first = prepare(service, &format!("{key}-fixture"));
+    let mut version = service
+        .runtime()
+        .storage
+        .get_json("strategy_versions", "strategy-1:1")
+        .unwrap()
+        .unwrap();
+    version["id"] = json!("version-2");
+    version["spec"]["stages"]["evaluate"]["substeps"][0]["config"]["tradeassembly.expression"] =
+        json!("bar.close > 100000000");
+    version["specHash"] = json!(canonical_hash(&version["spec"], "hash").unwrap());
+    service
+        .runtime()
+        .storage
+        .put_json(
+            "strategy_versions",
+            "strategy-1:2",
+            version.clone(),
+            &context(&format!("{key}-version")),
+        )
+        .unwrap();
+    let mut second = first.clone();
+    second["configuration"]["strategy"]["strategyVersionId"] = json!("version-2");
+    second["configuration"]["strategy"]["strategySpecHash"] = version["specHash"].clone();
+    json!({"requests":[first,second],"idempotencyKey":key})
+}
+
+#[test]
+fn variant_batch_reuses_children_and_recovers_after_restart() {
+    let (_file, path) = service_path();
+    let service = TradeAssemblyService::test_local(&path);
+    let request = batch_request(&service, "variant-batch-restart");
+    let created = service.handle_http("POST", "/backtest-batches", request.clone());
+    assert_eq!(created.status, 200, "{}", created.body);
+    assert_eq!(created.body["state"], "queued");
+    assert!(service.runtime().backtests.list_runs().unwrap().is_empty());
+    let id = created.body["batchId"].as_str().unwrap();
+    let advance = format!("/backtest-batches/{id}/process");
+    let first = service.handle_http("POST", &advance, json!({}));
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(service.runtime().backtests.list_runs().unwrap().len(), 1);
+    let restored = TradeAssemblyService::test_local(&path);
+    let duplicate = restored.handle_http("POST", "/backtest-batches", request.clone());
+    assert_eq!(duplicate.status, 200, "{}", duplicate.body);
+    assert_eq!(duplicate.body["batchId"], created.body["batchId"]);
+    let mut state = duplicate;
+    for _ in 0..6 {
+        state = restored.handle_http("POST", &advance, json!({}));
+        assert_eq!(state.status, 200, "{}", state.body);
+        if state.body["state"] == "completed" {
+            break;
+        }
+    }
+    assert_eq!(state.body["state"], "completed", "{}", state.body);
+    assert_eq!(restored.runtime().backtests.list_runs().unwrap().len(), 2);
+    let repeated = restored.handle_http("POST", &advance, json!({}));
+    assert_eq!(repeated.body, state.body);
+    assert_eq!(restored.runtime().backtests.list_runs().unwrap().len(), 2);
+    let listed = restored.handle_http(
+        "GET",
+        "/backtest-batches",
+        json!({"strategyId":"strategy-1"}),
+    );
+    assert_eq!(listed.body["batches"].as_array().unwrap().len(), 1);
+    // Same idempotency key cannot silently replace the reviewed configuration.
+    let mut changed = request;
+    for case in changed["requests"].as_array_mut().unwrap() {
+        case["configuration"]["costs"]["slippageBps"] = json!(1);
+    }
+    assert_eq!(
+        restored
+            .handle_http("POST", "/backtest-batches", changed)
+            .status,
+        409
+    );
+}
+
+#[test]
+fn variant_batch_refuses_confounded_or_duplicate_variants_before_child_admission() {
+    let (_file, path) = service_path();
+    let service = TradeAssemblyService::test_local(&path);
+    let request = batch_request(&service, "variant-batch-invalid");
+    let mut changed = request.clone();
+    changed["requests"][1]["configuration"]["costs"]["slippageBps"] = json!(1);
+    let denied = service.handle_http("POST", "/backtest-batches", changed);
+    assert_eq!(
+        denied.body["error"]["code"], "backtest_batch_inputs_differ",
+        "{}",
+        denied.body
+    );
+    let mut duplicate = request;
+    duplicate["requests"][1] = duplicate["requests"][0].clone();
+    let denied = service.handle_http("POST", "/backtest-batches", duplicate);
+    assert_eq!(
+        denied.body["error"]["code"], "backtest_batch_duplicate_variant",
+        "{}",
+        denied.body
+    );
+    assert!(service.runtime().backtests.list_runs().unwrap().is_empty());
+    assert!(service
+        .runtime()
+        .storage
+        .list_json("backtest_batches_v1")
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn variant_batch_keeps_owner_authority_on_create_read_and_process() {
+    use tradeassembly_runtime::ports::{ObjectOwner, ObjectScope};
+    let (_file, path) = service_path();
+    let base = TradeAssemblyService::test_local(&path);
+    let request = batch_request(&base, "variant-batch-owner");
+    let owner = ObjectOwner {
+        issuer: "https://batch.example".into(),
+        subject: "alice".into(),
+        tenant_ref: "personal:https://batch.example:alice".into(),
+    };
+    for (kind, id) in [
+        ("strategy", "strategy-1"),
+        (
+            "dataset_snapshot",
+            request["requests"][0]["configuration"]["dataset"]["datasetId"]
+                .as_str()
+                .unwrap(),
+        ),
+    ] {
+        base.runtime()
+            .object_authorization
+            .bind(
+                &ObjectScope {
+                    object_type: kind.into(),
+                    object_id: id.into(),
+                    owner: owner.clone(),
+                    parent_type: None,
+                    parent_id: None,
+                },
+                &context(&format!("batch-owner-{kind}")),
+            )
+            .unwrap();
+    }
+    let alice = base.for_authenticated_invocation("https://batch.example", "alice", None, None);
+    let bob = base.for_authenticated_invocation("https://batch.example", "bob", None, None);
+    assert!(
+        bob.handle_http("POST", "/backtest-batches", request.clone())
+            .status
+            >= 400
+    );
+    let created = alice.handle_http("POST", "/backtest-batches", request);
+    assert_eq!(created.status, 200, "{}", created.body);
+    let id = created.body["batchId"].as_str().unwrap();
+    assert!(
+        bob.handle_http("GET", &format!("/backtest-batches/{id}"), json!({}))
+            .status
+            >= 400
+    );
+    assert!(
+        bob.handle_http(
+            "POST",
+            &format!("/backtest-batches/{id}/process"),
+            json!({})
+        )
+        .status
+            >= 400
+    );
+    assert!(base.runtime().backtests.list_runs().unwrap().is_empty());
+}

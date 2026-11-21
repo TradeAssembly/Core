@@ -15,6 +15,7 @@ mod agent_deployment;
 mod agent_orders;
 mod attribution_journal;
 mod backtest;
+mod backtest_batches;
 pub mod backtest_lifecycle;
 pub(crate) mod backtest_recomputations;
 mod broker_onboarding;
@@ -2027,6 +2028,20 @@ impl TradeAssemblyService {
                 ServiceResponse::bad_request_with_details(
                     "plugin_route_not_implemented",
                     json!({"path": path, "workspacePrimitive": "plugins"}),
+                )
+            }
+            ("POST", "/backtest-batches") => backtest_batches::create(self, body),
+            ("GET", "/backtest-batches") => backtest_batches::list(self, &body),
+            ("GET", path) if path.starts_with("/backtest-batches/") => {
+                backtest_batches::get(self, path.trim_start_matches("/backtest-batches/"))
+            }
+            ("POST", path)
+                if path.starts_with("/backtest-batches/") && path.ends_with("/process") =>
+            {
+                backtest_batches::process(
+                    self,
+                    path.trim_start_matches("/backtest-batches/")
+                        .trim_end_matches("/process"),
                 )
             }
             ("POST", "/strategies/{strategy_id}/backtests") | ("POST", "/backtests") => {

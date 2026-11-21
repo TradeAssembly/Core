@@ -1,6 +1,7 @@
 // Copyright (c) 2026 OptionLab LLC. All rights reserved.
 
 pub mod credentials;
+pub mod execution_capacity;
 pub mod journal;
 pub mod operations;
 mod schedule_observation;
@@ -184,7 +185,15 @@ pub fn runtime_from_config_with_authority(
         )?,
     );
     Ok(ServiceRuntime {
-        execution_capacity: None,
+        execution_capacity: config
+            .execution_capacity
+            .as_ref()
+            .map(|policy| {
+                execution_capacity::HostExecutionCapacity::new(policy).map(|adapter| {
+                    Arc::new(adapter) as Arc<dyn crate::ports::ExecutionCapacityPort>
+                })
+            })
+            .transpose()?,
         storage: Arc::clone(&storage),
         object_authorization: Arc::new(
             crate::adapters::object_authorization::StorageObjectAuthorization::new(Arc::clone(

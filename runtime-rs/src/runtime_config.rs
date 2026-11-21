@@ -45,6 +45,7 @@ impl RuntimeProfile {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RuntimeConfigLayer {
+    pub execution_capacity: Option<crate::adapters::local::execution_capacity::HostCapacityConfig>,
     pub profile: Option<String>,
     pub database_path: Option<String>,
     pub artifact_root: Option<String>,
@@ -127,6 +128,12 @@ impl RuntimeConfigLayer {
                     })
                 })
                 .transpose()?,
+            execution_capacity: value("TRADEASSEMBLY_EXECUTION_CAPACITY_POLICY")
+                .map(|raw| {
+                    serde_json::from_str(&raw)
+                        .map_err(|_| "execution_capacity_config_invalid".to_string())
+                })
+                .transpose()?,
             studio_core_token_ref: value("TRADEASSEMBLY_STUDIO_CORE_TOKEN_REF"),
             studio_base_url: value("TRADEASSEMBLY_STUDIO_BASE_URL"),
             legal_receipt_root: value("TRADEASSEMBLY_LEGAL_RECEIPT_ROOT"),
@@ -172,6 +179,7 @@ impl RuntimeConfigLayer {
         replace!(oidc_session_store);
         replace!(oidc_session_key_path);
         replace!(oidc_callback_timeout_seconds);
+        replace!(execution_capacity);
         replace!(studio_core_token_ref);
         replace!(studio_base_url);
         replace!(legal_receipt_root);
@@ -193,6 +201,7 @@ impl RuntimeConfigLayer {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeConfig {
+    pub execution_capacity: Option<crate::adapters::local::execution_capacity::HostCapacityConfig>,
     pub profile: RuntimeProfile,
     pub preset: Option<String>,
     pub database_path: Option<String>,
@@ -262,6 +271,7 @@ impl RuntimeConfig {
             oidc_session_store: "file".to_string(),
             oidc_session_key_path: ".tradeassembly/auth/cli-session.key".to_string(),
             oidc_callback_timeout_seconds: 600,
+            execution_capacity: None,
             studio_core_token_ref: None,
             studio_base_url: None,
             legal_receipt_root: ".tradeassembly/legal/receipts".to_string(),
@@ -337,6 +347,7 @@ impl RuntimeConfig {
                 oidc_session_store: "file".to_string(),
                 oidc_session_key_path: ".tradeassembly/auth/cli-session.key".to_string(),
                 oidc_callback_timeout_seconds: 600,
+                execution_capacity: None,
                 studio_core_token_ref: None,
                 studio_base_url: None,
                 legal_receipt_root: ".tradeassembly/legal/receipts".to_string(),
@@ -398,6 +409,7 @@ impl RuntimeConfig {
             oidc_callback_timeout_seconds: merged
                 .oidc_callback_timeout_seconds
                 .unwrap_or(defaults.oidc_callback_timeout_seconds),
+            execution_capacity: merged.execution_capacity,
             studio_core_token_ref: merged.studio_core_token_ref,
             studio_base_url: merged.studio_base_url,
             legal_receipt_root: merged
@@ -580,6 +592,9 @@ impl RuntimeConfig {
         {
             validate_secret_ref(reference)?;
         }
+        if self.execution_capacity.is_some() && self.profile != RuntimeProfile::Local {
+            return Err("execution_capacity_requires_local_host".into());
+        }
         match self.profile {
             RuntimeProfile::Local => {
                 require(&self.database_path, "local database path")?;
@@ -638,6 +653,7 @@ impl RuntimeConfig {
             "oidcSessionStore": self.oidc_session_store,
             "oidcCliCallbackTimeoutSeconds": self.oidc_callback_timeout_seconds,
             "studioCoreTokenRefConfigured": self.studio_core_token_ref.is_some(),
+            "executionCapacityConfigured": self.execution_capacity.is_some(),
             "legalReceiptRoot": self.legal_receipt_root,
             "legalTrustedKeysPath": self.legal_trusted_keys_path,
             "legalPolicyPath": self.legal_policy_path,

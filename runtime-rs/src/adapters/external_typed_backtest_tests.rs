@@ -510,13 +510,27 @@ fn typed_research_fill_series(
     end: i64,
     asset: TypedResearchAsset,
 ) -> crate::historical_data::DatasetSnapshot {
+    typed_research_fill_series_with_prices(
+        s, scope, plan, start, end, asset, [100., 110., 90., 95., 95., 96.],
+    )
+}
+
+fn typed_research_fill_series_with_prices(
+    s: &crate::service::TradeAssemblyService,
+    scope: &data_plans::PlanScope,
+    plan: &data_plans::StoredDataPlan,
+    start: i64,
+    end: i64,
+    asset: TypedResearchAsset,
+    prices: [f64; 6],
+) -> crate::historical_data::DatasetSnapshot {
     use crate::historical_data::*;
     let stamp = |time| {
         chrono::DateTime::from_timestamp_millis(time)
             .unwrap()
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
     };
-    let observations = [100., 110., 90., 95., 95., 96.]
+    let observations = prices
         .into_iter()
         .enumerate()
         .map(|(index, price)| HistoricalObservation {
@@ -567,7 +581,7 @@ fn typed_research_fill_series(
             .unwrap(),
         capability_graph_revision_id: plan.content.plan.request.capability_graph_revision.clone(),
         capability_graph_fingerprint: plan.content.plan.capability_graph_fingerprint.clone(),
-        source_request_hash: canonical_sha256(&json!({"start":start,"end":end,"fixture":true}))
+        source_request_hash: canonical_sha256(&json!({"start":start,"end":end,"prices":prices,"fixture":true}))
             .unwrap(),
         upstream_refs: BTreeMap::new(),
     };

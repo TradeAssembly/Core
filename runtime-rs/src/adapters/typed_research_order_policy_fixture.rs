@@ -463,7 +463,11 @@ fn prepare_native_held_out_source(
 ) -> String {
     let (plan, capture) =
         typed_research_capture_plan(service, scope, bindings, "backtest", start, end, asset);
-    let snapshot = typed_research_fill_series(service, scope, &plan, start, end, asset);
+    // Preserve the selected strategy and execution assumptions. Only the later
+    // market period worsens; the owning backtest must derive the loss itself.
+    let snapshot = typed_research_fill_series_with_prices(
+        service, scope, &plan, start, end, asset, [100., 110., 90., 80., 70., 60.],
+    );
     let source = typed_research_configuration(service, scope, &plan, &capture, &snapshot, asset);
     let mut config = configuration.clone();
     config.dataset = source.dataset;
@@ -560,6 +564,12 @@ fn qualify_native_held_out(
         Some(1),
         "{}",
         report.body
+    );
+    let window = &output["result"]["windows"][0];
+    assert!(
+        window["outOfSampleReturnRatio"]["value"].as_f64().unwrap()
+            < window["inSampleReturnRatio"]["value"].as_f64().unwrap(),
+        "the retained held-out market must perform worse: {window}"
     );
     let held = service
         .runtime()

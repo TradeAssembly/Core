@@ -54,7 +54,7 @@ fn native_typed_order_policy_retains_calculations_across_restart_and_recompute()
         .runtime()
         .storage
         .get_json(
-            crate::service::capability_graph::REVISIONS_NS,
+            "capability_graph_revisions",
             &config.capability_graph.revision_id,
         )
         .unwrap()

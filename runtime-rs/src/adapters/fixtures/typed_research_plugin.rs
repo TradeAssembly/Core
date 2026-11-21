@@ -28,7 +28,17 @@ fn main() {
     assert!(request["ephemeralCredentialGrant"].is_null());
     let payload = &request["payload"]["payload"];
     let operation = request["metadata"]["operationId"].as_str().unwrap();
-    let (result, schema) = if operation == "research_acquire" {
+    let (result, schema) = if operation == "research_calendar" {
+        let observed = now();
+        let date = payload["sessionDate"].as_str().unwrap();
+        assert_eq!(date.len(), 10);
+        (json!({"schemaVersion":"tradeassembly.session_calendar.v1",
+            "calendarRef":"fixture.research","timeZone":"Etc/UTC","sessionScope":"fixture_primary",
+            "revision":"fixture.research.v1","rangeStart":date,"rangeEnd":date,"knownAtMs":observed,
+            "days":[{"sessionDate":date,"session":{"status":"open","openAtMs":observed-1000,
+                "closeAtMs":observed+3600000,"earlyClose":false}}]}),
+            tradeassembly_plugin_sdk::session_calendar::SESSION_CALENDAR_SCHEMA)
+    } else if operation == "research_acquire" {
         let feed = payload["feed"].as_str().unwrap();
         assert!(matches!(
             feed,

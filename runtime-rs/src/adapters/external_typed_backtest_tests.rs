@@ -136,6 +136,8 @@ fn install_typed_research_package(
         .unwrap();
     let mut operations = Vec::new();
     for (id, cap, pure, schemas) in [
+        ("research_calendar", "test.typed_research.calendar@1", false,
+            vec![tradeassembly_plugin_sdk::session_calendar::SESSION_CALENDAR_SCHEMA]),
         (
             "research_acquire",
             "test.typed_research.acquire@1",
@@ -196,6 +198,7 @@ fn install_typed_research_package(
         ("schema://test/series@1", series),
         ("schema://fixture-typed-research/state@1", state_schema),
         (EVALUATION_RESPONSE_SCHEMA, json!({"type":"object"})),
+        (tradeassembly_plugin_sdk::session_calendar::SESSION_CALENDAR_SCHEMA, json!({"type":"object"})),
         (
             "schema://fixture-typed-research/acquisition@1",
             json!({"type":"object"}),
@@ -207,6 +210,7 @@ fn install_typed_research_package(
         if matches!(
             name,
             EVALUATION_RESPONSE_SCHEMA | "schema://fixture-typed-research/acquisition@1"
+                | tradeassembly_plugin_sdk::session_calendar::SESSION_CALENDAR_SCHEMA
         ) {
             descriptor["package"]["responseSchemas"]
                 .as_array_mut()
@@ -373,7 +377,35 @@ fn typed_research_scope(
         bindings[node] = json!({"pluginInstanceRef":p.plugin_ref,"pluginRef":p.plugin_ref,"operationId":operation});
         s.runtime().storage.put_json("entitlement_grants",capability,json!({"grantId":capability,"profile":"local_full","source":"test","capability":capability,"effect":"allow","state":"active","scope":"global","sourceType":"test","sourceRef":null,"precedence":10,"limits":{},"issuedAt":null,"expiresAt":null,"revokedAt":null,"reason":null}),&ctx("typed-research-entitlement")).unwrap();
     }
-    if let Some(paper) = paper { paper.bind(s, &mut spec, &mut bindings); }
+    if let Some(paper) = paper {
+        paper.bind(s, &mut spec, &mut bindings);
+        let calendar = json!({"capability_requirement_ref":"research_calendar",
+            "calendar_ref":"fixture.research","timezone":"Etc/UTC",
+            "session_scope":"fixture_primary","max_age_ms":3600000});
+        spec["stages"]["market_clock"]["policy"]["session_triggers"] = json!([{
+            "version":"tradeassembly.session_trigger.v1","trigger_id":"research_paper",
+            "calendar":calendar,"anchor":"open","offset_ms":0,
+            "missed_run":{"policy":"catch_up","max_lateness_ms":3600000},
+            "retry":{"max_attempts":3,"backoff_ms":1000},
+            "execution_window":{"calendar":calendar,"open_offset_ms":0,"close_offset_ms":0},
+            "selections":[{"signal_requirement_ref":"signal_primary","selector_ref":"primary_symbol"}]}]);
+        let mut req = spec["capability_requirements"]["required"][0].clone();
+        req["requirement_id"] = json!("research_calendar");
+        req["capability"] = json!("test.typed_research.calendar@1");
+        req["required_for"] = json!(["paper"]);
+        req["stage_refs"] = json!(["market_clock"]);
+        req["substep_refs"] = json!([]);
+        req["dependency_refs"] = json!([]);
+        req["constraints"] = json!({"schema_refs":[tradeassembly_plugin_sdk::session_calendar::SESSION_CALENDAR_SCHEMA],
+            "data_shapes":[],"fields":[],"input_paths":[],"operations":[],"deterministic":false,"replayable":false});
+        spec["capability_requirements"]["required"].as_array_mut().unwrap().push(req);
+        bindings["research_calendar"] = json!({"pluginInstanceRef":p.plugin_ref,"pluginRef":p.plugin_ref,"operationId":"research_calendar"});
+        s.runtime().storage.put_json("entitlement_grants","test.typed_research.calendar@1",
+            json!({"grantId":"test.typed_research.calendar@1","profile":"local_full","source":"test",
+                "capability":"test.typed_research.calendar@1","effect":"allow","state":"active","scope":"global",
+                "sourceType":"test","sourceRef":null,"precedence":10,"limits":{},"issuedAt":null,"expiresAt":null,"revokedAt":null,"reason":null}),
+            &ctx("research-calendar-grant")).unwrap();
+    }
     let created=s.handle_http("POST","/product/strategies/create",json!({"id":spec["strategy_id"],"name":"Synthetic typed research","spec":spec,"idempotencyKey":"typed-research-create"}));
     assert_eq!(created.status, 201, "{}", created.body);
     let strategy = created.body["body"]["strategy"]["id"].as_str().unwrap();

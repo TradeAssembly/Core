@@ -234,12 +234,13 @@ fn exercise_native_typed_order_policy(wire: Option<&typed_research_wire::Setting
     assert_eq!(report.status, 200, "{}", report.body);
     let consumers =
         typed_research_consumers(&restored, &scope, &snapshot, id, &report.body["report"]);
-    let (paper_plan, _) =
+    let (paper_plan, paper_capture) =
         typed_research_capture_plan(&restored, &scope, &bindings, "paper", start, end, asset);
     let prepared = restored.handle_http("POST", "/product/strategy-execution-configs/save", json!({
         "strategyId":scope.strategy_id,"versionId":scope.strategy_version_id,
         "mode":"paper","accountMode":"paper","idempotencyKey":"wire-paper-prepare",
-        "typedExecution":{"scope":scope,"capabilityGraphRevision":paper_plan.content.plan.request.capability_graph_revision,"brokerRequirementRef":"exec_broker"}
+        "typedExecution":{"scope":scope,"capabilityGraphRevision":paper_plan.content.plan.request.capability_graph_revision,"brokerRequirementRef":"exec_broker",
+            "automaticExecution":{"sourceInputs":{"account_data":{},"instrument_metadata":{},"pricing_quote":{}},"maxSubjectsPerOccurrence":1}}
     }));
     assert_eq!(prepared.status, 200, "{}", prepared.body);
     assert!(
@@ -253,12 +254,37 @@ fn exercise_native_typed_order_policy(wire: Option<&typed_research_wire::Setting
         .list_json("execution_order_plan_submissions_v2")
         .unwrap()
         .is_empty());
+    let now = restored.runtime().clock.now_ms();
+    let date = chrono::DateTime::from_timestamp_millis(now).unwrap().date_naive().to_string();
+    let revision = &paper_plan.content.plan.request.capability_graph_revision;
+    let calendar = crate::service::data_collections::acquire(&restored,
+        crate::service::data_collections::CollectionCommand {
+            scope:scope.clone(), capability_graph_revision:revision.clone(),
+            acquisition_node:"research_calendar".into(), mode:"paper".into(),
+            response_schema_ref:tradeassembly_plugin_sdk::session_calendar::SESSION_CALENDAR_SCHEMA.into(),
+            input:json!({"sessionDate":date}),
+        }, &ctx("research-paper-calendar")).unwrap();
+    let schedule = restored.handle_http("POST", "/product/strategies/session-schedules/prepare",
+        json!({"schedule":crate::service::session_schedules::ScheduleCommand {
+            scope:scope.clone(), capability_graph_revision:revision.clone(),mode:"paper".into(),
+            trigger_ref:"research_paper".into(), session_date:date,
+            calendar_collection_id:calendar.collection_id.clone(),
+            execution_calendar_collection_id:calendar.collection_id,
+            knowledge_cutoff_ms:restored.runtime().clock.now_ms(),
+        }, "idempotencyKey":"research-paper-schedule"}));
+    assert_eq!(schedule.status, 200, "{}", schedule.body);
+    let dispatch = json!({"occurrenceId":schedule.body["schedule"]["occurrence"]["occurrenceId"],
+        "scope":scope,"capabilityGraphRevision":revision,"mode":"paper",
+        "subjects":{"kind":"explicit","instruments":[asset.instrument()]},
+        "eventStartMs":start,"eventEndMs":end,"intervalMs":1000,"maxFramesPerStep":2,
+        "sourceCapturesBySubject":{(asset.instrument()):{"research_source":paper_capture.capture_id}}});
+    assert!(dispatch["occurrenceId"].as_str().is_some(), "{}", schedule.body);
     write_screen_interface_evidence(
         "typed_policy_research",
         "canonical-native-policy.json",
         &json!({
             "configuration":config,"result":result,"report":report.body,"recomputation":state,
-            "consumers":consumers,"paperPreparation":prepared.body,
+            "consumers":consumers,"paperPreparation":prepared.body,"paperSchedule":schedule.body,"dispatchTemplate":dispatch,
             "qualification":"native synthetic publisher, modeled historical ledger, published managed reversal policy; service recreation and exact result recomputation; no actual broker calls or installed-product qualification"
         }),
     );
@@ -266,6 +292,6 @@ fn exercise_native_typed_order_policy(wire: Option<&typed_research_wire::Setting
         let root = dir.keep();
         settings.serve(&restored, json!({"dbPath":restored.db(),"fixtureRoot":root,
             "strategyId":scope.strategy_id,"runId":id,"secondRunId":consumers["secondBacktest"]["runId"],
-            "paperConfigId":prepared.body["body"]["configId"]}));
+            "paperConfigId":prepared.body["body"]["configId"],"dispatchTemplate":dispatch}));
     }
 }

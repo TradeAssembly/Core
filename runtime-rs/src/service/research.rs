@@ -427,7 +427,7 @@ pub(super) fn paper_selection(
     {
         return Err("research_revision_mismatch".into());
     }
-    Ok(json!({
+    let mut selection = json!({
         "schemaVersion": "tradeassembly.research-paper-selection.v1",
         "strategySpecVersion": version["spec"]["spec_version"],
         "datasetInstruments": run_manifest.content.configuration.dataset.instruments,
@@ -436,7 +436,14 @@ pub(super) fn paper_selection(
         "comparisonId": comparison_id, "sourceRunId": source_run_id,
         "manifestHash": manifest.manifest_hash, "artifactHash": artifact.artifact_hash,
         "source": source,
-    }))
+    });
+    if run_manifest.content.configuration.typed_evaluation.as_ref()
+        .and_then(|binding| binding.calendar_evidence.as_ref())
+        .is_some_and(|calendar| calendar.acknowledge_each_bar_instead_of_session_triggers)
+    {
+        selection["researchSchedulingAssumption"] = json!("each_completed_bar_not_session_triggers");
+    }
+    Ok(selection)
 }
 
 fn visible_stored(

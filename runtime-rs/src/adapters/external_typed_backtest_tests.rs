@@ -1061,6 +1061,12 @@ fn typed_research_consumers(
     assert_eq!(selection["sourceRunId"], primary_id);
     assert_eq!(selection["manifestHash"], comparison.body["manifest"]["manifestHash"]);
     assert_eq!(selection["artifactHash"], comparison.body["artifact"]["artifactHash"]);
+    let scheduled_assumption = config.typed_evaluation.as_ref()
+        .and_then(|binding| binding.calendar_evidence.as_ref())
+        .is_some_and(|calendar| calendar.acknowledge_each_bar_instead_of_session_triggers);
+    assert_eq!(selection["researchSchedulingAssumption"], if scheduled_assumption {
+        json!("each_completed_bar_not_session_triggers")
+    } else { Value::Null });
     assert_eq!(paper_preparation.body["body"]["executionAuthorityGranted"], false);
     let artifact = &comparison.body["artifact"]["artifact"];
     assert_eq!(artifact["blocked"], false, "{artifact}");

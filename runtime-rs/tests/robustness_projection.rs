@@ -17,6 +17,9 @@ mod backtest_contracts {
 mod backtest_report {
     pub use tradeassembly_runtime::backtest_report::*;
 }
+mod data_strategy {
+    pub use tradeassembly_runtime::data_strategy::*;
+}
 mod domain {
     pub use tradeassembly_runtime::domain::*;
 }
@@ -346,4 +349,43 @@ fn typed_held_out_periods_use_evaluated_bounds_and_keep_execution_assumptions() 
     );
     held_out.typed_evaluation.as_mut().unwrap().quantity_micros += 1;
     assert!(projection::verify_walk_forward_pair(&training, &held_out).is_err());
+}
+
+#[test]
+fn typed_parameter_projection_uses_executed_literals_not_unrelated_defaults() {
+    use std::collections::BTreeMap;
+    let mut version = json!({"spec":{"variables":{"unused":{"default":999}},"stages":{"evaluate":{
+        "enabled":true,"substeps":[{"config":{"tradeassembly.data_strategy":{
+            "version":1,"nodes":[],"bindings":[],"tradeInstruments":[],
+            "entry":{"kind":"compare","left":{"kind":"number","value":2.0},"op":"greater","right":{"kind":"number","value":0.0}},
+            "exit":{"kind":"is_true","value":{"kind":"boolean","value":false}}
+        }}}]
+    }}}});
+    let values = projection::numeric_parameters(&version, &BTreeMap::new(), true).unwrap();
+    assert_eq!(
+        values,
+        BTreeMap::from([
+            ("typed.entry.left".into(), 2.0),
+            ("typed.entry.right".into(), 0.0)
+        ])
+    );
+    version["spec"]["stages"]["evaluate"]["substeps"][0]["config"]["tradeassembly.data_strategy"]
+        ["entry"]["right"]["value"] = json!(4.0);
+    assert_eq!(
+        projection::numeric_parameters(&version, &BTreeMap::new(), true).unwrap()
+            ["typed.entry.right"],
+        4.0
+    );
+    assert!(projection::numeric_parameters(
+        &version,
+        &BTreeMap::from([("unused".into(), json!(3))]),
+        true
+    )
+    .is_err());
+    assert_eq!(
+        projection::numeric_parameters(&version, &BTreeMap::new(), false).unwrap()["unused"],
+        999.0
+    );
+    version["spec"]["stages"]["evaluate"]["enabled"] = json!(false);
+    assert!(projection::numeric_parameters(&version, &BTreeMap::new(), true).is_err());
 }

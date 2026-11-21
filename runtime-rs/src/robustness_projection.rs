@@ -4,6 +4,7 @@ use crate::backtest_contracts::{
     canonical_hash, BacktestConfiguration, BacktestResult, BacktestRunManifest,
 };
 use crate::backtest_report::BacktestReport;
+use crate::data_strategy::{DataStrategy, Operand, Rule};
 use crate::domain::BacktestRunState;
 use crate::historical_data::{DatasetSnapshot, HistoricalObservationData};
 use crate::robustness_contracts::{
@@ -439,13 +440,19 @@ fn compile_study(
             for case in &mut input.cases {
                 let source = required_source(&catalog, &case.source_run_id)?;
                 let source_artifacts = required_artifacts(&artifact_catalog, &case.source_run_id)?;
-                case.parameters = numeric_overrides(
+                case.parameters = numeric_parameters(
                     &source_artifacts.strategy_version,
                     &source_artifacts
                         .manifest
                         .content
                         .configuration
                         .variable_overrides,
+                    source_artifacts
+                        .manifest
+                        .content
+                        .configuration
+                        .typed_evaluation
+                        .is_some(),
                 )?;
                 case.trade_returns = source_returns(source);
                 case.evidence_refs = source.bindings.evidence_refs.clone();
@@ -479,13 +486,19 @@ fn compile_study(
                 )?;
                 window.in_sample_returns = source_returns(in_sample);
                 window.out_of_sample_returns = source_returns(out_of_sample);
-                window.selected_parameters = numeric_overrides(
+                window.selected_parameters = numeric_parameters(
                     &in_artifacts.strategy_version,
                     &in_artifacts
                         .manifest
                         .content
                         .configuration
                         .variable_overrides,
+                    in_artifacts
+                        .manifest
+                        .content
+                        .configuration
+                        .typed_evaluation
+                        .is_some(),
                 )?;
                 window.evidence_refs = merged_refs(&[
                     &in_sample.bindings.evidence_refs,
@@ -589,10 +602,38 @@ fn source_returns(source: &VerifiedBacktest) -> Vec<f64> {
         .collect()
 }
 
-fn numeric_overrides(
+pub(crate) fn numeric_parameters(
     strategy_version: &Value,
     overrides: &BTreeMap<String, Value>,
+    typed: bool,
 ) -> Result<BTreeMap<String, f64>, String> {
+    if typed {
+        // These are the constants in the verified executable rule. Legacy
+        // variable defaults are not inputs to this typed evaluator.
+        if !overrides.is_empty() {
+            return Err("robustness_typed_parameter_override_unsupported".into());
+        }
+        let stage = &strategy_version["spec"]["stages"]["evaluate"];
+        let steps = stage["substeps"]
+            .as_array()
+            .ok_or("robustness_typed_parameters_invalid")?;
+        if stage["enabled"] != true
+            || steps.len() != 1
+            || steps[0]["optional"] == true
+            || steps[0]["config"]
+                .as_object()
+                .is_none_or(|config| config.len() != 1)
+        {
+            return Err("robustness_typed_parameters_invalid".into());
+        }
+        let program: DataStrategy =
+            serde_json::from_value(steps[0]["config"][crate::data_strategy::CONFIG_KEY].clone())
+                .map_err(|_| "robustness_typed_parameters_invalid")?;
+        let mut values = BTreeMap::new();
+        rule_parameters(&program.entry, "typed.entry", 0, &mut values)?;
+        rule_parameters(&program.exit, "typed.exit", 0, &mut values)?;
+        return Ok(values);
+    }
     let variables = strategy_version
         .get("spec")
         .and_then(|spec| spec.get("variables"))
@@ -617,6 +658,40 @@ fn numeric_overrides(
         values.insert(name.clone(), value);
     }
     Ok(values)
+}
+
+fn rule_parameters(
+    rule: &Rule,
+    path: &str,
+    depth: usize,
+    values: &mut BTreeMap<String, f64>,
+) -> Result<(), String> {
+    if depth > 16 || values.len() > 256 {
+        return Err("robustness_typed_parameters_invalid".into());
+    }
+    let mut operand = |value: &Operand, name: &str| -> Result<(), String> {
+        if let Operand::Number { value } = value {
+            if !value.is_finite() {
+                return Err("robustness_typed_parameters_invalid".into());
+            }
+            values.insert(format!("{path}.{name}"), *value);
+        }
+        Ok(())
+    };
+    match rule {
+        Rule::Compare { left, right, .. } => {
+            operand(left, "left")?;
+            operand(right, "right")?;
+        }
+        Rule::IsTrue { value } => operand(value, "value")?,
+        Rule::All { rules } | Rule::Any { rules } => {
+            for (index, child) in rules.iter().enumerate() {
+                rule_parameters(child, &format!("{path}.rules.{index}"), depth + 1, values)?;
+            }
+        }
+        Rule::Not { rule } => rule_parameters(rule, &format!("{path}.not"), depth + 1, values)?,
+    }
+    Ok(())
 }
 
 fn merged_refs(groups: &[&Vec<String>]) -> Vec<String> {

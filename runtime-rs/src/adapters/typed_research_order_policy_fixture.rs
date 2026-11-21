@@ -424,7 +424,7 @@ fn prepare_native_research_paper(
                 tradeassembly_plugin_sdk::session_calendar::SESSION_CALENDAR_SCHEMA.into(),
             input: json!({"sessionDate":date}),
         },
-        &ctx("research-paper-calendar"),
+        &ctx(&format!("{key}:calendar")),
     )
     .unwrap();
     let schedule = restored.handle_http(

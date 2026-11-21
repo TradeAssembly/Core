@@ -184,9 +184,16 @@ fn native_typed_order_policy_retains_calculations_across_restart_and_recompute()
         assert!(matches!(response.status, 200 | 202), "{}", response.body);
         let retained = receipts(&restored);
         let retry = restored.handle_http("POST", &format!("{path}/advance"), request);
+        assert_eq!(retry.body["duplicate"], true);
+        assert!(retry.body["commandId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()));
+        let mut replayed = retry.body.clone();
+        replayed.as_object_mut().unwrap().remove("duplicate");
+        replayed.as_object_mut().unwrap().remove("commandId");
         assert_eq!(
-            retry.body, response.body,
-            "lost response retries same durable outcome"
+            replayed, response.body,
+            "lost response retains the exact product outcome"
         );
         assert_eq!(
             receipts(&restored),

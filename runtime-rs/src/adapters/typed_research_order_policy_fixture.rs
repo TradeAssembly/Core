@@ -248,7 +248,16 @@ fn exercise_native_typed_order_policy(wire: Option<&typed_research_wire::Setting
         "strategyId":scope.strategy_id,"versionId":scope.strategy_version_id,
         "mode":"paper","accountMode":"paper","idempotencyKey":"wire-paper-prepare",
         "typedExecution":{"scope":scope,"capabilityGraphRevision":paper_plan.content.plan.request.capability_graph_revision,"brokerRequirementRef":"exec_broker",
-            "automaticExecution":{"sourceInputs":{"account_data":{},"instrument_metadata":{},"pricing_quote":{}},"maxSubjectsPerOccurrence":1}}
+            "automaticExecution":{"sourceInputs":{"account_data":{},"instrument_metadata":{},"pricing_quote":{}},"maxSubjectsPerOccurrence":1,
+                "management":{"cadenceMs":1000,"maxPositionsPerRound":1,
+                    "sourceInputs":{"account_data":{},"instrument_metadata":{},"pricing_quote":{}},
+                    "reversalEvaluation":{"schemaVersion":"tradeassembly.management_reversal_evaluation.v1",
+                        "originPolicy":"original_entry_capture","completionLagMs":0,"maxFramesPerStep":2,"maxSegmentObservations":8,
+                        "sourceBindings":{"research_source":{"acquisitionNode":"research_acquisition","intervalMs":1000,
+                            "origin":{"kind":"admitted_capture_start"},"parameterExtracts":{"snapshot":"/snapshot","digest":"/digest"},
+                            "input":{"instrument":{"kind":"trade_instrument_id"},"start":{"kind":"event_start_ms"},
+                                "end":{"kind":"event_end_ms"},"origin":{"kind":"origin_start_ms"},"cutoff":{"kind":"as_of_ms"},
+                                "interval":{"kind":"interval_ms"},"feed":{"kind":"literal","value":asset.feed()}}}}}}}}
     }));
     assert_eq!(prepared.status, 200, "{}", prepared.body);
     assert!(

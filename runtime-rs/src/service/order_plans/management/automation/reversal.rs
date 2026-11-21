@@ -1030,7 +1030,7 @@ pub(super) fn validate_bindings_in_context(
     context: Option<&crate::service::capability_graph::context::StructuralContext>,
 ) -> Result<(), String> {
     config.validate()?;
-    let (spec, template) = crate::service::selection_plans::template(s, scope)?
+    let (spec, template) = crate::service::selection_plans::schedulable_template(s, scope)?
         .ok_or("management_reversal_selection_template_required")?;
     // The first stream contract admits static/literal independent contexts.
     // Every Selected reference, including trade alias used as context, matters.

@@ -210,7 +210,7 @@ pub(in crate::service) fn validate_automatic_binding_in_context(
         serde_json::from_value(raw.clone()).map_err(|_| "managed_stream_source_invalid")?;
     source.validate()?;
     let (spec, template) =
-        super::selection_plans::template(s, scope)?.ok_or("managed_stream_template_required")?;
+        super::selection_plans::schedulable_template(s, scope)?.ok_or("managed_stream_template_required")?;
     for (alias, reference) in &template.selections {
         let used=template.nodes.iter().flat_map(|n|std::iter::once(&n.context).chain(n.input_contexts.values()))
             .any(|c|matches!(c,crate::selection_strategy::ContextTemplate::Selected{selection_ref,..} if selection_ref==alias));

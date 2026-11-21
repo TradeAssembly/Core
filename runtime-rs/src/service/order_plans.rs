@@ -916,7 +916,7 @@ fn calculation(
 /// provenance and before/after binding checks; backtest applicability is explicit.
 pub(super) fn calculation_binding(
     s: &TradeAssemblyService,
-    scope: &PlanScope,
+    scope: &data_plans::PlanScope,
     graph_revision: &str,
     mode: &str,
     p: &Policy,

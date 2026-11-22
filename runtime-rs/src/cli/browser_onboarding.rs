@@ -2420,6 +2420,25 @@ mod tests {
     }
 
     #[test]
+    fn broker_connect_without_profile_requires_explicit_environment_and_replays() {
+        let (_dir, c) = fixture();
+        let mut arguments = json!({"mode":"paper","idempotency_key":"broker-environment"});
+        let missing = invoke(&c, "tradeassembly.broker.connect", arguments.clone());
+        assert_eq!(missing["error"]["code"], "onboarding_environment_required");
+        arguments["environment"] = json!("staging");
+        let first = invoke(&c, "tradeassembly.broker.connect", arguments.clone());
+        assert_eq!(first["environment"], "staging");
+        assert_eq!(first["mode"], "paper");
+        assert!(first["onboardingId"].as_str().is_some());
+        assert_eq!(first["ready"], false);
+        let retry = invoke(&c, "tradeassembly.broker.connect", arguments.clone());
+        assert_eq!(first["onboardingId"], retry["onboardingId"]);
+        arguments["environment"] = json!("production");
+        let conflict = invoke(&c, "tradeassembly.broker.connect", arguments);
+        assert_eq!(conflict["error"]["code"], "onboarding_idempotency_conflict");
+    }
+
+    #[test]
     fn duplicate_start_is_stable_and_changed_mode_is_rejected() {
         let (_dir, c) = fixture();
         let first = start(&c);

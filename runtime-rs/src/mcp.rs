@@ -1003,7 +1003,7 @@ fn tool_specs() -> Vec<ToolSpec> {
         tool("tradeassembly.account.login", "Sign In", "Start sign-in without an existing session. Set no_browser=true to open the browserUrl returned by account.login.status in a browser of your choice. Keep this MCP connection alive until completion. Never accepts passwords or tokens.", object_schema([("no_browser", json!({"type":"boolean","description":"Return the authorization URL without launching the system browser.","default":false}))], []), false),
         tool("tradeassembly.account.login.status", "Sign-in Progress", "Check browser sign-in completion without returning credentials.", object_schema([], []), true),
         tool("tradeassembly.setup.inspect", "Inspect Setup", "Inspect setup without starting automation. Returns evidence and one next action; private state requires a verified identity. Use surface=agent for agent-only acceptance; omitted surface retains Studio checks. Broker and restart verification remain required.", object_schema([("surface", enum_string_schema("Requested setup surface; defaults to studio.", &["agent", "studio"]))], []), true),
-        tool("tradeassembly.broker.connect", "Connect Broker", "Prepare browser-based broker setup, creating a connection if needed. Choose paper or live explicitly. The authenticated MCP session supplies the actor; authority_context is optional compatibility input and its actor is ignored. Never put credentials in tool arguments.", object_schema([("instanceRef", string_schema("Optional existing broker instance.", None)), ("pluginRef", string_schema("Optional installed Alpaca plugin identifier.", None)), ("mode", enum_string_schema("Owner-selected environment.", &["paper", "live"])), ("idempotency_key", string_schema("Command idempotency key.", None)), ("authority_context", object_like_schema("Optional compatibility authority context; actor is bound from the authenticated session."))], ["mode", "idempotency_key"]), false),
+        tool("tradeassembly.broker.connect", "Connect Broker", "Prepare browser-based broker setup, creating a connection if needed. Choose paper or live explicitly. The authenticated MCP session supplies the actor; authority_context is optional compatibility input and its actor is ignored. Never put credentials in tool arguments.", object_schema([("instanceRef", string_schema("Optional existing broker instance.", None)), ("pluginRef", string_schema("Optional installed Alpaca plugin identifier.", None)), ("mode", enum_string_schema("Owner-selected broker account mode.", &["paper", "live"])), ("environment", enum_string_schema("Deployment environment; defaults to the packaged connection profile. Required when no profile is installed.", &["staging", "production"])), ("idempotency_key", string_schema("Command idempotency key.", None)), ("authority_context", object_like_schema("Optional compatibility authority context; actor is bound from the authenticated session."))], ["mode", "idempotency_key"]), false),
         tool("tradeassembly.broker.status", "Broker Connection Status", "Read durable connection facts; installation and credential presence do not prove account connectivity.", object_schema([("instanceRef", string_schema("Optional broker instance.", None))], []), true),
         tool("tradeassembly.broker.verify", "Verify Broker Connection", "Read account health and record verification for the explicit environment. The authenticated MCP session supplies the actor; authority_context is optional compatibility input and its actor is ignored. Never places an order; declared capabilities are not execution proof.", object_schema([("instanceRef", string_schema("Broker instance.", None)), ("mode", enum_string_schema("Owner-selected environment.", &["paper", "live"])), ("idempotency_key", string_schema("Command idempotency key.", None)), ("authority_context", object_like_schema("Optional compatibility authority context; actor is bound from the authenticated session."))], ["instanceRef", "mode", "idempotency_key"]), false),
         tool("tradeassembly.install.claim", "Install Claim", "Claim the local install id to the local identity profile with idempotency evidence.", object_schema([("profile", string_schema("Config profile.", Some("local"))), ("install_id", string_schema("Optional install id.", None)), ("studio_base_url", studio_property())], []), false),
@@ -2336,6 +2336,19 @@ mod tests {
         "tradeassembly.execution.replay",
         "tradeassembly.studio.link",
     ];
+
+    #[test]
+    fn broker_connection_advertises_explicit_deployment_environment() {
+        let definitions = super::tool_definitions();
+        for name in ["tradeassembly.broker.connect", "tradeassembly.onboarding.start"] {
+            let tool = definitions.as_array().unwrap().iter()
+                .find(|tool| tool["name"] == name).unwrap();
+            assert_eq!(tool["inputSchema"]["properties"]["environment"]["enum"],
+                json!(["staging", "production"]));
+            assert_eq!(tool["inputSchema"]["properties"]["mode"]["enum"],
+                json!(["paper", "live"]));
+        }
+    }
 
     #[test]
     fn tool_definitions_cover_required_agent_surface() {

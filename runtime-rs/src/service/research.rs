@@ -443,8 +443,21 @@ pub(super) fn paper_selection(
     {
         return Err("research_revision_mismatch".into());
     }
+    // StrategySpec 3.0 includes both compiled price rules and typed pipelines.
+    // Select the setup from verified source behavior, never the schema label.
+    let paper_setup_kind = if run_manifest.content.configuration.typed_evaluation.is_some() {
+        "typed_pipeline"
+    } else if matches!(
+        crate::strategy_kernel::portfolio_program::ResearchProgram::compile_json(&version["spec"]),
+        Ok(crate::strategy_kernel::portfolio_program::ResearchProgram::Price(..))
+    ) {
+        "compiled_price"
+    } else {
+        "unsupported"
+    };
     let mut selection = json!({
         "schemaVersion": "tradeassembly.research-paper-selection.v1",
+        "paperSetupKind": paper_setup_kind,
         "strategySpecVersion": version["spec"]["spec_version"],
         "datasetInstruments": run_manifest.content.configuration.dataset.instruments,
         "datasetGranularity": run_manifest.content.configuration.dataset.granularity,

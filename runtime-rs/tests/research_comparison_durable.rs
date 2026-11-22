@@ -986,6 +986,7 @@ fn comparison_http_surface_exposes_durable_artifact_and_exports_after_restart() 
     assert_eq!(prepared.body["body"]["status"], "prepared", "{prepared:?}");
     let selection = prepared.body["body"]["researchSelection"].clone();
     assert_eq!(selection["strategyVersionId"], "version-1");
+    assert_eq!(selection["paperSetupKind"], "compiled_price");
     let setup = json!({"strategyId":"strategy-1", "versionId":"version-1", "mode":"paper",
         "researchSelection":selection, "providerRef":"sim"});
     let saved = restarted.handle_http(

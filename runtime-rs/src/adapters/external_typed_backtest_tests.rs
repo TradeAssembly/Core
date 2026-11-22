@@ -1087,6 +1087,7 @@ fn typed_research_consumers(
     assert_eq!(paper_preparation.body["body"]["status"], "prepared", "{}", paper_preparation.body);
     let selection = &paper_preparation.body["body"]["researchSelection"];
     assert_eq!(selection["strategyVersionId"], scope.strategy_version_id);
+    assert_eq!(selection["paperSetupKind"], "typed_pipeline");
     assert_eq!(selection["sourceRunId"], primary_id);
     assert_eq!(selection["manifestHash"], comparison.body["manifest"]["manifestHash"]);
     assert_eq!(selection["artifactHash"], comparison.body["artifact"]["artifactHash"]);

@@ -163,6 +163,22 @@ pub enum KernelError {
 }
 
 impl CompiledStrategy {
+    /// Numeric inputs actually consumed by this compiled price evaluator.
+    /// Declared StrategySpec variables are not executable parameter bindings.
+    pub fn research_parameters(&self) -> BTreeMap<String, i64> {
+        let mut parameters = BTreeMap::from([
+            (
+                "price.entry.threshold_micros".into(),
+                self.entry.threshold_micros,
+            ),
+            ("price.quantity_micros".into(), self.quantity),
+        ]);
+        if let Some(exit) = self.exit {
+            parameters.insert("price.exit.threshold_micros".into(), exit.threshold_micros);
+        }
+        parameters
+    }
+
     pub fn compile_json(payload: &Value) -> Result<Self, KernelError> {
         let spec = StrategySpec::model_validate(payload.clone())
             .map_err(|_| KernelError::InvalidStrategySpec)?;

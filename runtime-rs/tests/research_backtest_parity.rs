@@ -29,14 +29,8 @@ struct Fixture {
 
 #[test]
 fn no_trade_parameter_study_preserves_unavailable_evidence_across_restart() {
-    let mut spec = strategy_spec("bar.close > 999000000000", "bar.close < 0");
-    // A parameter study requires a declared numeric parameter, independently
-    // of whether its completed source produced any trades.
-    spec["variables"]["minimum_price"] = json!({
-        "type":"integer", "default":999000000000_i64,
-        "stage_ref":"evaluate", "substep_ref":"evaluate_signal",
-        "options":[], "runtime_override_allowed":true
-    });
+    // The executed threshold is a parameter even without variable declarations.
+    let spec = strategy_spec("bar.close > 999000000000", "bar.close < 0");
     let fixture = fixture_with_spec("robustness-no-trades", spec);
     let created = fixture
         .service

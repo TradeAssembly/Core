@@ -634,30 +634,32 @@ pub(crate) fn numeric_parameters(
         rule_parameters(&program.exit, "typed.exit", 0, &mut values)?;
         return Ok(values);
     }
-    let variables = strategy_version
-        .get("spec")
-        .and_then(|spec| spec.get("variables"))
-        .and_then(Value::as_object)
-        .ok_or_else(|| "robustness_source_variables_invalid".to_string())?;
-    let mut values = variables
-        .iter()
-        .filter_map(|(name, definition)| {
-            definition
-                .get("default")
-                .and_then(Value::as_f64)
-                .map(|value| (name.clone(), value))
-        })
-        .collect::<BTreeMap<_, _>>();
-    for (name, value) in overrides {
-        if !variables.contains_key(name) {
-            return Err("robustness_source_variable_override_invalid".to_string());
-        }
-        let value = value
-            .as_f64()
-            .ok_or_else(|| "robustness_source_variable_override_invalid".to_string())?;
-        values.insert(name.clone(), value);
+    if !overrides.is_empty() {
+        return Err("robustness_source_variable_override_invalid".into());
     }
-    Ok(values)
+    // Use the same compiler as the source backtest. Never turn an unused
+    // variable declaration into evidence of a tested parameter.
+    let program = crate::strategy_kernel::portfolio_program::ResearchProgram::compile_json(
+        &strategy_version["spec"],
+    )
+    .map_err(|_| "robustness_source_parameters_invalid")?;
+    match program {
+        crate::strategy_kernel::portfolio_program::ResearchProgram::Price(compiled) => compiled
+            .research_parameters()
+            .into_iter()
+            .map(|(name, value)| {
+                // Study parameters use f64. Refuse integer inputs that cannot
+                // be represented exactly rather than merging distinct cases.
+                if !(-(1_i64 << 53)..=(1_i64 << 53)).contains(&value) {
+                    return Err("robustness_source_parameter_precision_unsupported".into());
+                }
+                Ok((name, value as f64))
+            })
+            .collect(),
+        crate::strategy_kernel::portfolio_program::ResearchProgram::Portfolio(..) => {
+            Err("robustness_source_parameters_unsupported".into())
+        }
+    }
 }
 
 fn rule_parameters(

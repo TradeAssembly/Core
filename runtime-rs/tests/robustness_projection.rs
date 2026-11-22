@@ -20,6 +20,9 @@ mod backtest_report {
 mod data_strategy {
     pub use tradeassembly_runtime::data_strategy::*;
 }
+mod strategy_kernel {
+    pub use tradeassembly_runtime::strategy_kernel::*;
+}
 mod domain {
     pub use tradeassembly_runtime::domain::*;
 }
@@ -352,6 +355,55 @@ fn typed_held_out_periods_use_evaluated_bounds_and_keep_execution_assumptions() 
 }
 
 #[test]
+fn price_parameter_projection_uses_compiled_thresholds_and_rejects_overrides() {
+    use std::collections::BTreeMap;
+    let mut spec: serde_json::Value = serde_json::from_str(include_str!(
+        "../../examples/strategy-spec/v3/valid/static-equity.json"
+    ))
+    .unwrap();
+    spec["stages"]["evaluate"]["substeps"][0]["config"] = json!({
+        "tradeassembly.expression":"bar.close > 99000000",
+        "tradeassembly.quantity":170
+    });
+    spec["stages"]["exit_policy"]["substeps"][0]["config"]["tradeassembly.expression"] =
+        json!("bar.close < 98000000");
+    spec["variables"]["unused"] = json!({
+        "type":"integer", "default":999,
+        "stage_ref":"evaluate", "substep_ref":"evaluate_signal",
+        "options":[], "runtime_override_allowed":true
+    });
+    let mut version = json!({"spec":spec});
+    let parameters = projection::numeric_parameters(&version, &BTreeMap::new(), false).unwrap();
+    assert_eq!(
+        parameters,
+        BTreeMap::from([
+            ("price.entry.threshold_micros".into(), 99_000_000.0),
+            ("price.exit.threshold_micros".into(), 98_000_000.0),
+            ("price.quantity_micros".into(), 170.0),
+        ])
+    );
+    version["spec"]["stages"]["evaluate"]["substeps"][0]["config"]["tradeassembly.expression"] =
+        json!("bar.close > 101000000");
+    assert_eq!(
+        projection::numeric_parameters(&version, &BTreeMap::new(), false).unwrap()
+            ["price.entry.threshold_micros"],
+        101_000_000.0
+    );
+    assert!(projection::numeric_parameters(
+        &version,
+        &BTreeMap::from([("minimum_price".into(), json!(1))]),
+        false
+    )
+    .is_err());
+    version["spec"]["stages"]["evaluate"]["substeps"][0]["config"]["tradeassembly.expression"] =
+        json!("bar.close > 9007199254740993");
+    assert_eq!(
+        projection::numeric_parameters(&version, &BTreeMap::new(), false).unwrap_err(),
+        "robustness_source_parameter_precision_unsupported"
+    );
+}
+
+#[test]
 fn typed_parameter_projection_uses_executed_literals_not_unrelated_defaults() {
     use std::collections::BTreeMap;
     let mut version = json!({"spec":{"variables":{"unused":{"default":999}},"stages":{"evaluate":{
@@ -382,10 +434,7 @@ fn typed_parameter_projection_uses_executed_literals_not_unrelated_defaults() {
         true
     )
     .is_err());
-    assert_eq!(
-        projection::numeric_parameters(&version, &BTreeMap::new(), false).unwrap()["unused"],
-        999.0
-    );
+    assert!(projection::numeric_parameters(&version, &BTreeMap::new(), false).is_err());
     version["spec"]["stages"]["evaluate"]["enabled"] = json!(false);
     assert!(projection::numeric_parameters(&version, &BTreeMap::new(), true).is_err());
 }

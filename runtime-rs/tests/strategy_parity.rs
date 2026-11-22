@@ -749,3 +749,45 @@ fn v3_fixture() -> Value {
     ))
     .expect("checked-in V3 fixture")
 }
+
+#[test]
+fn authenticated_agent_selection_tracks_reviewed_draft_and_records_agent_actor() {
+    let directory = tempfile::tempdir().unwrap();
+    let service =
+        TradeAssemblyService::test_local(directory.path().join("selection.db").to_string_lossy())
+            .for_authenticated_invocation("local-owner", "user.local", None, None);
+    let id = "strat_local_btc_demo";
+    let select = || {
+        service.call_mcp_tool(
+            "tradeassembly.strategy.draft.select_node",
+            json!({
+                "strategy_id":id, "node_ref":"strategy.root"
+            }),
+        )["structuredContent"]["body"]["selection"]
+            .clone()
+    };
+    let before = select();
+    assert!(before["draftHash"].is_string(), "{before}");
+    let proposal = service.call_mcp_tool("tradeassembly.strategy.draft.propose_patch", json!({
+        "strategy_id":id, "expected_draft_hash":before["draftHash"],
+        "summary":"Owner-requested documentation edit", "patch":{"description":"Reviewed new description"}
+    }));
+    let proposal = &proposal["structuredContent"]["body"]["proposal"];
+    assert_eq!(proposal["actor"]["kind"], "agent", "{proposal}");
+    assert_eq!(proposal["actor"]["principalUser"], "user.local");
+    let accepted = service.handle_http(
+        "POST",
+        "/product/strategies/proposals/review",
+        json!({
+            "strategyId":id, "proposalId":proposal["id"], "decision":"accept"
+        }),
+    );
+    assert_eq!(accepted.body["ok"], true, "{}", accepted.body);
+    let after = select();
+    assert_ne!(before["draftHash"], after["draftHash"]);
+    assert_eq!(
+        after["context"]["payload"]["description"],
+        "Reviewed new description"
+    );
+    assert_eq!(select(), after, "An unchanged draft remains replayable");
+}

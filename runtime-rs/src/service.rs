@@ -4126,6 +4126,19 @@ impl TradeAssemblyService {
         // a newly completed run instead of replaying a cached pre-completion error.
         // Explicit caller idempotency keys keep their existing replay semantics.
         let mut arguments = arguments;
+        if name == "tradeassembly.strategy.draft.select_node"
+            && arguments.get("idempotency_key").is_none()
+            && arguments.get("idempotencyKey").is_none()
+        {
+            let id = strategy_id_from(&arguments);
+            let draft = strategy::draft_value(self, &id);
+            let node = arguments.get("node_ref").or_else(|| arguments.get("nodeRef"));
+            let binding = json!([id, draft["draftHash"], node]);
+            if let Ok(bytes) = serde_json_canonicalizer::to_vec(&binding) {
+                arguments["idempotency_key"] =
+                    json!(format!("strategy-selection:{:x}", Sha256::digest(bytes)));
+            }
+        }
         if name == "tradeassembly.backtest.export"
             && arguments.get("idempotency_key").is_none()
             && arguments.get("idempotencyKey").is_none()
@@ -4370,7 +4383,13 @@ impl TradeAssemblyService {
             "tradeassembly.strategy.draft.select_node" => {
                 self.select_strategy_semantic_node(arguments)
             }
-            "tradeassembly.strategy.draft.propose_patch" => self.propose_strategy_patch(arguments),
+            "tradeassembly.strategy.draft.propose_patch" => {
+                let mut args = arguments;
+                // Preserve the authenticated principal, but identify the actual
+                // proposing surface rather than presenting agent edits as human edits.
+                args["actor"]["kind"] = json!("agent");
+                self.propose_strategy_patch(args)
+            }
             "tradeassembly.strategy.draft.review_patch"
             | "tradeassembly.strategy.draft.apply_patch" => {
                 let mut args = arguments;

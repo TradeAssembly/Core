@@ -115,10 +115,15 @@ pub(crate) fn create_strategy(service: &TradeAssemblyService, body: Value) -> Va
     } else {
         None
     };
+    let template_name = match template_id(&body) {
+        "btc-fast-exit" => "BTC Fast Exit",
+        "option-spread" => "Option spread",
+        _ => "Local strategy",
+    };
     let name = body
         .get("name")
         .and_then(Value::as_str)
-        .unwrap_or("Local strategy");
+        .unwrap_or(template_name);
     let id = body
         .get("id")
         .and_then(Value::as_str)
@@ -1750,6 +1755,30 @@ fn set_json_path(target: &mut Value, path: &str, value: Value) {
 #[cfg(test)]
 mod proposal_patch_tests {
     use super::*;
+
+    #[test]
+    fn btc_template_creation_retains_its_name_market_and_durable_draft() {
+        let (_dir, service, _, _) = super::super::data_plans::tests::fixture_service(None);
+        let created = create_strategy(
+            &service,
+            json!({
+                "creationMode": "template", "templateId": "btc-fast-exit"
+            }),
+        );
+        assert_eq!(created["ok"], true, "{created}");
+        let strategy = &created["body"]["strategy"];
+        assert_eq!(strategy["name"], "BTC Fast Exit");
+        let draft = draft_value(&service, strategy["id"].as_str().unwrap());
+        assert_eq!(
+            draft["spec"]["signal_market_requirements"][0]["selectors"][0]["normalized_id"],
+            "BTC/USD"
+        );
+        assert_eq!(
+            draft["spec"]["signal_market_requirements"][0]["instrument_family"],
+            "crypto_spot"
+        );
+        assert_eq!(validate_draft_report(&draft)["ok"], true);
+    }
 
     #[test]
     fn owning_proposal_preview_is_read_only_and_refuses_a_changed_base() {

@@ -2488,7 +2488,11 @@ impl TradeAssemblyService {
                 credentials::test(self, &provider_ref_from(&body), body),
             )),
             ("POST", "/product/strategies/research-workspace") => {
-                ServiceResponse::ok(self.research_workspace(&strategy_id_from(&body)))
+                ServiceResponse::ok(research::workspace_projection(
+                    self,
+                    &strategy_id_from(&body),
+                    body.get("includeJournal").and_then(Value::as_bool).unwrap_or(true),
+                ))
             }
             ("POST", "/product/research/rollup") => ServiceResponse::ok(research::rollup(self)),
             ("POST", "/product/alerts/center") => ServiceResponse::ok(json!({

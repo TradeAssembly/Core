@@ -173,6 +173,14 @@ pub(crate) fn list_universes(service: &TradeAssemblyService) -> Vec<Value> {
 }
 
 pub(crate) fn workspace(service: &TradeAssemblyService, strategy_id: &str) -> Value {
+    workspace_projection(service, strategy_id, true)
+}
+
+pub(crate) fn workspace_projection(
+    service: &TradeAssemblyService,
+    strategy_id: &str,
+    include_journal: bool,
+) -> Value {
     if service.require_object("strategy", strategy_id).is_err() {
         return unavailable();
     }
@@ -231,7 +239,7 @@ pub(crate) fn workspace(service: &TradeAssemblyService, strategy_id: &str) -> Va
         "http://127.0.0.1:3001",
         service.db(),
     );
-    json!({
+    let mut workspace = json!({
         "workspaceKind": "backtesting",
         "strategy": service.strategy_value(strategy_id),
         "strategyVersions": strategy::strategy_versions(service, strategy_id),
@@ -281,8 +289,16 @@ pub(crate) fn workspace(service: &TradeAssemblyService, strategy_id: &str) -> Va
         "comparisons": [],
         "promotionReadiness": {"ready": false, "movedTo": "execution_workspace"},
         "rollup": {},
-        "journal": journal_events(service),
-    })
+    });
+    if include_journal {
+        workspace["journal"] = journal_events(service);
+    } else {
+        workspace["journalProjection"] = json!({
+            "completeness": "not_loaded",
+            "reason": "available_via_owner_journal"
+        });
+    }
+    workspace
 }
 
 pub(crate) fn rollup(service: &TradeAssemblyService) -> Value {

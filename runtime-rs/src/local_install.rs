@@ -567,8 +567,9 @@ fn prepare_state_root(path: &Path) -> Result<PathBuf, String> {
         {
             return Err("local_install_state_symlink".into());
         }
-        if name == "credentials" {
-            // Existing local provider custody stays in place through setup.
+        if name == "credentials" || name == "auth" {
+            // Existing provider custody and installation-scoped agent sign-in
+            // stay in place through setup. Their owners validate the contents.
             validate_state_root(&entry.path())?;
             #[cfg(unix)]
             {
@@ -647,6 +648,7 @@ fn recognized(name: &str) -> bool {
             | "agent-runner.err.log"
             | "artifacts"
             | "credentials"
+            | "auth"
             | "legal"
             | ".local-owner"
             | "runtime.db.local-owner"
@@ -997,6 +999,50 @@ mod tests {
         assert_eq!(
             prepare(&state, &binary, 8181).unwrap_err(),
             "local_install_state_unrecognized"
+        );
+    }
+
+    #[test]
+    fn local_install_preserves_private_agent_auth_without_adopting_unmarked_state() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let state = prepare_state_root(&root.join("state")).unwrap();
+        let auth = prepare_state_root(&state.join("auth")).unwrap();
+        let session = auth.join("cli-session.bin");
+        publish_bytes(&session, b"opaque test session owned by identity layer").unwrap();
+        assert_eq!(prepare_state_root(&state).unwrap(), state);
+        assert_eq!(
+            read_private_bytes(&session).unwrap(),
+            b"opaque test session owned by identity layer"
+        );
+        let binary = root.join("warden");
+        fs::write(&binary, b"not executed").unwrap();
+        assert_eq!(
+            prepare(&state, &binary, 8181).unwrap_err(),
+            "local_install_state_unrecognized"
+        );
+        assert!(!state.join("installation.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_install_rejects_insecure_or_symlinked_agent_auth() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let state = prepare_state_root(&root.join("state")).unwrap();
+        let auth = prepare_state_root(&state.join("auth")).unwrap();
+        fs::set_permissions(&auth, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            prepare_state_root(&state).unwrap_err(),
+            "local_install_state_insecure"
+        );
+        fs::set_permissions(&auth, fs::Permissions::from_mode(0o700)).unwrap();
+        let other = prepare_state_root(&root.join("other-state")).unwrap();
+        symlink(&auth, other.join("auth")).unwrap();
+        assert_eq!(
+            prepare_state_root(&other).unwrap_err(),
+            "local_install_state_symlink"
         );
     }
 

@@ -2500,10 +2500,21 @@ fn two_background_deployments_progress(reopen: bool) {
     } else {
         TradeAssemblyService::test_local(&db)
     };
-    let first =
-        activate_strategy_with_interval(&setup, "strat_local_btc_demo", "BTC/USD", suffix, 1);
+    let first = activate_strategy_with_interval(
+        &setup,
+        "strat_local_btc_demo",
+        "BTC/USD",
+        &format!("{suffix}-first"),
+        1,
+    );
     let strategy = duplicate_published_strategy(&setup, suffix, "BTC/USD");
-    let second = activate_strategy_with_interval(&setup, &strategy, "BTC/USD", suffix, 1);
+    let second = activate_strategy_with_interval(
+        &setup,
+        &strategy,
+        "BTC/USD",
+        &format!("{suffix}-second"),
+        1,
+    );
     let ids = [
         first["activationId"].as_str().unwrap().to_owned(),
         second["activationId"].as_str().unwrap().to_owned(),

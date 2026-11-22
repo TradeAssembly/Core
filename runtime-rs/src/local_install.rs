@@ -638,6 +638,8 @@ fn recognized(name: &str) -> bool {
             | "warden.sqlite.integrity-pending"
             | "runtime.db-shm"
             | "runtime.db-wal"
+            | "runtime.db.oauth.lock"
+            | "runtime.db.onboarding.lock"
             | "signing.seed"
             | "warden.token"
             | "policy-bundle.json"
@@ -978,6 +980,49 @@ mod tests {
             "local_install_state_unrecognized"
         );
         assert!(!state.join("installation.json").exists());
+    }
+
+    #[test]
+    fn local_install_preserves_broker_locks_without_adopting_unmarked_state() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let state = prepare_state_root(&root.join("state")).unwrap();
+        for name in ["runtime.db.oauth.lock", "runtime.db.onboarding.lock"] {
+            publish_bytes(&state.join(name), b"").unwrap();
+        }
+        assert_eq!(prepare_state_root(&state).unwrap(), state);
+        for name in ["runtime.db.oauth.lock", "runtime.db.onboarding.lock"] {
+            assert!(state.join(name).is_file());
+        }
+        let binary = root.join("warden");
+        fs::write(&binary, b"not executed").unwrap();
+        assert_eq!(
+            prepare(&state, &binary, 8181).unwrap_err(),
+            "local_install_state_unrecognized"
+        );
+        publish_bytes(&state.join("runtime.db.unknown.lock"), b"").unwrap();
+        assert_eq!(
+            prepare_state_root(&state).unwrap_err(),
+            "local_install_state_unrecognized"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_install_rejects_symlinked_broker_locks() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let target = root.join("lock-target");
+        publish_bytes(&target, b"").unwrap();
+        for name in ["runtime.db.oauth.lock", "runtime.db.onboarding.lock"] {
+            let state = prepare_state_root(&root.join(name)).unwrap();
+            symlink(&target, state.join(name)).unwrap();
+            assert_eq!(
+                prepare_state_root(&state).unwrap_err(),
+                "local_install_state_symlink"
+            );
+        }
     }
 
     #[test]

@@ -1163,6 +1163,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bootstrap_without_browser_completes_same_pkce_flow() {
+        use crate::identity_bootstrap::IdentityBootstrap;
+        let root = tempdir().unwrap();
+        let (issuer, issuer_state) = start_mock_issuer().await;
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let mut config = local_config(root.path());
+        config.oidc_profile = "oidc_test".to_string();
+        config.oidc_issuer = issuer;
+        config.oidc_client_id = "tradeassembly-runtime-test".to_string();
+        config.oidc_audience = "tradeassembly-runtime-test".to_string();
+        config.oidc_redirect_uri = format!("http://127.0.0.1:{port}/auth/cli/callback");
+        let bootstrap = IdentityBootstrap::new(config.clone());
+        let first = bootstrap.start_without_browser().await.unwrap();
+        assert_eq!(first["browserLaunch"], "not_requested");
+        assert_eq!(first["authenticated"], false);
+        let mut status = bootstrap.status().await.unwrap();
+        for _ in 0..40 {
+            if status["browserUrl"].is_string() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            status = bootstrap.status().await.unwrap();
+        }
+        let authorization = Url::parse(status["browserUrl"].as_str().unwrap()).unwrap();
+        let query = authorization
+            .query_pairs()
+            .collect::<std::collections::HashMap<_, _>>();
+        let state = query.get("state").unwrap();
+        {
+            let mut inner = issuer_state.0.lock().unwrap();
+            inner.expected_nonce = Some(query.get("nonce").unwrap().to_string());
+            inner.expected_challenge = Some(query.get("code_challenge").unwrap().to_string());
+        }
+        let duplicate = bootstrap.start_without_browser().await.unwrap();
+        assert_eq!(duplicate["attemptId"], first["attemptId"]);
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        stream.write_all(format!("GET /auth/cli/callback?code=runtime-valid-code&state={state} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        for _ in 0..40 {
+            if bootstrap.status().await.unwrap()["authenticated"] == true {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(bootstrap.status().await.unwrap()["authenticated"], true);
+        let restarted = IdentityBootstrap::new(config);
+        assert_eq!(
+            restarted.start_without_browser().await.unwrap()["sessionReused"],
+            true
+        );
+    }
+
+    #[tokio::test]
     async fn bootstrap_returns_before_callback_deduplicates_and_reuses_session() {
         use crate::identity_bootstrap::IdentityBootstrap;
         use std::sync::atomic::{AtomicUsize, Ordering};

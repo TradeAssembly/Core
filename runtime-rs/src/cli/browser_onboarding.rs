@@ -76,11 +76,13 @@ pub(super) struct BrowserOnboarding {
 }
 
 impl BrowserOnboarding {
-    pub(super) async fn login(&self, start: bool) -> Result<Value, String> {
+    pub(super) async fn login(&self, start: bool, no_browser: bool) -> Result<Value, String> {
         if let Some(error) = self.profile_error.as_ref() {
             return Err(error.clone());
         }
-        if start {
+        if start && no_browser {
+            self.bootstrap.start_without_browser().await
+        } else if start {
             self.bootstrap.start().await
         } else {
             self.bootstrap.status().await

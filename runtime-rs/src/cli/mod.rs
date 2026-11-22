@@ -1953,14 +1953,32 @@ fn serve_mcp_stdio(
                             ),
                         }
                     } else if name == "tradeassembly.account.login"
+                        && args
+                            .get("no_browser")
+                            .is_some_and(|value| !value.is_boolean())
+                    {
+                        crate::mcp::tool_error(
+                            name,
+                            "invalid_arguments",
+                            "no_browser must be a boolean.",
+                            None,
+                        )
+                    } else if name == "tradeassembly.account.login"
                         || name == "tradeassembly.account.login.status"
                     {
                         let result = tokio::task::block_in_place(|| {
                             tokio::runtime::Handle::current().block_on(async {
                                 if let Some(onboarding) = onboarding.as_ref() {
                                     onboarding
-                                        .login(name == "tradeassembly.account.login")
+                                        .login(
+                                            name == "tradeassembly.account.login",
+                                            args["no_browser"] == true,
+                                        )
                                         .await
+                                } else if name == "tradeassembly.account.login"
+                                    && args["no_browser"] == true
+                                {
+                                    bootstrap.start_without_browser().await
                                 } else if name == "tradeassembly.account.login" {
                                     bootstrap.start().await
                                 } else {

@@ -29,11 +29,15 @@ struct Fixture {
 
 #[test]
 fn no_trade_parameter_study_preserves_unavailable_evidence_across_restart() {
-    let fixture = fixture_with_expressions(
-        "robustness-no-trades",
-        "bar.close > 999000000000",
-        "bar.close < 0",
-    );
+    let mut spec = strategy_spec("bar.close > 999000000000", "bar.close < 0");
+    // A parameter study requires a declared numeric parameter, independently
+    // of whether its completed source produced any trades.
+    spec["variables"]["minimum_price"] = json!({
+        "type":"integer", "default":999000000000_i64,
+        "stage_ref":"evaluate", "substep_ref":"evaluate_signal",
+        "options":[], "runtime_override_allowed":true
+    });
+    let fixture = fixture_with_spec("robustness-no-trades", spec);
     let created = fixture
         .service
         .handle_http("POST", "/backtests", fixture.request.clone());
@@ -1335,6 +1339,10 @@ fn fixture(name: &str) -> Fixture {
 }
 
 fn fixture_with_expressions(name: &str, entry_expression: &str, exit_expression: &str) -> Fixture {
+    fixture_with_spec(name, strategy_spec(entry_expression, exit_expression))
+}
+
+fn fixture_with_spec(name: &str, spec: Value) -> Fixture {
     let directory = tempfile::tempdir().expect("temporary directory");
     let db = directory
         .path()
@@ -1342,7 +1350,6 @@ fn fixture_with_expressions(name: &str, entry_expression: &str, exit_expression:
         .display()
         .to_string();
     let service = TradeAssemblyService::test_local(&db);
-    let spec = strategy_spec(entry_expression, exit_expression);
     let spec_hash = canonical_hash(&spec, "strategy hash").expect("strategy hash");
     service
         .runtime()

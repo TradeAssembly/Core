@@ -239,3 +239,41 @@ fn corrupted_durable_journal_is_not_an_empty_success() {
             .contains("journal_read_unavailable"));
     }
 }
+
+#[test]
+fn operational_workspace_does_not_scale_with_journal_payload_and_export_retains_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.db").to_string_lossy().into_owned();
+    let base = TradeAssemblyService::test_local(&db);
+    let alice = owner(&base, "https://alice.example");
+    let before = alice.handle_http("GET", "/workspace/operational", json!({}));
+    assert_eq!(before.status, 200);
+    alice
+        .record_side_effect(
+            "journal.large.observation",
+            json!({"observation": "x".repeat(1_000_000)}),
+            Some(AuthorityContext::local_cli()),
+            Some(IdempotencyKey::new("large-operational-regression").unwrap()),
+        )
+        .unwrap();
+    let after = alice.handle_http("GET", "/workspace/operational", json!({}));
+    assert_eq!(after.status, 200);
+    assert_eq!(
+        after.body["journalProjection"]["completeness"],
+        "not_loaded"
+    );
+    assert_eq!(after.body["journalEvents"], json!([]));
+    assert_eq!(after.body["execution"]["journal"]["rows"], json!([]));
+    assert!(after.body.to_string().len() < before.body.to_string().len() + 4096);
+    let export = alice.handle_http("GET", "/journal/export", json!({}));
+    assert_eq!(export.status, 200);
+    assert!(export.body["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["event_type"] == "journal.large.observation"
+            && event["payload"]["observation"].as_str().unwrap().len() == 1_000_000));
+    let bob = owner(&base, "https://bob.example");
+    let other = bob.handle_http("GET", "/journal/export", json!({}));
+    assert!(!other.body.to_string().contains("journal.large.observation"));
+}

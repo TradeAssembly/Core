@@ -228,6 +228,7 @@ const HTTP_ROUTE_REGISTRY: &[&str] = &[
     "GET /strategy/contracts/substeps",
     "GET /workspace",
     "GET /workspace/shell",
+    "GET /workspace/operational",
     "POST /backtests",
     "POST /backtests/{run_id}/recomputations",
     "POST /backtests/{run_id}/recomputations/{recomputation_id}/advance",

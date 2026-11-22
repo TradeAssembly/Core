@@ -25,8 +25,17 @@ async fn unauthenticated_rest_cannot_read_strategy_workspace() {
 
 #[tokio::test]
 async fn shell_http_requires_authority_and_isolates_owner_strategies() {
+    assert_workspace_projection_isolation("shell").await;
+}
+
+#[tokio::test]
+async fn operational_http_requires_authority_and_isolates_owner_strategies() {
+    assert_workspace_projection_isolation("operational").await;
+}
+
+async fn assert_workspace_projection_isolation(projection: &str) {
     let (base, owner) = spawn_authenticated_api().await;
-    let route = format!("{base}/workspace/shell");
+    let route = format!("{base}/workspace/{projection}");
     assert_eq!(reqwest::get(&route).await.unwrap().status().as_u16(), 401);
     assert_eq!(
         owner
@@ -59,7 +68,12 @@ async fn shell_http_requires_authority_and_isolates_owner_strategies() {
         .unwrap()
         .iter()
         .any(|s| s["id"] == "private-shell-fixture"));
-    assert!(shell.get("journalEvents").is_none());
+    if projection == "shell" {
+        assert!(shell.get("journalEvents").is_none());
+    } else {
+        assert_eq!(shell["journalProjection"]["completeness"], "not_loaded");
+        assert_eq!(shell["journalEvents"], json!([]));
+    }
     let other: Value = owner
         .get(&route)
         .header(
@@ -243,7 +257,9 @@ async fn documented_http_routes_are_served_by_rust_axum_api() {
         let expected_domain_not_found = status.as_u16() == 404;
         let expected_authority_error = match route {
             "POST /product/sightline/selections/set"
-            | "POST /product/sightline/selections/share" => Some("sightline_user_authority_required"),
+            | "POST /product/sightline/selections/share" => {
+                Some("sightline_user_authority_required")
+            }
             "POST /product/sightline/selections/revoke" => Some("sightline_surface_required"),
             _ => None,
         }

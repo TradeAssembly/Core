@@ -7,6 +7,16 @@ use super::{
 use serde_json::{json, Value};
 
 pub(crate) fn workspace(service: &TradeAssemblyService) -> Value {
+    workspace_projection(service, true)
+}
+
+/// Operational screens must not load or duplicate the unbounded evidence journal.
+/// Full owner-scoped history remains available through the existing journal API.
+pub(crate) fn operational_workspace(service: &TradeAssemblyService) -> Value {
+    workspace_projection(service, false)
+}
+
+fn workspace_projection(service: &TradeAssemblyService, include_journal: bool) -> Value {
     let backtests = service
         .runtime()
         .backtests
@@ -31,7 +41,20 @@ pub(crate) fn workspace(service: &TradeAssemblyService) -> Value {
             )
         })
         .collect::<serde_json::Map<_, _>>();
-    let journal_events = journal_events(service);
+    let journal_events = if include_journal {
+        journal_events(service)
+    } else {
+        json!([])
+    };
+    let mut execution = if include_journal {
+        execution_body(service)
+    } else {
+        super::execution_body_with_journal(json!([]))
+    };
+    if !include_journal {
+        execution["journal"]["completeness"] = json!("not_loaded");
+        execution["journal"]["eventsPath"] = json!("/journal/events");
+    }
     json!({
         "workspace": {"id": "local", "name": "Local Workspace", "mode": "local"},
         "id": "local",
@@ -41,6 +64,8 @@ pub(crate) fn workspace(service: &TradeAssemblyService) -> Value {
         "providers": service.providers(),
         "journalEvents": journal_events.clone(),
         "journal_events": journal_events,
+        "journalProjection": {"completeness": if include_journal { "complete" } else { "not_loaded" },
+            "eventsPath": "/journal/events", "exportPath": "/journal/export"},
         "researchMetrics": {"status":"unavailable","reason":"canonical_durable_backtest_report_required"},
         "marketBars": local_market_bars(),
         "credentialStatus": credential_status,
@@ -57,7 +82,7 @@ pub(crate) fn workspace(service: &TradeAssemblyService) -> Value {
         "orderAttempts": super::orders::list_attempts(service),
         "positions": super::positions::list(service),
         "performanceSummary": performance_summary(),
-        "execution": execution_body(service),
+        "execution": execution,
         "risk": super::risk::status(service),
         "scheduler": super::scheduler::status(service),
         "legalBoundary": LEGAL_BOUNDARY,

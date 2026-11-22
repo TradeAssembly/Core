@@ -1678,6 +1678,9 @@ impl TradeAssemblyService {
             ("GET", "/ready") => ServiceResponse::ok(json!({"status": "ready"})),
             ("GET", "/workspace/shell") => ServiceResponse::ok(self.workspace_shell()),
             ("GET", "/workspace") => ServiceResponse::ok(self.workspace()),
+            ("GET", "/workspace/operational") => {
+                ServiceResponse::ok(workspace::operational_workspace(self))
+            }
             ("POST", "/graphql") => ServiceResponse::ok(self.execute_graphql(body)),
             ("POST", "/demo/btc-exit") => ServiceResponse::ok(self.seed_btc_demo()),
             ("POST", "/demo/reset") | ("POST", "/demo/reset-btc") => {
@@ -7480,10 +7483,14 @@ fn performance_summary() -> Value {
 }
 
 pub(crate) fn execution_body(service: &TradeAssemblyService) -> Value {
+    execution_body_with_journal(journal_events(service))
+}
+
+pub(crate) fn execution_body_with_journal(events: Value) -> Value {
     json!({
         "activation": {"status": "idle"},
         "activationHistory": [],
-        "journal": {"rows": journal_events(service), "totals": {}},
+        "journal": {"rows": events, "totals": {}},
         "positions": {"items": [sample_position()], "summary": {"openPositions": 1}},
         "positionLifecycle": {"summary": {"status": "open"}, "timeline": []},
         "accountImpact": {"openPositions": 1, "grossExposure": 8.6, "netExposure": 8.6},

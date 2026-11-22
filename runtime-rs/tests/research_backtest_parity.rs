@@ -28,6 +28,77 @@ struct Fixture {
 }
 
 #[test]
+fn no_trade_parameter_study_preserves_unavailable_evidence_across_restart() {
+    let fixture = fixture_with_expressions(
+        "robustness-no-trades",
+        "bar.close > 999000000000",
+        "bar.close < 0",
+    );
+    let created = fixture
+        .service
+        .handle_http("POST", "/backtests", fixture.request.clone());
+    assert_eq!(created.status, 202, "{created:#?}");
+    let source_id = text(&created.body, "runId");
+    let source = fixture.service.handle_http(
+        "POST",
+        "/backtests:process",
+        json!({"worker":"no-trade-source"}),
+    );
+    assert_eq!(source.body["status"], "completed", "{source:#?}");
+    let report =
+        fixture
+            .service
+            .handle_http("GET", &format!("/backtests/{source_id}/report"), json!({}));
+    assert_eq!(report.status, 200, "{report:#?}");
+    assert_eq!(report.body["report"]["trades"], json!([]));
+    let request = json!({
+        "sourceRunId":source_id,
+        "studyKind":"parameter_sensitivity",
+        "assumptions":{"study":"parameter_sensitivity","input":{
+            "cases":[{"sourceRunId":source_id,"parameters":{},
+                "tradeReturns":[0.99],"evidenceRefs":["untrusted-caller"]}],
+            "topCount":1,"plateauToleranceRatio":0.05}},
+        "budget":{"maximumSamples":8,"maximumGridPoints":1,"maximumWindows":1,
+            "maximumScenarios":1,"maximumOutputBytes":1000000,"maximumAttempts":2},
+        "deterministicSeed":7,"idempotencyKey":"no-trade-study"
+    });
+    let queued = fixture
+        .service
+        .handle_http("POST", "/robustness-runs", request.clone());
+    assert_eq!(queued.status, 202, "{queued:#?}");
+    let run_id = text(&queued.body, "runId");
+    let completed = fixture.service.handle_http(
+        "POST",
+        "/robustness-runs:process",
+        json!({"runId":run_id,"worker":"no-trade-study-worker"}),
+    );
+    assert_eq!(completed.body["state"], "completed", "{completed:#?}");
+    let output = &completed.body["result"]["content"]["output"];
+    assert_eq!(output["status"], "unavailable");
+    assert_eq!(output["output"]["study"], "unavailable");
+    assert!(output["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|value| value["code"] == "parameter_case_returns_missing"));
+    assert!(output["output"].get("result").is_none());
+    assert_eq!(output["sourceBindings"]["runId"], source_id);
+    let reopened = TradeAssemblyService::test_local(&fixture.db);
+    let fetched = reopened.handle_http("GET", &format!("/robustness-runs/{run_id}"), json!({}));
+    assert_eq!(fetched.body["resultHash"], completed.body["resultHash"]);
+    let repeated = reopened.handle_http("POST", "/robustness-runs", request);
+    assert_eq!(repeated.body["runId"], run_id);
+    assert_eq!(reopened.runtime().robustness.list_runs().unwrap().len(), 1);
+    let replay = reopened.handle_http(
+        "POST",
+        &format!("/robustness-runs/{run_id}/replay"),
+        json!({"idempotencyKey":"no-trade-replay"}),
+    );
+    assert_eq!(replay.body["status"], "verified", "{replay:#?}");
+    assert_eq!(replay.body["resultHash"], completed.body["resultHash"]);
+}
+
+#[test]
 fn durable_robustness_run_executes_real_backtest_evidence_and_survives_restart() {
     let fixture = fixture("robustness-durable");
     let created_backtest =

@@ -820,9 +820,9 @@ fn map_source(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    if trades.is_empty() {
-        return Err("robustness_source_trades_unavailable".to_string());
-    }
+    // A verified completed backtest can legitimately have no trades. Preserve
+    // that evidence so each study returns its explicit unavailable result;
+    // retrying the worker cannot create missing returns in an immutable source.
     Ok(VerifiedBacktest {
         verification: VerificationStatus::IntegrityVerifiedCompleted,
         bindings: SourceBindings {

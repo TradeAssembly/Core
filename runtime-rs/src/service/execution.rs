@@ -2035,6 +2035,12 @@ pub(crate) fn activate(service: &TradeAssemblyService, body: Value) -> Value {
         ),
     ];
     if !external_agent(&config) && !typed::is_typed(&config) {
+        writes.push(write(
+            STATE_NS,
+            &activation_id,
+            scheduler.clone(),
+            "activation-scheduler",
+        ));
         writes.push(write(STATE_NS, "current", scheduler.clone(), "scheduler"));
     }
     let mut expectations = vec![StorageExpectation::new(
@@ -2272,12 +2278,7 @@ pub(crate) fn deactivate(service: &TradeAssemblyService, body: Value) -> Value {
             "execution.activation.deactivated",
         );
     }
-    let state = scheduler_status(service);
-    if state["activationId"].as_str() == Some(&activation_id)
-        || state["activation_id"].as_str() == Some(&activation_id)
-    {
-        let _ = scheduler_stop(service);
-    }
+    stop_scheduler_for_activation(service, &activation_id);
     json!({"activationId": activation_id, "executionRunId": run_id, "status": "deactivated", "run": run})
 }
 
@@ -2924,12 +2925,91 @@ fn control_actor(body: &Value) -> Value {
 }
 
 fn stop_scheduler_for_activation(service: &TradeAssemblyService, activation_id: &str) {
-    let state = scheduler_status(service);
-    if state["activationId"].as_str() == Some(activation_id)
-        || state["activation_id"].as_str() == Some(activation_id)
-    {
-        let _ = scheduler_stop(service);
+    let mut state = scheduler_state_for_activation(service, activation_id);
+    if let Some(run) = get(service, RUNS_NS, &run_id_for_activation(activation_id)) {
+        let next_cycle = run["cycle"].as_u64().unwrap_or(0) + 1;
+        let _ = service
+            .runtime()
+            .scheduler
+            .cancel(&execution_schedule_key(activation_id, next_cycle));
     }
+    state["running"] = json!(false);
+    state["state"] = json!("stopped");
+    persist_activation_scheduler(service, activation_id, state, "scheduler.stopped");
+    service.runtime().scheduler_wake.signal();
+}
+
+// `current` is the legacy status selection, never the authority for another
+// activation's worker. Per-activation state is committed with the activation.
+fn scheduler_state_for_activation(service: &TradeAssemblyService, activation_id: &str) -> Value {
+    get(service, STATE_NS, activation_id).unwrap_or_else(|| {
+        let legacy = scheduler_status(service);
+        if legacy["activationId"].as_str() == Some(activation_id)
+            || legacy["activation_id"].as_str() == Some(activation_id)
+        {
+            legacy
+        } else {
+            json!({"activationId": activation_id, "running": false, "state": "unavailable"})
+        }
+    })
+}
+
+fn persist_activation_scheduler(
+    service: &TradeAssemblyService,
+    activation_id: &str,
+    state: Value,
+    event: &str,
+) {
+    persist(service, STATE_NS, activation_id, state.clone(), event);
+    let selected = scheduler_status(service);
+    if selected["activationId"].as_str() == Some(activation_id)
+        || selected["activation_id"].as_str() == Some(activation_id)
+    {
+        persist(service, STATE_NS, "current", state, event);
+    }
+}
+
+// Completion metadata is conditional: a concurrent Stop or reconfiguration wins.
+fn update_activation_scheduler(
+    service: &TradeAssemblyService,
+    activation_id: &str,
+    expected: Value,
+    state: Value,
+    event: &str,
+) {
+    let context = SideEffectContext::new(
+        AuthorityContext::local_cli(),
+        IdempotencyKey::new(format!(
+            "{event}:{activation_id}:{}",
+            short_hash(&hash_value(&state))
+        ))
+        .expect("valid scheduler update key"),
+    );
+    if !matches!(
+        service.runtime().storage.compare_and_put_json(
+            STATE_NS,
+            activation_id,
+            expected,
+            state.clone(),
+            &context
+        ),
+        Ok(ComparePutOutcome::Updated)
+    ) {
+        return;
+    }
+    let selected = scheduler_status(service);
+    if selected["activationId"].as_str() == Some(activation_id)
+        || selected["activation_id"].as_str() == Some(activation_id)
+    {
+        let _ = service.runtime().storage.compare_and_put_json(
+            STATE_NS,
+            "current",
+            selected,
+            state.clone(),
+            &context,
+        );
+    }
+    let _ = service.runtime().record_side_effect(event, state, &context);
 }
 
 fn persist_control_value(
@@ -3021,6 +3101,13 @@ pub(crate) fn scheduler_start(service: &TradeAssemblyService, body: Value) -> Va
     persist(
         service,
         STATE_NS,
+        &activation_id,
+        state.clone(),
+        "scheduler.started",
+    );
+    persist(
+        service,
+        STATE_NS,
         "current",
         state.clone(),
         "scheduler.started",
@@ -3031,29 +3118,14 @@ pub(crate) fn scheduler_start(service: &TradeAssemblyService, body: Value) -> Va
 }
 
 pub(crate) fn scheduler_stop(service: &TradeAssemblyService) -> Value {
-    let mut state = scheduler_status(service);
+    let state = scheduler_status(service);
     if let Some(activation_id) = state["activationId"]
         .as_str()
         .or_else(|| state["activation_id"].as_str())
     {
-        if let Some(run) = get(service, RUNS_NS, &run_id_for_activation(activation_id)) {
-            let next_cycle = run["cycle"].as_u64().unwrap_or(0) + 1;
-            let _ = service
-                .runtime()
-                .scheduler
-                .cancel(&execution_schedule_key(activation_id, next_cycle));
-        }
+        stop_scheduler_for_activation(service, activation_id);
+        return scheduler_state_for_activation(service, activation_id);
     }
-    state["running"] = json!(false);
-    state["state"] = json!("stopped");
-    persist(
-        service,
-        STATE_NS,
-        "current",
-        state.clone(),
-        "scheduler.stopped",
-    );
-    service.runtime().scheduler_wake.signal();
     state
 }
 
@@ -3077,7 +3149,11 @@ pub(crate) fn scheduler_run(service: &TradeAssemblyService, body: Value) -> Valu
         .unwrap_or(30)
         .max(1);
     let target_activation = string_field(&body, &["activationId", "activation_id"]);
-    let interval_seconds = scheduler_status(service)["intervalSeconds"]
+    let initial_state = target_activation
+        .as_deref()
+        .map(|id| scheduler_state_for_activation(service, id))
+        .unwrap_or_else(|| scheduler_status(service));
+    let interval_seconds = initial_state["intervalSeconds"]
         .as_u64()
         .unwrap_or(60)
         .max(1);
@@ -3135,24 +3211,39 @@ pub(crate) fn scheduler_run(service: &TradeAssemblyService, body: Value) -> Valu
         .last()
         .cloned()
         .unwrap_or_else(|| json!({"status": "idle", "lease": {"acquired": false, "idle": true}}));
-    let mut state = scheduler_status(service);
+    let mut state = target_activation
+        .as_deref()
+        .map(|id| scheduler_state_for_activation(service, id))
+        .unwrap_or_else(|| scheduler_status(service));
+    let previous_state = state.clone();
     let completed_iterations = state["iterations"].as_u64().unwrap_or(0) + max_cycles;
-    state["running"] = json!(true);
-    state["state"] = json!("running");
+    // A completed attempt must not undo a concurrent Stop.
+    if state["running"] != false {
+        state["running"] = json!(true);
+        state["state"] = json!("running");
+    }
     state["lastWorkerId"] = json!(worker_id);
     state["iterations"] = json!(completed_iterations);
     state["last_run_id"] = last_tick["executionRunId"].clone();
     state["lastTick"] = last_tick.clone();
     if let Some(activation_id) = target_activation {
         state["activationId"] = json!(activation_id);
+        update_activation_scheduler(
+            service,
+            &activation_id,
+            previous_state,
+            state,
+            "scheduler.tick_completed",
+        );
+    } else {
+        persist(
+            service,
+            STATE_NS,
+            "current",
+            state,
+            "scheduler.tick_completed",
+        );
     }
-    persist(
-        service,
-        STATE_NS,
-        "current",
-        state,
-        "scheduler.tick_completed",
-    );
     json!({
         "cycles": max_cycles,
         "iterations": max_cycles,
@@ -5009,50 +5100,74 @@ fn external_agent(value: &Value) -> bool {
     orchestrator_kind(value) == "external_agent"
 }
 
-fn active_runs(service: &TradeAssemblyService) -> Vec<Value> {
-    execution_runs(service, None)
-        .into_iter()
-        .filter(|run| run["state"].as_str() == Some("active"))
-        .collect()
+fn recover_activation_scheduler(
+    service: &TradeAssemblyService,
+    run: &Value,
+    activation_id: &str,
+) -> Value {
+    let mut state = scheduler_state_for_activation(service, activation_id);
+    if get(service, STATE_NS, activation_id).is_none() {
+        // Upgrade legacy workspaces where starting another activation
+        // overwrote `current`. Recover only durable, nonterminal local runs;
+        // retain an explicit legacy scheduler Stop for its selected run.
+        if state["state"] == "unavailable" {
+            let config = run["configId"]
+                .as_str()
+                .and_then(|id| get(service, CONFIGS_NS, id))
+                .unwrap_or(Value::Null);
+            let interval = config["schedulerIntervalSeconds"]
+                .as_u64()
+                .unwrap_or(60)
+                .max(1);
+            state = json!({"running":true,"state":"running","activationId":activation_id,
+                "intervalSeconds":interval,"workerId":"worker-local-recovered",
+                "workerMode":"local-background-thread","continuousExecution":true});
+        }
+        persist(
+            service,
+            STATE_NS,
+            activation_id,
+            state.clone(),
+            "scheduler.activation_state_migrated",
+        );
+    }
+    state
 }
 
 pub(crate) fn resume_local_scheduler_workers(service: &TradeAssemblyService) {
     if !service.automatic_execution_worker {
         return;
     }
-    let state = scheduler_status(service);
-    if !state["running"].as_bool().unwrap_or(false) {
-        return;
-    }
-    let Some(activation_id) = state["activationId"]
-        .as_str()
-        .or_else(|| state["activation_id"].as_str())
-        .filter(|activation_id| {
-            active_runs(service)
-                .iter()
-                .any(|run| run["activationId"].as_str() == Some(*activation_id))
-        })
-    else {
-        return;
-    };
-    if let Some(run) = get(service, RUNS_NS, &run_id_for_activation(activation_id)) {
+    for run in execution_runs(service, None) {
+        if !matches!(run["state"].as_str(), Some("active" | "paused"))
+            || external_agent(&run)
+            || typed::is_typed(&run)
+        {
+            continue;
+        }
+        let Some(activation_id) = run["activationId"].as_str() else {
+            continue;
+        };
+        let state = recover_activation_scheduler(service, &run, activation_id);
+        if state["running"] != true {
+            continue;
+        }
         if let Some(strategy_id) = run["strategyId"].as_str() {
             super::strategy::materialize_default_version(service, strategy_id);
         }
+        let worker_id = state["workerId"]
+            .as_str()
+            .unwrap_or("worker-local-recovered")
+            .to_string();
+        let interval_seconds = state["intervalSeconds"].as_u64().unwrap_or(60).max(1);
+        let _ = capture_scheduler_handoff(service, activation_id, None);
+        start_local_scheduler_worker(
+            service.clone(),
+            activation_id.to_string(),
+            worker_id,
+            interval_seconds,
+        );
     }
-    let worker_id = state["workerId"]
-        .as_str()
-        .unwrap_or("worker-local-recovered")
-        .to_string();
-    let interval_seconds = state["intervalSeconds"].as_u64().unwrap_or(60).max(1);
-    // Overwrite a previous boot's capture before the recovered worker starts.
-    let _ = capture_scheduler_handoff(service, activation_id, None);
-    start_local_scheduler_worker(
-        service.clone(),
-        activation_id.to_string(),
-        worker_id,
-        interval_seconds,
-    );
 }
 
 fn start_local_scheduler_worker(
@@ -5124,7 +5239,7 @@ fn start_local_scheduler_worker(
             if wake.wait(observed, delay).1 {
                 continue;
             }
-            let state = scheduler_status(&service);
+            let state = scheduler_state_for_activation(&service, &activation_id);
             if !state["running"].as_bool().unwrap_or(false) {
                 break;
             }
@@ -5291,7 +5406,7 @@ pub(crate) fn read_scheduler_handoff(
     service
         .require_object("execution_activation", activation_id)
         .map_err(|_| "object_not_available".to_string())?;
-    let scheduler = scheduler_status(service);
+    let scheduler = scheduler_state_for_activation(service, activation_id);
     let selected = scheduler["activationId"].as_str() == Some(activation_id)
         || scheduler["activation_id"].as_str() == Some(activation_id);
     let status = if external_agent(run) {
@@ -5568,6 +5683,11 @@ fn process_execution_tick(
         .and_then(Value::as_str)
         .ok_or_else(|| "execution tick activation is missing".to_string())?
         .to_string();
+    let interval_seconds = scheduler_state_for_activation(service, &activation_id)
+        ["intervalSeconds"]
+        .as_u64()
+        .unwrap_or(interval_seconds)
+        .max(1);
     let cycle = work
         .payload
         .get("cycle")
@@ -5795,17 +5915,18 @@ fn finalize_scheduled_tick(
         next_cycle,
         next_execution_due(work.due_at_ms, interval_seconds),
     )?;
-    let mut state = scheduler_status(service);
+    let mut state = scheduler_state_for_activation(service, activation_id);
     if state["activationId"].as_str() == Some(activation_id)
         || state["activation_id"].as_str() == Some(activation_id)
     {
+        let previous_state = state.clone();
         state["nextCycle"] = json!(next_cycle);
         state["nextScheduleKey"] = json!(execution_schedule_key(activation_id, next_cycle));
         state["lastCompletedCycle"] = json!(cycle);
-        persist(
+        update_activation_scheduler(
             service,
-            STATE_NS,
-            "current",
+            activation_id,
+            previous_state,
             state,
             "scheduler.schedule_advanced",
         );
@@ -6817,7 +6938,7 @@ fn chart_from_evidence(
 }
 
 fn scheduler_for_activation(service: &TradeAssemblyService, activation_id: &str) -> Value {
-    let mut scheduler = scheduler_status(service);
+    let mut scheduler = scheduler_state_for_activation(service, activation_id);
     let selected = scheduler["activationId"].as_str() == Some(activation_id)
         || scheduler["activation_id"].as_str() == Some(activation_id);
     if selected {
@@ -7331,6 +7452,45 @@ fn slug(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_scheduler_recovery_preserves_selected_stop_and_other_run_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir
+            .path()
+            .join("legacy-scheduler.sqlite")
+            .to_string_lossy()
+            .into_owned();
+        let service =
+            TradeAssemblyService::from_runtime(&db, crate::adapters::local::test_runtime(&db));
+        persist(
+            &service,
+            STATE_NS,
+            "current",
+            json!({"activationId":"stopped", "running":false,"state":"stopped","intervalSeconds":3}),
+            "test.legacy",
+        );
+        persist(
+            &service,
+            CONFIGS_NS,
+            "config",
+            json!({"schedulerIntervalSeconds":7}),
+            "test.config",
+        );
+        let stopped = recover_activation_scheduler(&service, &json!({}), "stopped");
+        assert_eq!(stopped["running"], false);
+        let recovered =
+            recover_activation_scheduler(&service, &json!({"configId":"config"}), "other");
+        assert_eq!(recovered["running"], true);
+        assert_eq!(recovered["intervalSeconds"], 7);
+        assert_eq!(scheduler_status(&service)["activationId"], "stopped");
+        stop_scheduler_for_activation(&service, "other");
+        assert_eq!(
+            recover_activation_scheduler(&service, &json!({"configId":"config"}), "other")
+                ["running"],
+            false
+        );
+    }
 
     #[test]
     fn research_configuration_identity_uses_authenticated_owner_scope() {

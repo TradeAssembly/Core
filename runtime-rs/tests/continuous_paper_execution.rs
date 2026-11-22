@@ -2475,3 +2475,105 @@ fn expired_worker_lease_transfers_one_tick_and_one_side_effect_to_the_new_owner(
     assert_eq!(attempts[0]["state"], "completed");
     assert_eq!(orders_for_activation(&service, activation_id).len(), 1);
 }
+
+fn two_background_deployments_progress(reopen: bool) {
+    let suffix = if reopen {
+        "two-background-reopen"
+    } else {
+        "two-background-start"
+    };
+    let db = test_db(suffix);
+    let _ = std::fs::remove_file(&db);
+    let setup = if reopen {
+        TradeAssemblyService::test_local_with_explicit_execution_driver(&db)
+    } else {
+        TradeAssemblyService::test_local(&db)
+    };
+    let first = activate(&setup, suffix);
+    let strategy = duplicate_published_strategy(&setup, suffix, "BTC/USD");
+    let second = activate_strategy(&setup, &strategy, "BTC/USD", suffix);
+    let ids = [
+        first["activationId"].as_str().unwrap().to_owned(),
+        second["activationId"].as_str().unwrap().to_owned(),
+    ];
+    for id in &ids {
+        let started = setup.handle_http(
+            "POST",
+            "/scheduler/start",
+            json!({"activationId":id,"intervalSeconds":1}),
+        );
+        assert_eq!(started.status, 200, "{:#}", started.body);
+    }
+    let service = if reopen {
+        drop(setup);
+        TradeAssemblyService::test_local(&db)
+    } else {
+        setup
+    };
+    let cycle = |id: &str| {
+        service
+            .runtime()
+            .storage
+            .get_json("execution_runs", &format!("run_{id}"))
+            .unwrap()
+            .unwrap()["cycle"]
+            .as_u64()
+            .unwrap_or(0)
+    };
+    let baseline = [cycle(&ids[0]), cycle(&ids[1])];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    while (cycle(&ids[0]) < baseline[0] + 2 || cycle(&ids[1]) < baseline[1] + 2)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let observed = [cycle(&ids[0]), cycle(&ids[1])];
+    let stopped = service.handle_http(
+        "POST",
+        "/product/strategy-execution-activations/control",
+        json!({"activationId":ids[0],"action":"stop"}),
+    );
+    let second_before = cycle(&ids[1]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while cycle(&ids[1]) <= second_before && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let second_after = cycle(&ids[1]);
+    let state_first = service
+        .runtime()
+        .storage
+        .get_json("scheduler_state", &ids[0])
+        .unwrap();
+    let state_second = service
+        .runtime()
+        .storage
+        .get_json("scheduler_state", &ids[1])
+        .unwrap();
+    // Stop both workers before assertions, including on a regression failure.
+    service.handle_http(
+        "POST",
+        "/product/strategy-execution-activations/control",
+        json!({"activationId":ids[1],"action":"stop"}),
+    );
+    assert_eq!(stopped.status, 200);
+    assert!(
+        observed[0] >= baseline[0] + 2 && observed[1] >= baseline[1] + 2,
+        "both deployments must advance: baseline={baseline:?}, observed={observed:?}"
+    );
+    assert!(
+        second_after > second_before,
+        "stopping one deployment must leave the other running"
+    );
+    assert_eq!(state_first.unwrap()["running"], false);
+    assert_eq!(state_second.unwrap()["running"], true);
+}
+
+#[test]
+fn two_background_deployments_continue_after_second_start() {
+    two_background_deployments_progress(false);
+}
+
+#[test]
+fn restart_resumes_both_background_deployments() {
+    two_background_deployments_progress(true);
+}

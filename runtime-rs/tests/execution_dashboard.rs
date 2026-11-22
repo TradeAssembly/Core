@@ -1487,3 +1487,67 @@ fn stop_and_emergency_stop_do_not_silently_cancel_or_liquidate() {
         assert_eq!(value["status"], "open");
     }
 }
+
+#[test]
+fn supervision_latest_window_preserves_forward_history_and_activation_scope() {
+    let db = test_db("latest-window");
+    let _ = std::fs::remove_file(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
+    let activation = activate(&service, "latest-window");
+    let id = activation["activationId"].as_str().unwrap();
+    // Seed durable observations beyond the former 100-event ceiling.
+    for sequence in 1001..=1125 {
+        for owner in [id, "foreign-activation"] {
+            let key = format!("{owner}:{sequence}");
+            put(
+                &service,
+                "execution_events",
+                &key,
+                json!({
+                    "eventId": key, "activationId": owner, "sequence": sequence,
+                    "eventType": "execution.tick.completed", "status": "completed",
+                }),
+            );
+        }
+    }
+    let count = namespace_count(&service, "execution_events");
+    let read = |extra: Value| {
+        let mut query =
+            json!({"strategyId":"strat_local_btc_demo", "activationId":id, "eventLimit":100});
+        query
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let response =
+            service.handle_http("POST", "/product/strategies/execution-workspace", query);
+        assert_eq!(response.status, 200, "{}", response.body);
+        response.body
+    };
+    let latest = read(json!({"eventWindow":"latest"}));
+    let events = latest["events"].as_array().unwrap();
+    assert_eq!(events.len(), 100);
+    assert_eq!(events[0]["sequence"], 1026);
+    assert_eq!(events[99]["sequence"], 1125);
+    assert!(events.iter().all(|event| event["activationId"] == id));
+    assert_eq!(latest["snapshot"]["cursor"]["nextSequence"], 1125);
+    let forward = read(json!({"afterSequence":1000}));
+    assert_eq!(forward["events"][0]["sequence"], 1001);
+    assert_eq!(forward["events"][99]["sequence"], 1100);
+    assert_eq!(
+        read(json!({"eventWindow":"latest", "afterSequence":1000}))["events"],
+        forward["events"]
+    );
+    assert_eq!(
+        read(json!({"eventWindow":"latest", "afterSequence":1125}))["events"],
+        json!([])
+    );
+    assert_eq!(
+        read(json!({"event_window":"latest", "eventLimit":500}))["events"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["sequence"],
+        1125
+    );
+    assert_eq!(namespace_count(&service, "execution_events"), count);
+}

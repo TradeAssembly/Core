@@ -3289,17 +3289,29 @@ pub(crate) fn workspace(service: &TradeAssemblyService, strategy_id: &str, query
         .and_then(Value::as_u64)
         .unwrap_or(100)
         .clamp(1, 500) as usize;
-    let after_sequence = query
+    let cursor_sequence = query
         .get("afterSequence")
         .or_else(|| query.get("after_sequence"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+        .and_then(Value::as_u64);
+    let after_sequence = cursor_sequence.unwrap_or(0);
+    // Supervision needs the tail; explicit cursors retain forward history semantics.
+    let latest_window = cursor_sequence.is_none()
+        && string_field(query, &["eventWindow", "event_window"]).as_deref() == Some("latest");
     let events = activation_id
         .as_deref()
         .map(|id| {
-            events_for(service, id)
+            let events = events_for(service, id)
                 .into_iter()
                 .filter(|event| event["sequence"].as_u64().unwrap_or(0) > after_sequence)
+                .collect::<Vec<_>>();
+            let offset = if latest_window {
+                events.len().saturating_sub(event_limit)
+            } else {
+                0
+            };
+            events
+                .into_iter()
+                .skip(offset)
                 .take(event_limit)
                 .collect::<Vec<_>>()
         })

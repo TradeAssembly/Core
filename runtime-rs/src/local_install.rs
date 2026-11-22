@@ -3,6 +3,9 @@
 //! This module deliberately does not supervise a process. It prepares private
 //! state and returns the exact command the caller may execute in the foreground.
 
+mod compatibility;
+mod update;
+
 use crate::finance_authority::{
     REQUIRED_WARDEN_SERVICE_VERSION, TRADEASSEMBLY_PEP_MANIFEST, TRADEASSEMBLY_POLICY_BUNDLE,
 };
@@ -28,10 +31,6 @@ const KEY_ID: &str = "tradeassembly-local-key";
 const SCHEMA: &str = "tradeassembly.local-installation.v1";
 const SETUP_SCHEMA: &str = "tradeassembly.local-setup.v1";
 const TIMEOUT: Duration = Duration::from_secs(30);
-const STUDIO_PREDECESSOR_WARDEN: &str =
-    "7d1e69e50b91b442e1ce8824b4ce59bbb02b27ba394dee61db88d2f3ca0b0653";
-const STUDIO_PATCHED_WARDEN: &str =
-    "7b4476a979f0b740606c42ed81423d0ff491c26c48ac093ea12d2b4bfb36505c";
 // Approved pre-versioned Studio and Core candidate pairs. Match the complete
 // pair so a partial or edited installation cannot enter the migration lane.
 const LEGACY_POLICY_PAIRS: [(&str, &str); 3] = [
@@ -49,7 +48,7 @@ const LEGACY_POLICY_PAIRS: [(&str, &str); 3] = [
     ),
 ];
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Installation {
     schema_version: String,
@@ -77,12 +76,11 @@ pub fn prepare(state_dir: &Path, warden_binary: &Path, port: u16) -> Result<Valu
         if saved.schema_version != SCHEMA
             || saved.service_version != REQUIRED_WARDEN_SERVICE_VERSION
             || saved.executable != binary.display().to_string()
-            || !matches_warden_digest(&saved.sha256, &digest, &binary)
             || saved.port != port
         {
             return Err("local_installation_integrity_failed".into());
         }
-        verify_version(&binary)?;
+        update::verify(&state, &saved, &binary, &digest)?;
         saved
     } else {
         for entry in fs::read_dir(&state).map_err(|_| "local_install_state_unavailable")? {
@@ -260,12 +258,10 @@ fn verified_policy_installation(state: &Path) -> Result<Installation, String> {
         return Err("local_installation_record_invalid".into());
     }
     let binary = PathBuf::from(&installation.executable);
-    if !binary.is_absolute()
-        || !matches_warden_digest(&installation.sha256, &sha256_file(&binary)?, &binary)
-    {
+    if !binary.is_absolute() {
         return Err("local_installation_integrity_failed".into());
     }
-    verify_version(&binary)?;
+    update::verify(state, &installation, &binary, &sha256_file(&binary)?)?;
     let database = state.join("warden.sqlite");
     reject_symlinks(&database)?;
     let key = state.join("signing.seed");
@@ -277,26 +273,16 @@ fn verified_policy_installation(state: &Path) -> Result<Installation, String> {
     Ok(installation)
 }
 
-fn matches_warden_digest(expected: &str, actual: &str, warden: &Path) -> bool {
-    expected == actual
-        || (cfg!(all(target_os = "macos", target_arch = "aarch64"))
-            && std::env::current_exe().ok().is_some_and(|core| {
-                qualified_studio_warden_pair(expected, actual, warden, &core)
-                    && fs::canonicalize(warden).is_ok_and(|canonical| canonical == warden)
-            }))
-}
-
-// Both exact binaries verified the previous Studio's signed receipts and the
-// selected policy. Keep the enrolled digest so restoring that app at the same
-// path keeps working. Standalone setup and unfamiliar packages stay exact-only.
-fn qualified_studio_warden_pair(expected: &str, actual: &str, warden: &Path, core: &Path) -> bool {
-    expected == STUDIO_PREDECESSOR_WARDEN
-        && actual == STUDIO_PATCHED_WARDEN
-        && core.is_absolute()
-        && core.file_name().is_some_and(|name| name == "tradeassembly")
-        && core.parent().is_some_and(|bin| {
-            bin.ends_with("Contents/Resources/payload/runtime/bin") && warden == bin.join("warden")
-        })
+/// Admit an authenticated compatible replacement without changing enrollment.
+/// The caller owns artifact authentication and stopping the existing service.
+pub fn authorize_update(
+    state_dir: &Path,
+    binary: &Path,
+    port: u16,
+    enrolled: &str,
+    candidate: &str,
+) -> Result<(), String> {
+    update::admit(state_dir, binary, port, enrolled, candidate)
 }
 
 /// Stage this runtime's policy without rewriting runtime configuration.
@@ -896,37 +882,6 @@ fn symlink_metadata(path: &Path) -> Result<fs::Metadata, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_the_qualified_same_bundle_studio_warden_replacement_is_allowed() {
-        let bin = Path::new(
-            "/Applications/TradeAssembly Studio.app/Contents/Resources/payload/runtime/bin",
-        );
-        let core = bin.join("tradeassembly");
-        let warden = bin.join("warden");
-        let old = STUDIO_PREDECESSOR_WARDEN;
-        let new = STUDIO_PATCHED_WARDEN;
-        assert!(qualified_studio_warden_pair(old, new, &warden, &core));
-        assert!(!qualified_studio_warden_pair(new, old, &warden, &core));
-        assert!(!qualified_studio_warden_pair(
-            old, "unknown", &warden, &core
-        ));
-        assert!(!qualified_studio_warden_pair(
-            "unknown", new, &warden, &core
-        ));
-        assert!(!qualified_studio_warden_pair(
-            old,
-            new,
-            Path::new("/tmp/warden"),
-            &core
-        ));
-        assert!(!qualified_studio_warden_pair(
-            old,
-            new,
-            Path::new("/tmp/bin/warden"),
-            Path::new("/tmp/bin/tradeassembly")
-        ));
-    }
 
     #[test]
     fn local_install_test_child() {

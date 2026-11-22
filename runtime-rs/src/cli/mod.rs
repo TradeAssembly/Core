@@ -43,6 +43,12 @@ pub enum Command {
         warden_binary: Option<PathBuf>,
         #[arg(long, default_value_t = 8181)]
         warden_port: u16,
+        /// Explicitly authorize a verified replacement of this enrolled digest.
+        #[arg(long, requires = "authorize_warden_sha256")]
+        enrolled_warden_sha256: Option<String>,
+        /// Exact authenticated candidate digest; compatibility is checked separately.
+        #[arg(long, requires = "enrolled_warden_sha256")]
+        authorize_warden_sha256: Option<String>,
     },
     /// Run this installation's deterministic policy service.
     Policy {
@@ -295,14 +301,28 @@ pub fn run_installation_command(cli: &Cli) -> Option<i32> {
             state_dir,
             warden_binary,
             warden_port,
+            enrolled_warden_sha256,
+            authorize_warden_sha256,
         } => {
             let binary = warden_binary.clone().map(Ok).unwrap_or_else(|| {
                 std::env::current_exe()
                     .map(|path| path.with_file_name("warden"))
                     .map_err(|_| "installation_executable_unavailable".to_string())
             });
-            binary
-                .and_then(|binary| crate::local_install::prepare(state_dir, &binary, *warden_port))
+            binary.and_then(|binary| {
+                if let (Some(enrolled), Some(candidate)) =
+                    (enrolled_warden_sha256, authorize_warden_sha256)
+                {
+                    crate::local_install::authorize_update(
+                        state_dir,
+                        &binary,
+                        *warden_port,
+                        enrolled,
+                        candidate,
+                    )?;
+                }
+                crate::local_install::prepare(state_dir, &binary, *warden_port)
+            })
         }
         Command::Policy {
             command: PolicyCommand::Prepare { state_dir },

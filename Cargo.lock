@@ -4428,6 +4428,7 @@ dependencies = [
  "rusqlite",
  "rustix 1.1.4",
  "schemars 1.2.1",
+ "semver",
  "serde",
  "serde_json",
  "serde_json_canonicalizer",

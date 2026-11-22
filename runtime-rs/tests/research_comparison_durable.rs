@@ -1058,7 +1058,7 @@ fn comparison_http_surface_exposes_durable_artifact_and_exports_after_restart() 
         refused.body["body"]["error"]["code"],
         "research_execution_binding_mismatch"
     );
-    let mut stale = prepare_request;
+    let mut stale = prepare_request.clone();
     stale["manifestHash"] = json!("sha256:stale");
     let refused = restarted.handle_http(
         "POST",
@@ -1082,7 +1082,9 @@ fn comparison_http_surface_exposes_durable_artifact_and_exports_after_restart() 
             &context("substituted-version"),
         )
         .unwrap();
-    let refused = restarted.handle_http("POST", "/product/strategies/research/promote-to-paper", json!({"strategyId":"strategy-1", "comparisonId":comparison_id, "sourceRunId":"backtest-http-a"}));
+    // Repeat the EXACT earlier request: provenance must be revalidated,
+    // not served from the control-plane mutation replay cache.
+    let refused = restarted.handle_http("POST", "/product/strategies/research/promote-to-paper", prepare_request);
     assert_eq!(
         refused.body["body"]["error"]["code"],
         "research_revision_mismatch"

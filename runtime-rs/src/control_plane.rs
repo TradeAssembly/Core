@@ -1635,6 +1635,7 @@ fn is_read_http_route(method: &str, path: &str) -> bool {
             | "/product/strategies/version-history"
             | "/product/strategies/builder-state"
             | "/product/strategies/research-workspace"
+            | "/product/strategies/research/promote-to-paper"
             | "/product/strategies/execution-workspace"
             | "/product/strategy-execution-configs/activation-readiness"
             | "/product/run-center"
@@ -2092,6 +2093,41 @@ mod tests {
         assert_eq!(redacted["verifier"], "[REDACTED]");
         assert_eq!(redacted["accessToken"], "[REDACTED]");
         assert_eq!(redacted["mode"], "live");
+    }
+
+    #[test]
+    fn paper_selection_revalidates_instead_of_replaying_legacy_mutation_response() {
+        let directory = tempdir().expect("temporary storage");
+        let database = directory.path().join("tradeassembly.db");
+        let storage = LocalSqliteStorage::new(database.to_string_lossy());
+        let authority = TestFinanceAuthority;
+        let body = json!({"strategyId":"strategy", "comparisonId":"comparison",
+            "sourceRunId":"run", "manifestHash":"sha256:manifest"});
+        let current = http_envelope("http", "POST",
+            "/product/strategies/research/promote-to-paper", &body).unwrap();
+        // Retained installations have a completed command from when this
+        // read-only resolver was incorrectly classified as a mutation.
+        let mut legacy = current.clone();
+        legacy.side_effect_class = "research".into();
+        prepare_command(&storage, &authority, legacy.clone()).unwrap();
+        complete_command_with_body(&storage, &authority, &legacy, 200,
+            Some(json!({"body":{"status":"prepared","researchSelection":{
+                "strategyVersionId":"version", "strategySpecVersion":"3.0"}}}))).unwrap();
+        let reread = prepare_command(&storage, &authority, current.clone()).unwrap();
+        assert_eq!(current.side_effect_class, "read");
+        assert!(!reread.duplicate);
+        assert!(reread.response_body.is_none());
+        assert!(reread.response_status.is_none());
+        let graphql = graphql_envelope(&json!({
+            "operationName":"PromoteStrategyResearchToPaper",
+            "query":"mutation PromoteStrategyResearchToPaper { promoteStrategyResearchToPaper }",
+            "variables":body,
+        })).unwrap();
+        assert_eq!(graphql.side_effect_class, "read");
+        // Configuration and activation remain mutations with retry protection.
+        for path in ["/product/strategy-execution-configs/save", "/execution/activate"] {
+            assert_ne!(http_envelope("http", "POST", path, &json!({})).unwrap().side_effect_class, "read");
+        }
     }
 
     #[test]

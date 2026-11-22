@@ -517,6 +517,16 @@ fn activate_strategy(
     symbol: &str,
     suffix: &str,
 ) -> Value {
+    activate_strategy_with_interval(service, strategy_id, symbol, suffix, 60)
+}
+
+fn activate_strategy_with_interval(
+    service: &TradeAssemblyService,
+    strategy_id: &str,
+    symbol: &str,
+    suffix: &str,
+    interval_seconds: u64,
+) -> Value {
     let saved = service.handle_http(
         "POST",
         "/product/strategy-execution-configs/save",
@@ -525,6 +535,7 @@ fn activate_strategy(
             "mode": "paper",
             "providerRef": "sim",
             "symbol": symbol,
+            "schedulerIntervalSeconds": interval_seconds,
             "riskLimits": {
                 "max_notional": 25.0,
                 "max_order_quantity": 0.00017,
@@ -2489,21 +2500,14 @@ fn two_background_deployments_progress(reopen: bool) {
     } else {
         TradeAssemblyService::test_local(&db)
     };
-    let first = activate(&setup, suffix);
+    let first =
+        activate_strategy_with_interval(&setup, "strat_local_btc_demo", "BTC/USD", suffix, 1);
     let strategy = duplicate_published_strategy(&setup, suffix, "BTC/USD");
-    let second = activate_strategy(&setup, &strategy, "BTC/USD", suffix);
+    let second = activate_strategy_with_interval(&setup, &strategy, "BTC/USD", suffix, 1);
     let ids = [
         first["activationId"].as_str().unwrap().to_owned(),
         second["activationId"].as_str().unwrap().to_owned(),
     ];
-    for id in &ids {
-        let started = setup.handle_http(
-            "POST",
-            "/scheduler/start",
-            json!({"activationId":id,"intervalSeconds":1}),
-        );
-        assert_eq!(started.status, 200, "{:#}", started.body);
-    }
     let service = if reopen {
         drop(setup);
         TradeAssemblyService::test_local(&db)

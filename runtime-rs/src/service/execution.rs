@@ -3445,12 +3445,12 @@ pub(crate) fn workspace(service: &TradeAssemblyService, strategy_id: &str, query
     execution["risk"] = scoped_risk.clone();
     execution["ledger"] = scoped_ledger.clone();
     execution["journal"] = json!({"rows": events.clone(), "totals": scoped_ledger["totals"]});
-    execution["accountImpact"] = json!({
-        "available": scoped_risk["activeNotional"].is_number(),
-        "openPositions": scoped_open_positions.len(),
-        "grossExposure": scoped_risk["activeNotional"],
-        "netExposure": scoped_risk["activeNotional"],
-    });
+    execution["accountImpact"] = if selected_activation_id.is_empty() {
+        json!({"available": false, "reason": "activation_not_selected", "openPositions": 0,
+            "grossExposure": Value::Null, "netExposure": Value::Null})
+    } else {
+        positions::account_impact(&scoped_positions)
+    };
     execution["fillQualityReport"] = json!({
         "available": false,
         "reason": "provider_fill_quotes_unavailable",

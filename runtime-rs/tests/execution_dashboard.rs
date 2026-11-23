@@ -896,6 +896,9 @@ fn dashboard_query_is_pure_activation_scoped_and_evidence_derived() {
         .expect("scoped positions");
     assert_eq!(positions.len(), 1, "{positions:#?}");
     assert_eq!(positions[0]["symbol"], "ETH/USD");
+    assert_eq!(response.body["execution"]["accountImpact"]["grossExposure"], 2350.0);
+    assert_eq!(response.body["execution"]["accountImpact"]["netExposure"], 2350.0);
+
     assert_eq!(
         response.body["execution"]["reconciliation"]["state"],
         "required"

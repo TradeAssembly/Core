@@ -54,8 +54,56 @@ pub(crate) fn reservations(service: &TradeAssemblyService) -> Vec<Value> {
         .list_json(RESERVATIONS_NS)
         .unwrap_or_default()
         .into_iter()
-        .map(|(_, value)| value)
+        .map(|(_, value)| project_reservation(service, value))
         .collect()
+}
+
+// This is a read-model settlement, not a policy-budget mutation. Retain the
+// original reservation record. A full fill is no longer pending order risk only
+// after its exact account/activation position durably records that order.
+fn project_reservation(service: &TradeAssemblyService, mut reservation: Value) -> Value {
+    if reservation["status"].as_str() != Some("reserved") {
+        return reservation;
+    }
+    let Some(order_id) = reservation["order_id"].as_str() else {
+        return reservation;
+    };
+    let Ok(Some(order)) = service
+        .runtime()
+        .storage
+        .get_json("execution_orders", order_id)
+    else {
+        return reservation;
+    };
+    let quantity = order["qty"].as_f64();
+    let filled = order["filled_qty"].as_f64();
+    if order["id"].as_str() != Some(order_id)
+        || order["status"].as_str() != Some("filled")
+        || order["activation_id"] != reservation["activation_id"]
+        || !quantity.is_some_and(|qty| qty > 0.0 && qty.is_finite() && filled == Some(qty))
+    {
+        return reservation;
+    }
+    let Ok(position_key) = positions::position_key(&order) else {
+        return reservation;
+    };
+    let Ok(Some(position)) = service
+        .runtime()
+        .storage
+        .get_json("positions", &position_key)
+    else {
+        return reservation;
+    };
+    if position["appliedOrderRefs"].as_array().is_some_and(|refs| {
+        refs.iter()
+            .any(|reference| reference.as_str() == Some(order_id))
+    }) {
+        reservation["status"] = json!("settled");
+        reservation["storedStatus"] = json!("reserved");
+        reservation["settlementSource"] = json!("durable_position_accounting");
+        reservation["positionRef"] = json!(position_key);
+    }
+    reservation
 }
 
 pub(crate) fn status(service: &TradeAssemblyService) -> Value {
@@ -63,38 +111,34 @@ pub(crate) fn status(service: &TradeAssemblyService) -> Value {
 }
 
 pub(crate) fn reservation_status(reservations: Vec<Value>) -> Value {
+    let reservations = reservations
+        .into_iter()
+        .filter(|reservation| reservation["status"].as_str() == Some("reserved"))
+        .collect::<Vec<_>>();
+    let total = reservations.iter().try_fold(0.0, |sum, reservation| {
+        let notional = reservation["notional"].as_f64()?;
+        let next = sum + notional;
+        (notional >= 0.0 && next.is_finite()).then_some(next)
+    });
     json!({
         "activeCount": reservations.len(),
-        "activeNotional": if reservations.is_empty() { 0.0 } else { 8.6 },
+        "activeNotional": total,
         "activeReservations": reservations,
+        "available": true,
         "status": "ok",
     })
 }
 
 pub(crate) fn status_for_activation(service: &TradeAssemblyService, activation_id: &str) -> Value {
-    let reservations = reservations(service)
-        .into_iter()
-        .filter(|reservation| {
-            (reservation["activation_id"].as_str() == Some(activation_id)
-                || reservation["activationId"].as_str() == Some(activation_id))
-                && reservation["status"].as_str() == Some("reserved")
-        })
-        .collect::<Vec<_>>();
-    let notionals = reservations
-        .iter()
-        .filter_map(|reservation| reservation["notional"].as_f64())
-        .collect::<Vec<_>>();
-    json!({
-        "activeCount": reservations.len(),
-        "activeNotional": if notionals.len() == reservations.len() {
-            json!(notionals.into_iter().sum::<f64>())
-        } else {
-            Value::Null
-        },
-        "activeReservations": reservations,
-        "available": true,
-        "status": "ok",
-    })
+    reservation_status(
+        reservations(service)
+            .into_iter()
+            .filter(|reservation| {
+                reservation["activation_id"].as_str() == Some(activation_id)
+                    || reservation["activationId"].as_str() == Some(activation_id)
+            })
+            .collect(),
+    )
 }
 
 pub(crate) fn release_for_order_refs(
@@ -510,6 +554,119 @@ fn slug(value: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod reservation_tests {
+    use super::*;
+
+    #[test]
+    fn totals_only_include_pending_known_notionals() {
+        let pending = json!({"status": "reserved", "notional": 12.5});
+        let released = json!({"status": "released", "notional": 100.0});
+        let settled = json!({"status": "settled", "notional": 50.0});
+        let total = reservation_status(vec![pending.clone(), pending, released, settled]);
+        assert_eq!(total["activeCount"], 2);
+        assert_eq!(total["activeNotional"], 25.0);
+        assert_eq!(reservation_status(vec![])["activeNotional"], 0.0);
+        for notional in [Value::Null, json!(-1.0), json!("unknown")] {
+            let total =
+                reservation_status(vec![json!({"status": "reserved", "notional": notional})]);
+            assert_eq!(total["activeCount"], 1);
+            assert!(total["activeNotional"].is_null());
+        }
+    }
+
+    #[test]
+    fn settlement_requires_full_fill_and_exact_durable_position_after_restart() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("risk-settlement-{}-{stamp}.db", std::process::id()));
+        let service = TradeAssemblyService::test_local(path.to_string_lossy().to_string());
+        let context = SideEffectContext::new(
+            AuthorityContext::local_cli(),
+            IdempotencyKey::new("risk-settlement-fixture").unwrap(),
+        );
+        let reservation = json!({"id": "risk_order", "order_id": "order", "activation_id": "activation", "status": "reserved"});
+        let order = json!({"id": "order", "activation_id": "activation", "account_ref": "account://sim/paper", "symbol": "BTC/USD", "qty": 1.0, "filled_qty": 1.0, "status": "filled"});
+        let key = positions::position_key(&order).unwrap();
+        let storage = &service.runtime().storage;
+        storage
+            .put_json(RESERVATIONS_NS, "order", reservation.clone(), &context)
+            .unwrap();
+        storage
+            .put_json("execution_orders", "order", order.clone(), &context)
+            .unwrap();
+        assert_eq!(
+            status(&service)["activeCount"],
+            1,
+            "a fill without accounting stays reserved"
+        );
+        storage
+            .put_json(
+                "positions",
+                &key,
+                json!({"appliedOrderRefs": ["different-order"]}),
+                &context,
+            )
+            .unwrap();
+        assert_eq!(status(&service)["activeCount"], 1);
+        storage
+            .put_json(
+                "positions",
+                &key,
+                json!({"appliedOrderRefs": ["order"], "status": "closed", "qty": 0.0}),
+                &context,
+            )
+            .unwrap();
+        assert_eq!(
+            status(&service)["activeCount"],
+            0,
+            "closed positions retain accounting evidence"
+        );
+        assert_eq!(
+            status_for_activation(&service, "activation")["activeNotional"],
+            0.0
+        );
+        for (field, value) in [
+            ("status", json!("partially_filled")),
+            ("status", json!("reconciliation_required")),
+            ("status", json!("submission_failed")),
+            ("filled_qty", json!(0.5)),
+            ("activation_id", json!("different-activation")),
+            ("account_ref", json!("account://other/paper")),
+        ] {
+            let mut uncertain = order.clone();
+            uncertain[field] = value;
+            storage
+                .put_json("execution_orders", "order", uncertain, &context)
+                .unwrap();
+            assert_eq!(status(&service)["activeCount"], 1, "{field}");
+        }
+        storage
+            .put_json("execution_orders", "order", order, &context)
+            .unwrap();
+        let reopened = TradeAssemblyService::test_local(path.to_string_lossy().to_string());
+        assert_eq!(status(&reopened)["activeCount"], 0);
+        let projected = reservations(&reopened);
+        assert_eq!(projected[0]["status"], "settled");
+        assert_eq!(
+            projected[0]["settlementSource"],
+            "durable_position_accounting"
+        );
+        assert_eq!(
+            reopened
+                .runtime()
+                .storage
+                .get_json(RESERVATIONS_NS, "order")
+                .unwrap(),
+            Some(reservation),
+            "readback must preserve reservation history"
+        );
+    }
 }
 
 #[cfg(test)]

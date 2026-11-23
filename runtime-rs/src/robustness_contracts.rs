@@ -73,11 +73,17 @@ impl RobustnessSourceBinding {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RobustnessBudget {
+    #[serde(alias = "maximum_samples")]
     pub maximum_samples: u32,
+    #[serde(alias = "maximum_grid_points")]
     pub maximum_grid_points: u32,
+    #[serde(alias = "maximum_windows")]
     pub maximum_windows: u32,
+    #[serde(alias = "maximum_scenarios")]
     pub maximum_scenarios: u32,
+    #[serde(alias = "maximum_output_bytes")]
     pub maximum_output_bytes: u64,
+    #[serde(alias = "maximum_attempts")]
     pub maximum_attempts: u32,
 }
 

@@ -92,3 +92,52 @@ fn refused_robustness_start_is_an_mcp_tool_error_not_a_created_study() {
     );
     assert!(service.runtime().robustness.list_runs().unwrap().is_empty());
 }
+
+#[test]
+fn advertised_agent_budget_parses_without_changing_canonical_manifests() {
+    use tradeassembly_runtime::robustness_contracts::RobustnessBudget;
+    let definitions = tradeassembly_runtime::mcp::tool_definitions();
+    let tool = definitions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "tradeassembly.robustness.run")
+        .unwrap();
+    assert_eq!(
+        tool["inputSchema"]["properties"]["request"]["properties"]["engine_version"]["default"],
+        tradeassembly_runtime::robustness_engine::ROBUSTNESS_ENGINE_VERSION
+    );
+    let schema = &tool["inputSchema"]["properties"]["request"]["properties"]["budget"];
+    // Use the names an actual agent discovers, not the HTTP adapter's spelling.
+    let advertised = schema["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|key| (key.as_str().unwrap().to_owned(), json!(1)))
+        .collect::<serde_json::Map<String, serde_json::Value>>();
+    assert_eq!(advertised.len(), 6);
+    assert!(advertised
+        .keys()
+        .all(|key| schema["properties"].get(key).is_some()));
+    let parsed: RobustnessBudget = serde_json::from_value(advertised.clone().into()).unwrap();
+    assert!(parsed.validate());
+    let canonical = json!({"maximumSamples":1,"maximumGridPoints":1,"maximumWindows":1,
+        "maximumScenarios":1,"maximumOutputBytes":1,"maximumAttempts":1});
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), canonical);
+    assert_eq!(
+        serde_json::from_value::<RobustnessBudget>(canonical.clone()).unwrap(),
+        parsed
+    );
+    // Accepting aliases must not admit ambiguous limits or unknown authority.
+    for (alias, value) in &advertised {
+        let mut duplicate = canonical.clone();
+        duplicate[alias] = value.clone();
+        assert!(
+            serde_json::from_value::<RobustnessBudget>(duplicate).is_err(),
+            "{alias}"
+        );
+    }
+    let mut unknown = serde_json::Value::Object(advertised);
+    unknown["unbounded"] = json!(true);
+    assert!(serde_json::from_value::<RobustnessBudget>(unknown).is_err());
+}

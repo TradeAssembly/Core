@@ -1818,7 +1818,7 @@ fn robustness_run_schema() -> Value {
                         ),
                         (
                             "engine_version",
-                            string_schema("Pinned robustness engine version.", Some("robustness-engine-v1")),
+                            string_schema("Pinned robustness engine version.", Some(crate::robustness_engine::ROBUSTNESS_ENGINE_VERSION)),
                         ),
                         (
                             "client",

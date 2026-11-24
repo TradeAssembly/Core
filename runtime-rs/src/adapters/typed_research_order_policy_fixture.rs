@@ -390,6 +390,25 @@ fn prepare_native_research_paper(
                                 "interval":{"kind":"interval_ms"},"feed":{"kind":"literal","value":asset.feed()}}}}}}}}
     });
     prepared_request["typedExecution"]["automaticExecution"]["accountHealthRefresh"] = json!({"schemaVersion":"tradeassembly.automatic_account_health_refresh.v1","refreshIntervalMs":60000});
+    // Research duration must not decide whether Paper preparation has current
+    // provider evidence. Refresh through the same owned read route as Studio;
+    // never extend the production freshness limit or rewrite checkedAtMs.
+    for instance in ["fixture.broker.v2", "fixture.execution.facts"] {
+        let before = restored.runtime().plugins.get_instance(instance).unwrap().unwrap();
+        let refreshed = restored.handle_http(
+            "POST",
+            &format!("/plugins/instances/{instance}/health:refresh"),
+            json!({"accountMode":"paper"}),
+        );
+        assert_eq!(refreshed.status, 200, "{}", refreshed.body);
+        let after = restored.runtime().plugins.get_instance(instance).unwrap().unwrap();
+        assert_eq!(after["accountRef"], before["accountRef"]);
+        assert_eq!(after["health"]["binding"], before["health"]["binding"]);
+        assert_eq!(after["health"]["state"], "ready");
+        let age = restored.runtime().clock.trusted_now_ms().unwrap()
+            - after["health"]["checkedAtMs"].as_i64().unwrap();
+        assert!((0..60_000).contains(&age), "Paper requires freshly read provider health");
+    }
     let prepared = restored.handle_http(
         "POST",
         "/product/strategy-execution-configs/save",

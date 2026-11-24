@@ -2,9 +2,9 @@
 
 pub mod credentials;
 pub mod execution_capacity;
-pub mod research_capacity;
 pub mod journal;
 pub mod operations;
+pub mod research_capacity;
 mod schedule_observation;
 pub mod schema;
 pub mod sqlite;
@@ -186,11 +186,14 @@ pub fn runtime_from_config_with_authority(
         )?,
     );
     Ok(ServiceRuntime {
-        research_capacity: config.research_capacity.as_ref().map(|policy| {
-            research_capacity::HostResearchCapacity::new(policy).map(|adapter| {
-                Arc::new(adapter) as Arc<dyn crate::ports::ResearchCapacityPort>
+        research_capacity: config
+            .research_capacity
+            .as_ref()
+            .map(|policy| {
+                research_capacity::HostResearchCapacity::new(policy)
+                    .map(|adapter| Arc::new(adapter) as Arc<dyn crate::ports::ResearchCapacityPort>)
             })
-        }).transpose()?,
+            .transpose()?,
         execution_capacity: config
             .execution_capacity
             .as_ref()

@@ -445,7 +445,12 @@ pub(super) fn paper_selection(
     }
     // StrategySpec 3.0 includes both compiled price rules and typed pipelines.
     // Select the setup from verified source behavior, never the schema label.
-    let paper_setup_kind = if run_manifest.content.configuration.typed_evaluation.is_some() {
+    let paper_setup_kind = if run_manifest
+        .content
+        .configuration
+        .typed_evaluation
+        .is_some()
+    {
         "typed_pipeline"
     } else if matches!(
         crate::strategy_kernel::portfolio_program::ResearchProgram::compile_json(&version["spec"]),
@@ -466,11 +471,16 @@ pub(super) fn paper_selection(
         "manifestHash": manifest.manifest_hash, "artifactHash": artifact.artifact_hash,
         "source": source,
     });
-    if run_manifest.content.configuration.typed_evaluation.as_ref()
+    if run_manifest
+        .content
+        .configuration
+        .typed_evaluation
+        .as_ref()
         .and_then(|binding| binding.calendar_evidence.as_ref())
         .is_some_and(|calendar| calendar.acknowledge_each_bar_instead_of_session_triggers)
     {
-        selection["researchSchedulingAssumption"] = json!("each_completed_bar_not_session_triggers");
+        selection["researchSchedulingAssumption"] =
+            json!("each_completed_bar_not_session_triggers");
     }
     Ok(selection)
 }

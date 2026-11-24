@@ -450,8 +450,12 @@ fn read_binding_round(
     }
     let policy = order_plans::published_policy(s, &command.scope)?;
     let unbound_id = typed::config_id(
-        s, &command, &config["canonicalAccount"],
-        text(&config, "brokerAccountBindingSha256")?, &policy, Some(&pins),
+        s,
+        &command,
+        &config["canonicalAccount"],
+        text(&config, "brokerAccountBindingSha256")?,
+        &policy,
+        Some(&pins),
     )?;
     if hash(&policy)? != config["orderPlanPolicySha256"]
         || typed::verify_saved_identity(s, &config, &unbound_id).is_err()

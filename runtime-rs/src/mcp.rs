@@ -2340,13 +2340,24 @@ mod tests {
     #[test]
     fn broker_connection_advertises_explicit_deployment_environment() {
         let definitions = super::tool_definitions();
-        for name in ["tradeassembly.broker.connect", "tradeassembly.onboarding.start"] {
-            let tool = definitions.as_array().unwrap().iter()
-                .find(|tool| tool["name"] == name).unwrap();
-            assert_eq!(tool["inputSchema"]["properties"]["environment"]["enum"],
-                json!(["staging", "production"]));
-            assert_eq!(tool["inputSchema"]["properties"]["mode"]["enum"],
-                json!(["paper", "live"]));
+        for name in [
+            "tradeassembly.broker.connect",
+            "tradeassembly.onboarding.start",
+        ] {
+            let tool = definitions
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap();
+            assert_eq!(
+                tool["inputSchema"]["properties"]["environment"]["enum"],
+                json!(["staging", "production"])
+            );
+            assert_eq!(
+                tool["inputSchema"]["properties"]["mode"]["enum"],
+                json!(["paper", "live"])
+            );
         }
     }
 

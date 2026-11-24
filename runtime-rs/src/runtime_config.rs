@@ -46,7 +46,8 @@ impl RuntimeProfile {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RuntimeConfigLayer {
     pub execution_capacity: Option<crate::adapters::local::execution_capacity::HostCapacityConfig>,
-    pub research_capacity: Option<crate::adapters::local::research_capacity::HostResearchCapacityConfig>,
+    pub research_capacity:
+        Option<crate::adapters::local::research_capacity::HostResearchCapacityConfig>,
     pub profile: Option<String>,
     pub database_path: Option<String>,
     pub artifact_root: Option<String>,
@@ -130,7 +131,10 @@ impl RuntimeConfigLayer {
                 })
                 .transpose()?,
             research_capacity: value("TRADEASSEMBLY_RESEARCH_CAPACITY_POLICY")
-                .map(|raw| serde_json::from_str(&raw).map_err(|_| "research_capacity_config_invalid".to_string()))
+                .map(|raw| {
+                    serde_json::from_str(&raw)
+                        .map_err(|_| "research_capacity_config_invalid".to_string())
+                })
                 .transpose()?,
             execution_capacity: value("TRADEASSEMBLY_EXECUTION_CAPACITY_POLICY")
                 .map(|raw| {
@@ -207,7 +211,8 @@ impl RuntimeConfigLayer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeConfig {
     pub execution_capacity: Option<crate::adapters::local::execution_capacity::HostCapacityConfig>,
-    pub research_capacity: Option<crate::adapters::local::research_capacity::HostResearchCapacityConfig>,
+    pub research_capacity:
+        Option<crate::adapters::local::research_capacity::HostResearchCapacityConfig>,
     pub profile: RuntimeProfile,
     pub preset: Option<String>,
     pub database_path: Option<String>,

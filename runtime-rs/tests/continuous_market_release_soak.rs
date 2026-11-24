@@ -418,10 +418,14 @@ fn storage_context(key: &str) -> SideEffectContext {
 fn service(db: &str, fault: Arc<AtomicU8>) -> TradeAssemblyService {
     // Each phase owns the explicit scheduler driver. Do not cancel production
     // occurrences just to suppress a background worker in this process fixture.
-    let handoff = Path::new(db).parent().expect("fixture directory").join(".fixture-handoff");
+    let handoff = Path::new(db)
+        .parent()
+        .expect("fixture directory")
+        .join(".fixture-handoff");
     if handoff.exists() {
         let token = fs::read_to_string(&handoff).expect("read fixture handoff");
-        TradeAssemblyService::register_test_local_handoff(db, token).expect("verify fixture handoff");
+        TradeAssemblyService::register_test_local_handoff(db, token)
+            .expect("verify fixture handoff");
     }
     let service = TradeAssemblyService::test_local_with_explicit_execution_adapter(db, |runtime| {
         runtime.plugin_operations = Arc::new(SoakPluginOperations {
@@ -438,8 +442,11 @@ fn service(db: &str, fault: Arc<AtomicU8>) -> TradeAssemblyService {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        options.open(&handoff).expect("create fixture handoff")
-            .write_all(token.as_bytes()).expect("write fixture handoff");
+        options
+            .open(&handoff)
+            .expect("create fixture handoff")
+            .write_all(token.as_bytes())
+            .expect("write fixture handoff");
     }
     service
 }
@@ -782,16 +789,27 @@ fn child_cycle(dir: &Path) -> Result<(), String> {
                     .ok_or_else(|| "lease_occurrence_not_pending".to_string())?,
                 None => {
                     let previous = scheduler
-                        .observe(&format!("execution:{}:cycle:{}", state.activation_id, next_sequence - 1))?
+                        .observe(&format!(
+                            "execution:{}:cycle:{}",
+                            state.activation_id,
+                            next_sequence - 1
+                        ))?
                         .ok_or_else(|| "lease_previous_occurrence_missing".to_string())?;
-                    let interval = service.runtime().storage
+                    let interval = service
+                        .runtime()
+                        .storage
                         .get_json("scheduler_state", "current")?
                         .and_then(|value| value["intervalSeconds"].as_i64())
-                        .unwrap_or(60).max(1);
-                    previous.due_at_ms.saturating_add(interval.saturating_mul(1_000))
+                        .unwrap_or(60)
+                        .max(1);
+                    previous
+                        .due_at_ms
+                        .saturating_add(interval.saturating_mul(1_000))
                 }
             };
-            let wait_ms = due_at_ms.saturating_sub(service.runtime().clock.now_ms()).max(0);
+            let wait_ms = due_at_ms
+                .saturating_sub(service.runtime().clock.now_ms())
+                .max(0);
             if wait_ms > 90_000 {
                 return Err(format!("lease_occurrence_outside_child_deadline:{wait_ms}"));
             }

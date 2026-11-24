@@ -355,15 +355,25 @@ impl Mutation {
     }
 
     async fn control_managed_position(&self, control: Value, idempotency_key: String) -> Value {
-        schema_payload_with_request("controlManagedPosition", json!({
-            "control":control, "idempotencyKey":idempotency_key
-        }))
+        schema_payload_with_request(
+            "controlManagedPosition",
+            json!({
+                "control":control, "idempotencyKey":idempotency_key
+            }),
+        )
     }
 
-    async fn preview_managed_position_reassignment(&self, control: Value, idempotency_key: String) -> Value {
-        schema_payload_with_request("previewManagedPositionReassignment", json!({
-            "control":control, "idempotencyKey":idempotency_key
-        }))
+    async fn preview_managed_position_reassignment(
+        &self,
+        control: Value,
+        idempotency_key: String,
+    ) -> Value {
+        schema_payload_with_request(
+            "previewManagedPositionReassignment",
+            json!({
+                "control":control, "idempotencyKey":idempotency_key
+            }),
+        )
     }
 
     async fn activation_readiness(&self) -> Value {

@@ -984,7 +984,10 @@ fn risk_reservation_is_durable_before_broker_plugin_submission() {
         "the order must have exactly one durable reservation"
     );
     let risk = service.handle_http("GET", "/risk/status", json!({}));
-    assert_eq!(risk.body["activeCount"], 0, "accounted full fill is no longer pending order risk");
+    assert_eq!(
+        risk.body["activeCount"], 0,
+        "accounted full fill is no longer pending order risk"
+    );
     assert_eq!(risk.body["activeNotional"], 0.0);
 }
 
@@ -1018,7 +1021,10 @@ fn plugin_reconciliation_required_outcome_never_becomes_a_fill() {
     assert_eq!(orders.len(), 1, "{orders:#?}");
     assert_eq!(orders[0]["status"], "reconciliation_required");
     let risk = service.handle_http("GET", "/risk/status", json!({}));
-    assert_eq!(risk.body["activeCount"], 1, "uncertain effect remains reserved");
+    assert_eq!(
+        risk.body["activeCount"], 1,
+        "uncertain effect remains reserved"
+    );
     assert!(risk.body["activeNotional"].is_null());
     assert!(namespace_values(&service, "positions").is_empty());
     let reconciliation = service

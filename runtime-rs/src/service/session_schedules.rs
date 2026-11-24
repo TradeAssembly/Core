@@ -313,12 +313,7 @@ pub fn prepare_response(s: &TradeAssemblyService, body: Value) -> super::Service
     let result = (|| {
         let c: ScheduleCommand = serde_json::from_value(body["schedule"].clone())
             .map_err(|_| "session_schedule_command_invalid".to_string())?;
-        let e = crate::control_plane::http_envelope(
-            "http",
-            "POST",
-            PREPARE_PATH,
-            &body,
-        );
+        let e = crate::control_plane::http_envelope("http", "POST", PREPARE_PATH, &body);
         let e = e?;
         let ctx = SideEffectContext::new(
             e.authority,

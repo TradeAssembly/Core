@@ -671,7 +671,10 @@ fn position_ids(
         let (_, position) = load(s, &id)?;
         check_plan(&read_owned(s, &position.entry_plan_id)?, b, job)?;
         if ownership::strategy_controls(&position)
-            && (position.quantity.checked_subtract(position.closed_quantity)?.positive()
+            && (position
+                .quantity
+                .checked_subtract(position.closed_quantity)?
+                .positive()
                 || !position.reservations.is_empty())
         {
             ids.push(id);
@@ -1682,7 +1685,11 @@ pub(crate) fn advance(
                 return Ok(summary(&state));
             }
         }
-        if let Some(work) = state.work.get(state.cursor).filter(|work| work.kind == Kind::Position) {
+        if let Some(work) = state
+            .work
+            .get(state.cursor)
+            .filter(|work| work.kind == Kind::Position)
+        {
             let (_, position) = load(s, &work.id)?;
             if ownership::require_current(&position, work.ownership_generation).is_err() {
                 complete_work(&mut state);

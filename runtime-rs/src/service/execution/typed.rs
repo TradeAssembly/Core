@@ -206,11 +206,17 @@ pub(super) fn save(s: &TradeAssemblyService, body: &Value) -> Value {
         {
             return Err("typed_execution_scope_or_mode_mismatch".into());
         }
-        if body.get("versionId").is_some_and(|version| version != &json!(c.scope.strategy_version_id)) {
+        if body
+            .get("versionId")
+            .is_some_and(|version| version != &json!(c.scope.strategy_version_id))
+        {
             return Err("typed_execution_reviewed_revision_changed".into());
         }
         let mut config = build(s, &c)?;
-        if body.get("accountRef").is_some_and(|account| account != &config["accountRef"]) {
+        if body
+            .get("accountRef")
+            .is_some_and(|account| account != &config["accountRef"])
+        {
             return Err("typed_execution_reviewed_account_changed".into());
         }
         super::bind_research_selection(s, body, &mut config)?;

@@ -274,7 +274,9 @@ fn typed_policy_sizing_cannot_bypass_risk_or_hide_calculation_failure() {
     }
     let error = KernelError::UnsupportedSemantics("calculator refused input");
     assert_eq!(
-        run_with_signal_sizing_after_warmup(&bars(), &signals, config(), 0, |_, _| Err(error.clone())),
+        run_with_signal_sizing_after_warmup(&bars(), &signals, config(), 0, |_, _| Err(
+            error.clone()
+        )),
         Err(error)
     );
 }

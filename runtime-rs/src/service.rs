@@ -16,7 +16,6 @@ mod agent_orders;
 mod attribution_journal;
 mod backtest;
 mod backtest_batches;
-mod research_admission;
 pub mod backtest_lifecycle;
 pub(crate) mod backtest_recomputations;
 mod broker_onboarding;
@@ -40,6 +39,7 @@ mod dataset_projections;
 mod default_free_plugins;
 mod derivatives;
 mod execution;
+mod research_admission;
 pub(crate) use execution::read_scheduler_handoff;
 mod external_agent_session;
 mod external_broker_evidence;
@@ -776,7 +776,10 @@ impl TradeAssemblyService {
     fn retain_command_response(envelope: &control_plane::ControlPlaneCommandEnvelope) -> bool {
         // These reads always reproject consent. The command receipt records
         // the audit status without retaining a copy of selected context.
-        !matches!(envelope.command_name.as_str(), "sightline.context.get" | "sightline.session.get")
+        !matches!(
+            envelope.command_name.as_str(),
+            "sightline.context.get" | "sightline.session.get"
+        )
     }
 
     fn complete_prepared_command_with_body(
@@ -1252,7 +1255,9 @@ impl TradeAssemblyService {
         if let Some(response) = order_plans::management::preflight(self, &normalized_path, &body) {
             return response;
         }
-        if let Some(response) = order_plans::management::ownership::preflight(self, &normalized_path, &body) {
+        if let Some(response) =
+            order_plans::management::ownership::preflight(self, &normalized_path, &body)
+        {
             return response;
         }
         if let Some(response) = order_plans::preflight(self, &normalized_path, &body) {
@@ -1566,10 +1571,11 @@ impl TradeAssemblyService {
             ("POST", "/product/strategies/positions/inspect") => {
                 order_plans::management::remote::inspect_response(self, &body)
             }
-            ("POST", control @ (
-                order_plans::management::ownership::CONTROL
-                | order_plans::management::ownership::PREVIEW
-            )) => order_plans::management::ownership::response(self, control, body),
+            (
+                "POST",
+                control @ (order_plans::management::ownership::CONTROL
+                | order_plans::management::ownership::PREVIEW),
+            ) => order_plans::management::ownership::response(self, control, body),
             (
                 "POST",
                 "/product/strategies/positions/register" | "/product/strategies/positions/advance",
@@ -1634,15 +1640,11 @@ impl TradeAssemblyService {
             ("POST", session_schedules::PREPARE_PATH) => {
                 session_schedules::prepare_response(self, body)
             }
-            ("POST", session_schedules::GET_PATH) => {
-                session_schedules::get_response(self, body)
-            }
+            ("POST", session_schedules::GET_PATH) => session_schedules::get_response(self, body),
             ("POST", instrument_screens::CREATE_PATH) => {
                 instrument_screens::create_response(self, body)
             }
-            ("POST", instrument_screens::GET_PATH) => {
-                instrument_screens::read_response(self, body)
-            }
+            ("POST", instrument_screens::GET_PATH) => instrument_screens::read_response(self, body),
             ("POST", "/product/strategies/data-collections/create") => {
                 data_collections::create_response(self, body)
             }
@@ -2491,7 +2493,9 @@ impl TradeAssemblyService {
                 ServiceResponse::ok(research::workspace_projection(
                     self,
                     &strategy_id_from(&body),
-                    body.get("includeJournal").and_then(Value::as_bool).unwrap_or(true),
+                    body.get("includeJournal")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
                 ))
             }
             ("POST", "/product/research/rollup") => ServiceResponse::ok(research::rollup(self)),
@@ -2607,9 +2611,9 @@ impl TradeAssemblyService {
                 return json!({"errors": [{"message": code}]});
             }
         }
-        if let Some(response) = graphql_control_route(&op).and_then(|path|
-            order_plans::management::ownership::preflight(self, path, &request["variables"]))
-        {
+        if let Some(response) = graphql_control_route(&op).and_then(|path| {
+            order_plans::management::ownership::preflight(self, path, &request["variables"])
+        }) {
             return json!({"errors": [{"message": graphql_error_code(&response.body)}]});
         }
         let entitlement_refusal = match op.as_str() {
@@ -2645,8 +2649,15 @@ impl TradeAssemblyService {
                 path,
                 &authorization_body,
             ) {
-                if matches!(op.as_str(), "CreateBacktestBatch" | "BacktestBatches" | "BacktestBatch" | "ProcessBacktestBatch") {
-                    let code = service_error_code(&response.body).unwrap_or_else(|| "object_not_available".into());
+                if matches!(
+                    op.as_str(),
+                    "CreateBacktestBatch"
+                        | "BacktestBatches"
+                        | "BacktestBatch"
+                        | "ProcessBacktestBatch"
+                ) {
+                    let code = service_error_code(&response.body)
+                        .unwrap_or_else(|| "object_not_available".into());
                     return json!({"errors":[{"message":code,"extensions":{"code":code}}]});
                 }
                 return response.body;
@@ -2677,10 +2688,12 @@ impl TradeAssemblyService {
         }
         let current_envelope = control_plane::graphql_envelope(&request)
             .map(|envelope| inherit_trusted_graphql_correlation(envelope, &request));
-        if let Some(path @ (
-            instrument_screens::CREATE_PATH | instrument_screens::GET_PATH
-            | session_schedules::PREPARE_PATH | session_schedules::GET_PATH
-        )) = graphql_control_route(&op)
+        if let Some(
+            path @ (instrument_screens::CREATE_PATH
+            | instrument_screens::GET_PATH
+            | session_schedules::PREPARE_PATH
+            | session_schedules::GET_PATH),
+        ) = graphql_control_route(&op)
         {
             let Ok(envelope) = &current_envelope else {
                 return json!({"errors": [{"message": "command_envelope_invalid"}]});
@@ -3164,7 +3177,8 @@ impl TradeAssemblyService {
                     .body
             }
             "RevokeSightlineSelection" => {
-                self.dispatch_http("POST", sightline::REVOKE_SELECTION_PATH, variables).body
+                self.dispatch_http("POST", sightline::REVOKE_SELECTION_PATH, variables)
+                    .body
             }
             "ConnectSightlineAgent" => {
                 self.dispatch_http("POST", "/product/sightline/agents/connect", variables)
@@ -3653,7 +3667,12 @@ impl TradeAssemblyService {
                 .body
             }
             "ControlManagedPosition" | "PreviewManagedPositionReassignment" => {
-                self.dispatch_http("POST", graphql_control_route(&op).unwrap_or_default(), variables).body
+                self.dispatch_http(
+                    "POST",
+                    graphql_control_route(&op).unwrap_or_default(),
+                    variables,
+                )
+                .body
             }
             "ControlStrategyExecution" => {
                 self.dispatch_http(
@@ -4136,7 +4155,9 @@ impl TradeAssemblyService {
         {
             let id = strategy_id_from(&arguments);
             let draft = strategy::draft_value(self, &id);
-            let node = arguments.get("node_ref").or_else(|| arguments.get("nodeRef"));
+            let node = arguments
+                .get("node_ref")
+                .or_else(|| arguments.get("nodeRef"));
             let binding = json!([id, draft["draftHash"], node]);
             if let Ok(bytes) = serde_json_canonicalizer::to_vec(&binding) {
                 arguments["idempotency_key"] =
@@ -4672,19 +4693,24 @@ impl TradeAssemblyService {
                         json!({"requests":arguments["requests"],"idempotencyKey":arguments["idempotency_key"]}),
                     ),
                     "tradeassembly.backtest.batch.list" => backtest_batches::list(
-                        self, &json!({"strategyId":arguments["strategy_id"]}),
+                        self,
+                        &json!({"strategyId":arguments["strategy_id"]}),
                     ),
                     "tradeassembly.backtest.batch.get" => backtest_batches::get(
-                        self, arguments["batch_id"].as_str().unwrap_or_default(),
+                        self,
+                        arguments["batch_id"].as_str().unwrap_or_default(),
                     ),
                     _ => backtest_batches::process(
-                        self, arguments["batch_id"].as_str().unwrap_or_default(),
+                        self,
+                        arguments["batch_id"].as_str().unwrap_or_default(),
                     ),
                 };
                 let payload = if response.status >= 400 {
                     mcp::tool_error_with_retryability(
                         name,
-                        service_error_code(&response.body).as_deref().unwrap_or("backtest_batch_refused"),
+                        service_error_code(&response.body)
+                            .as_deref()
+                            .unwrap_or("backtest_batch_refused"),
                         "The research batch request could not be completed.",
                         Some(json!({"httpStatus":response.status})),
                         response.body["error"]["retryable"] == true,
@@ -4693,7 +4719,10 @@ impl TradeAssemblyService {
                     mcp::call_tool_with_payload(name, response.body)
                 };
                 return self.complete_mcp_command_or_error(
-                    name, &command_envelope, response.status, payload,
+                    name,
+                    &command_envelope,
+                    response.status,
+                    payload,
                 );
             }
             "tradeassembly.backtest.run" => {
@@ -4771,12 +4800,19 @@ impl TradeAssemblyService {
                 if response.status >= 400 {
                     let payload = mcp::tool_error_with_retryability(
                         name,
-                        service_error_code(&response.body).as_deref().unwrap_or("research_admission_refused"),
+                        service_error_code(&response.body)
+                            .as_deref()
+                            .unwrap_or("research_admission_refused"),
                         "The research study request could not be completed.",
                         Some(json!({"httpStatus":response.status})),
                         response.body["error"]["retryable"] == true,
                     );
-                    return self.complete_mcp_command_or_error(name, &command_envelope, response.status, payload);
+                    return self.complete_mcp_command_or_error(
+                        name,
+                        &command_envelope,
+                        response.status,
+                        payload,
+                    );
                 }
                 response.body
             }

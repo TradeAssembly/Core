@@ -132,10 +132,10 @@ fn template_inner(
                             == Some(instrument.instrument_id.as_str())
                         && json!(market.asset_class) == json!(instrument.asset_class)
                         && json!(market.instrument_family) == json!(instrument.instrument_family))
-                        .then(|| SelectorRef {
-                            market_requirement_ref: market.requirement_id.clone(),
-                            selector_ref: selector.selector_id.clone(),
-                        })
+                    .then(|| SelectorRef {
+                        market_requirement_ref: market.requirement_id.clone(),
+                        selector_ref: selector.selector_id.clone(),
+                    })
                 })
             })
             .collect::<Vec<_>>();
@@ -226,9 +226,10 @@ fn resolve_bound_with_subject(
     {
         return Err("selection_plan_command_invalid".into());
     }
-    let (spec, template) =
-        super::order_plans::measured("selected_plan.template", || schedulable_template(service, &c.scope))?
-            .ok_or("selection_plan_template_missing")?;
+    let (spec, template) = super::order_plans::measured("selected_plan.template", || {
+        schedulable_template(service, &c.scope)
+    })?
+    .ok_or("selection_plan_template_missing")?;
     if c.selection_receipts
         .keys()
         .any(|k| !template.selections.contains_key(k))

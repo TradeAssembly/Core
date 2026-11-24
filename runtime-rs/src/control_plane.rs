@@ -1260,7 +1260,9 @@ fn graphql_command_name(operation: &str) -> String {
 fn graphql_operation_route(operation: &str) -> &str {
     match operation {
         "ControlManagedPosition" => "/product/strategies/positions/control",
-        "PreviewManagedPositionReassignment" => "/product/strategies/positions/reassignment-preview",
+        "PreviewManagedPositionReassignment" => {
+            "/product/strategies/positions/reassignment-preview"
+        }
         "CreateStrategy" => "/product/strategies/create",
         "PreviewStrategyImport" => "/product/strategies/preview-import",
         "CreateInstrumentScreen" => crate::service::instrument_screens::CREATE_PATH,
@@ -1661,8 +1663,15 @@ fn target_object(path: &str, body: &Value) -> Option<String> {
             .and_then(Value::as_str)
             .map(str::to_owned);
     }
-    if matches!(path, "/product/strategies/positions/control" | "/product/strategies/positions/reassignment-preview") {
-        return nested_value(body, "control")?.get("positionId")?.as_str().map(str::to_string);
+    if matches!(
+        path,
+        "/product/strategies/positions/control"
+            | "/product/strategies/positions/reassignment-preview"
+    ) {
+        return nested_value(body, "control")?
+            .get("positionId")?
+            .as_str()
+            .map(str::to_string);
     }
     if path == "/entitlements/overrides/deny" {
         return nested_value(body, "pluginInstanceRef")
@@ -2103,16 +2112,27 @@ mod tests {
         let authority = TestFinanceAuthority;
         let body = json!({"strategyId":"strategy", "comparisonId":"comparison",
             "sourceRunId":"run", "manifestHash":"sha256:manifest"});
-        let current = http_envelope("http", "POST",
-            "/product/strategies/research/promote-to-paper", &body).unwrap();
+        let current = http_envelope(
+            "http",
+            "POST",
+            "/product/strategies/research/promote-to-paper",
+            &body,
+        )
+        .unwrap();
         // Retained installations have a completed command from when this
         // read-only resolver was incorrectly classified as a mutation.
         let mut legacy = current.clone();
         legacy.side_effect_class = "research".into();
         prepare_command(&storage, &authority, legacy.clone()).unwrap();
-        complete_command_with_body(&storage, &authority, &legacy, 200,
+        complete_command_with_body(
+            &storage,
+            &authority,
+            &legacy,
+            200,
             Some(json!({"body":{"status":"prepared","researchSelection":{
-                "strategyVersionId":"version", "strategySpecVersion":"3.0"}}}))).unwrap();
+                "strategyVersionId":"version", "strategySpecVersion":"3.0"}}})),
+        )
+        .unwrap();
         let reread = prepare_command(&storage, &authority, current.clone()).unwrap();
         assert_eq!(current.side_effect_class, "read");
         assert!(!reread.duplicate);
@@ -2122,11 +2142,20 @@ mod tests {
             "operationName":"PromoteStrategyResearchToPaper",
             "query":"mutation PromoteStrategyResearchToPaper { promoteStrategyResearchToPaper }",
             "variables":body,
-        })).unwrap();
+        }))
+        .unwrap();
         assert_eq!(graphql.side_effect_class, "read");
         // Configuration and activation remain mutations with retry protection.
-        for path in ["/product/strategy-execution-configs/save", "/execution/activate"] {
-            assert_ne!(http_envelope("http", "POST", path, &json!({})).unwrap().side_effect_class, "read");
+        for path in [
+            "/product/strategy-execution-configs/save",
+            "/execution/activate",
+        ] {
+            assert_ne!(
+                http_envelope("http", "POST", path, &json!({}))
+                    .unwrap()
+                    .side_effect_class,
+                "read"
+            );
         }
     }
 
@@ -2189,7 +2218,8 @@ mod tests {
                 "screen": {"scope": {"strategyId": "strategy-screen"}},
                 "idempotencyKey": "screen-selection",
             },
-        })).expect("screen create envelope");
+        }))
+        .expect("screen create envelope");
         assert_eq!(create.command_name, "strategy.instrument_screen.create");
         assert_eq!(create.side_effect_class, "research");
         assert_eq!(create.target_object.as_deref(), Some("strategy-screen"));
@@ -2198,7 +2228,8 @@ mod tests {
             "operationName": "InstrumentScreen",
             "query": "query InstrumentScreen { instrumentScreen }",
             "variables": {"selectionId": "selection-screen"},
-        })).expect("screen read envelope");
+        }))
+        .expect("screen read envelope");
         assert_eq!(read.command_name, "strategy.instrument_screen.get");
         assert_eq!(read.side_effect_class, "read");
         assert_eq!(read.target_object.as_deref(), Some("selection-screen"));

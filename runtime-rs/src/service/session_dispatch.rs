@@ -338,8 +338,8 @@ fn validate_request(
     {
         return Err("session_dispatch_schedule_binding_mismatch".into());
     }
-    let (spec, template) =
-        selection_plans::schedulable_template(s, &r.scope)?.ok_or("session_dispatch_template_missing")?;
+    let (spec, template) = selection_plans::schedulable_template(s, &r.scope)?
+        .ok_or("session_dispatch_template_missing")?;
     let trigger = spec
         .stages
         .market_clock
@@ -501,8 +501,8 @@ fn cycle_continuation(j: &Job, c: &Child, body: &Value) -> Result<Option<Child>,
 }
 fn next(s: &TradeAssemblyService, j: &mut Job) -> Result<Option<Child>, String> {
     let r = &j.request;
-    let (spec, template) =
-        selection_plans::schedulable_template(s, &r.scope)?.ok_or("session_dispatch_template_missing")?;
+    let (spec, template) = selection_plans::schedulable_template(s, &r.scope)?
+        .ok_or("session_dispatch_template_missing")?;
     let mut selections = BTreeMap::new();
     for (alias, b) in &template.selections {
         let market = spec
@@ -1081,7 +1081,10 @@ pub fn advance(s: &TradeAssemblyService, id: &str) -> Result<Job, String> {
 }
 /// Stop retained worker intent before the activation control acknowledges Stop.
 /// Keep jobs and uncertain effects intact for inspection and reconciliation.
-pub(crate) fn stop_activation_workers(s: &TradeAssemblyService, activation_id: &str) -> Result<(), String> {
+pub(crate) fn stop_activation_workers(
+    s: &TradeAssemblyService,
+    activation_id: &str,
+) -> Result<(), String> {
     s.require_object("execution_activation", activation_id)
         .map_err(|_| "session_dispatch_not_available")?;
     let who = owner(s)?;
@@ -1097,14 +1100,21 @@ pub(crate) fn stop_activation_workers(s: &TradeAssemblyService, activation_id: &
     Ok(())
 }
 
-pub(crate) fn observe_activation(s: &TradeAssemblyService, activation_id: &str) -> Result<Value, String> {
+pub(crate) fn observe_activation(
+    s: &TradeAssemblyService,
+    activation_id: &str,
+) -> Result<Value, String> {
     s.require_object("execution_activation", activation_id)
         .map_err(|_| "session_dispatch_not_available")?;
-    let who = hash(&s.invocation_owner().ok_or("session_dispatch_human_required")?)?;
+    let who = hash(
+        &s.invocation_owner()
+            .ok_or("session_dispatch_human_required")?,
+    )?;
     let mut jobs = Vec::new();
     for (id, record) in s.runtime().storage.list_json(JOBS)? {
         if record["ownerSha256"] != who
-            || record["request"]["executionActivationId"] != activation_id {
+            || record["request"]["executionActivationId"] != activation_id
+        {
             continue;
         }
         let (job, _) = read(s, &id)?;
@@ -1112,9 +1122,12 @@ pub(crate) fn observe_activation(s: &TradeAssemblyService, activation_id: &str) 
         // or unavailable schedule leaves historical outcomes readable.
         let scheduled_due = session_schedules::current(s, &job.request.occurrence_id)
             .ok()
-            .filter(|schedule| schedule.receipt_sha256 == job.schedule_sha256
-                && schedule.command.scope == job.request.scope
-                && schedule.command.capability_graph_revision == job.request.capability_graph_revision)
+            .filter(|schedule| {
+                schedule.receipt_sha256 == job.schedule_sha256
+                    && schedule.command.scope == job.request.scope
+                    && schedule.command.capability_graph_revision
+                        == job.request.capability_graph_revision
+            })
             .and_then(|schedule| schedule.occurrence.due_at_ms);
         jobs.push(json!({
             "scheduledDueAtMs": scheduled_due,
@@ -1132,7 +1145,9 @@ pub(crate) fn observe_activation(s: &TradeAssemblyService, activation_id: &str) 
 pub fn run(s: &TradeAssemblyService, input: Value) -> Value {
     if input.get("kind") == Some(&json!("observe_activation")) {
         let result = match serde_json::from_value::<Request>(input) {
-            Ok(Request::ObserveActivation { activation_id }) => observe_activation(s, &activation_id),
+            Ok(Request::ObserveActivation { activation_id }) => {
+                observe_activation(s, &activation_id)
+            }
             _ => Err("session_dispatch_command_invalid".into()),
         };
         return match result {
@@ -1186,7 +1201,9 @@ pub fn run(s: &TradeAssemblyService, input: Value) -> Value {
                 Err("session_dispatch_management_requires_dedicated_result".into())
             }
             Request::Inspect { job_id } => Ok(read(s, &job_id)?.0),
-            Request::ObserveActivation { .. } => Err("session_dispatch_observation_requires_dedicated_result".into()),
+            Request::ObserveActivation { .. } => {
+                Err("session_dispatch_observation_requires_dedicated_result".into())
+            }
             Request::StartWorker { job_id } => {
                 worker::start(s, &job_id)?;
                 Ok(read(s, &job_id)?.0)

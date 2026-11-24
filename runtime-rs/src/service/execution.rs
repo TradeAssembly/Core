@@ -1298,13 +1298,20 @@ fn bind_research_selection(
         return Err("research_execution_binding_mismatch".into());
     }
     if !typed::is_typed(config) {
-        let instruments = verified["datasetInstruments"].as_array()
+        let instruments = verified["datasetInstruments"]
+            .as_array()
             .filter(|items| items.len() == 1)
             .ok_or("research_execution_binding_mismatch")?;
-        for (field, expected) in [("symbol", &instruments[0]), ("timeframe", &verified["datasetGranularity"])] {
-            let explicit = body.get(field).or_else(|| body.get("params").and_then(|params| params.get(field)));
+        for (field, expected) in [
+            ("symbol", &instruments[0]),
+            ("timeframe", &verified["datasetGranularity"]),
+        ] {
+            let explicit = body
+                .get(field)
+                .or_else(|| body.get("params").and_then(|params| params.get(field)));
             if expected.as_str().is_none_or(|value| value.is_empty())
-                || explicit.is_some_and(|value| value != expected) {
+                || explicit.is_some_and(|value| value != expected)
+            {
                 return Err("research_execution_binding_mismatch".into());
             }
             config[field] = expected.clone();
@@ -2531,9 +2538,16 @@ pub(crate) fn control(service: &TradeAssemblyService, body: Value) -> Value {
     if matches!(action.as_str(), "stop" | "emergency_stop") {
         stop_scheduler_for_activation(service, &activation_id);
         if typed::is_typed(&run) {
-            if let Err(reason) = super::session_dispatch::stop_activation_workers(service, &activation_id) {
+            if let Err(reason) =
+                super::session_dispatch::stop_activation_workers(service, &activation_id)
+            {
                 return rejected_control_outcome(
-                    service, &body, Some(&activation_id), Some(action), requested_at_ms, &reason,
+                    service,
+                    &body,
+                    Some(&activation_id),
+                    Some(action),
+                    requested_at_ms,
+                    &reason,
                 );
             }
         }

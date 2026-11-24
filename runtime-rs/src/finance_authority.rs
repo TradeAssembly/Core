@@ -6,7 +6,7 @@ use reqwest::blocking::{Client, Response};
 #[cfg(test)]
 use serde::Deserialize;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -2002,10 +2002,10 @@ pub(crate) mod tests {
     use crate::adapters::local::sqlite::LocalSqliteStorage;
     use crate::control_plane::{graphql_envelope, http_envelope, mcp_envelope};
     use axum::{
-        Json, Router,
         extract::{Path as AxumPath, State},
         http::StatusCode,
         routing::{get, post},
+        Json, Router,
     };
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, Mutex};
@@ -2253,12 +2253,10 @@ pub(crate) mod tests {
                 .collect::<BTreeSet<_>>();
             assert_eq!(ids.len(), 4);
         });
-        assert!(
-            authority
-                .protected_get("/v1/receipts/not-created")
-                .unwrap_err()
-                .contains("404:receipt_not_found")
-        );
+        assert!(authority
+            .protected_get("/v1/receipts/not-created")
+            .unwrap_err()
+            .contains("404:receipt_not_found"));
     }
 
     fn strategy_envelope(idempotency_key: &str) -> ControlPlaneCommandEnvelope {
@@ -2617,12 +2615,10 @@ pub(crate) mod tests {
         validate_stored_broker_authorization(&storage, &envelope).unwrap();
         assert_eq!(storage.list_json(DECISION_NS).unwrap(), original_decisions);
         assert_eq!(storage.list_json(RECEIPT_NS).unwrap(), original_receipts);
-        assert!(
-            storage
-                .get_json(OUTCOME_NS, &envelope.command_id)
-                .unwrap()
-                .is_none()
-        );
+        assert!(storage
+            .get_json(OUTCOME_NS, &envelope.command_id)
+            .unwrap()
+            .is_none());
         authority
             .complete_broker_submission(&storage, &envelope, 202)
             .unwrap();
@@ -2730,11 +2726,9 @@ pub(crate) mod tests {
             "broker_submission_authority_unavailable"
         );
         let unavailable = LocalSqliteStorage::new(directory.path().display().to_string());
-        assert!(
-            authority
-                .prepare_broker_submission(&unavailable, &envelope)
-                .is_err()
-        );
+        assert!(authority
+            .prepare_broker_submission(&unavailable, &envelope)
+            .is_err());
         let denied = spawn_mock_warden(MockBehavior::Deny);
         let authority = WardenSidecarAuthority::new(
             &denied.base_url,
@@ -2748,17 +2742,13 @@ pub(crate) mod tests {
                 .unwrap_err(),
             "denied:broker_submission_policy"
         );
-        assert!(
-            authority
-                .complete_broker_submission(&storage, &envelope, 202)
-                .is_err()
-        );
-        assert!(
-            storage
-                .get_json(OUTCOME_NS, &envelope.command_id)
-                .unwrap()
-                .is_none()
-        );
+        assert!(authority
+            .complete_broker_submission(&storage, &envelope, 202)
+            .is_err());
+        assert!(storage
+            .get_json(OUTCOME_NS, &envelope.command_id)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -2792,23 +2782,23 @@ pub(crate) mod tests {
         assert_eq!(request["purpose"]["purpose_id"], "client_request");
         assert_eq!(request["idempotency_key"], "warden-allow");
         assert_eq!(
-            request["context"]["extensions"]["tradeassembly.control_plane.context.v1:correlation_id"]
-                ["schema_id"],
+            request["context"]["extensions"]
+                ["tradeassembly.control_plane.context.v1:correlation_id"]["schema_id"],
             "tradeassembly.control_plane.context.v1"
         );
         assert_eq!(
-            request["context"]["extensions"]["tradeassembly.control_plane.context.v1:correlation_id"]
-                ["field"],
+            request["context"]["extensions"]
+                ["tradeassembly.control_plane.context.v1:correlation_id"]["field"],
             "correlation_id"
         );
         assert_eq!(
-            request["context"]["extensions"]["tradeassembly.control_plane.context.v1:correlation_id"]
-                ["decision_critical"],
+            request["context"]["extensions"]
+                ["tradeassembly.control_plane.context.v1:correlation_id"]["decision_critical"],
             false
         );
         assert_eq!(
-            request["context"]["extensions"]["tradeassembly.control_plane.context.v1:correlation_id"]
-                ["value_digest"],
+            request["context"]["extensions"]
+                ["tradeassembly.control_plane.context.v1:correlation_id"]["value_digest"],
             hash_text(envelope.effective_correlation_id())
         );
         let audit = authority.audit(&storage);
@@ -2881,16 +2871,21 @@ pub(crate) mod tests {
                 .unwrap()
         );
         assert_eq!(
-            renewed["context"]["extensions"]["tradeassembly.control_plane.effect_idempotency.v1:effect_idempotency_key"]
+            renewed["context"]["extensions"]
+                ["tradeassembly.control_plane.effect_idempotency.v1:effect_idempotency_key"]
                 ["value_digest"],
             hash_text(envelope.idempotency_key.as_str())
         );
         let mut other = envelope.clone();
         other.authority.actor = "different-actor".into();
-        assert!(
-            authorization_attempt_request(&storage, &other, definition, json!(1), now + 300_003)
-                .is_err()
-        );
+        assert!(authorization_attempt_request(
+            &storage,
+            &other,
+            definition,
+            json!(1),
+            now + 300_003
+        )
+        .is_err());
         persist_outcome(&storage, &envelope, 201).unwrap();
         assert_eq!(
             authorization_attempt_request(&storage, &envelope, definition, json!(1), now + 600_002)
@@ -2933,12 +2928,10 @@ pub(crate) mod tests {
             (a.join().unwrap(), b.join().unwrap())
         });
         assert_eq!(first, second);
-        assert!(
-            first["idempotency_key"]
-                .as_str()
-                .unwrap()
-                .ends_with(":authorization-attempt:2")
-        );
+        assert!(first["idempotency_key"]
+            .as_str()
+            .unwrap()
+            .ends_with(":authorization-attempt:2"));
     }
 
     #[test]

@@ -286,11 +286,18 @@ fn explicit_bar_cadence_assumption_is_v3_only_and_changes_retained_identity() {
     let acknowledged: TypedBacktestBinding = serde_json::from_value(changed.clone()).unwrap();
     assert!(acknowledged.validate());
     assert_eq!(serde_json::to_value(&acknowledged).unwrap(), changed);
-    assert_ne!(canonical_hash(&acknowledged, "fixture_hash").unwrap(), canonical_hash(&original, "fixture_hash").unwrap());
+    assert_ne!(
+        canonical_hash(&acknowledged, "fixture_hash").unwrap(),
+        canonical_hash(&original, "fixture_hash").unwrap()
+    );
     let mut old = v2();
     old["calendarEvidence"]["acknowledgeEachBarInsteadOfSessionTriggers"] = json!(true);
-    assert!(!serde_json::from_value::<TypedBacktestBinding>(old).unwrap().validate());
+    assert!(!serde_json::from_value::<TypedBacktestBinding>(old)
+        .unwrap()
+        .validate());
     changed["calendarEvidence"]["kind"] = json!("declared_dataset_calendar");
     changed["calendarEvidence"]["acknowledgeResearchAssumption"] = json!(true);
-    assert!(!serde_json::from_value::<TypedBacktestBinding>(changed).unwrap().validate());
+    assert!(!serde_json::from_value::<TypedBacktestBinding>(changed)
+        .unwrap()
+        .validate());
 }

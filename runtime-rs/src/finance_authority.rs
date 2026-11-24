@@ -2782,7 +2782,17 @@ pub(crate) mod tests {
         assert_eq!(request["action"], "strategy.create");
         assert_eq!(request["resource"]["kind"], "strategy");
         assert_eq!(request["purpose"]["purpose_id"], "client_request");
-        assert_eq!(request["idempotency_key"], "warden-allow");
+        assert_eq!(
+            request["idempotency_key"],
+            "warden-allow:authorization-attempt:1"
+        );
+        assert_eq!(
+            storage
+                .get_json(OUTCOME_NS, &envelope.command_id)
+                .unwrap()
+                .unwrap()["idempotency_key"],
+            "warden-allow"
+        );
         assert_eq!(
             request["context"]["extensions"]
                 ["tradeassembly.control_plane.context.v1:correlation_id"]["schema_id"],

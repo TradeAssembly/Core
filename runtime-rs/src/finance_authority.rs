@@ -1211,7 +1211,8 @@ fn authorization_attempt_request(
     })?;
     let attempt_key = format!(
         "{}:authorization-attempt:{}",
-        envelope.idempotency_key, next
+        envelope.idempotency_key.as_str(),
+        next
     );
     let request = authorization_request_at_time(
         envelope,
@@ -1275,7 +1276,8 @@ fn validate_attempt_record(
         .ok_or("authorization_attempt_invalid")?;
     let expected_key = format!(
         "{}:authorization-attempt:{}",
-        envelope.idempotency_key, attempt
+        envelope.idempotency_key.as_str(),
+        attempt
     );
     if record["command_id"] != envelope.command_id
         || record["effect_idempotency_key"] != envelope.idempotency_key.as_str()

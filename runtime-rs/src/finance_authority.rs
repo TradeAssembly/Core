@@ -2650,11 +2650,22 @@ pub(crate) mod tests {
             "broker_authorization_evidence_mismatch"
         );
 
+        // A retry cannot overwrite a receipt from another enforcement point.
+        assert_eq!(
+            authority.prepare_command(&storage, &envelope).unwrap_err(),
+            "warden_decision_mismatch"
+        );
+        assert_eq!(storage.list_json(DECISION_NS).unwrap(), original_decisions);
+        assert_eq!(storage.list_json(RECEIPT_NS).unwrap(), original_receipts);
+
         // A normal control-plane receipt must not be presented as C5 evidence.
-        authority.prepare_command(&storage, &envelope).unwrap();
+        let (_control_directory, control_storage) = test_storage("control-plane-only");
+        authority
+            .prepare_command(&control_storage, &envelope)
+            .unwrap();
         assert_eq!(
             authority
-                .complete_broker_submission(&storage, &envelope, 202)
+                .complete_broker_submission(&control_storage, &envelope, 202)
                 .unwrap_err(),
             "broker_authorization_evidence_mismatch"
         );

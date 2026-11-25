@@ -97,8 +97,15 @@ fn start_blocking(service: &TradeAssemblyService, body: Value) -> ServiceRespons
         Ok(attempts) => attempts,
         Err(_) => return ServiceResponse::internal_error("oauth attempt lookup failed"),
     };
-    let request_key = if body.get("idempotency_key").is_some() {
-        match bounded(&body, "idempotency_key", 256) {
+    // GraphQL uses camelCase; HTTP and MCP retain the snake_case contract.
+    // The owning attempt must use the same key as generic command admission.
+    let request_key_field = if body.get("idempotency_key").is_some() {
+        "idempotency_key"
+    } else {
+        "idempotencyKey"
+    };
+    let request_key = if body.get(request_key_field).is_some() {
+        match bounded(&body, request_key_field, 256) {
             Ok(key) => Some(key),
             Err(code) => return ServiceResponse::bad_request(code),
         }

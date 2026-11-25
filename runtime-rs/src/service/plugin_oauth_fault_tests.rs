@@ -282,11 +282,17 @@ fn poll_body() -> Value {
 
 #[test]
 fn public_start_retries_recover_authorization_without_restarting_and_recheck_expiry() {
-    for surface in ["graphql", "http", "mcp"] {
+    for (surface, key_field) in [
+        ("graphql", "idempotencyKey"),
+        ("graphql", "idempotency_key"),
+        ("http", "idempotency_key"),
+        ("mcp", "idempotency_key"),
+    ] {
         let fixture = Fixture::new(false, false);
         let invoke = || {
-            let arguments = json!({"instanceRef":INSTANCE,"environment":"production",
-                "scopes":["data"],"idempotency_key":"fixture-start"});
+            let mut arguments = json!({"instanceRef":INSTANCE,"environment":"production",
+                "scopes":["data"]});
+            arguments[key_field] = json!("fixture-start");
             match surface {
                 "graphql" => fixture.service.execute_graphql(json!({
                     "operationName":"StartPluginOAuth", "variables":arguments,

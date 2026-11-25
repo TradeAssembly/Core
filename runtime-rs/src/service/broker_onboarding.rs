@@ -31,10 +31,6 @@ pub(super) fn process_boot_id() -> &'static str {
     &process_observation().boot_id
 }
 
-pub(super) fn process_started_at_ms() -> i64 {
-    process_observation().started_at_ms
-}
-
 fn process_observation() -> &'static ProcessObservation {
     PROCESS_OBSERVATION.get_or_init(|| {
         let started_at_ms = now_ms();

@@ -370,13 +370,13 @@ fn process_death_while_backtest_running_reclaims_without_duplicate_result() {
             .get_result(&run_id)
             .unwrap()
             .unwrap()
+            .content
             .run_id,
         run_id
     );
-    let repeated =
-        backtest_lifecycle::process_with(&restarted, "restart-worker-again", &|manifest, _| {
-            Ok(Some(result(manifest)))
-        });
+    let repeated = backtest_lifecycle::process_with(&restarted, "restart-worker-again", &|_, _| {
+        panic!("completed backtest executed twice")
+    });
     assert_eq!(repeated.status, 202, "{:#}", repeated.body);
     assert_eq!(restarted.runtime().backtests.list_runs().unwrap().len(), 1);
     let _ = fs::remove_file(&ready);

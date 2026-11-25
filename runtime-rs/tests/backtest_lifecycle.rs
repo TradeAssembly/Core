@@ -296,7 +296,8 @@ fn process_death_while_backtest_running_reclaims_without_duplicate_result() {
     if std::env::var("TRADEASSEMBLY_BACKTEST_CRASH_CHILD").is_ok() {
         let db = std::env::var("TRADEASSEMBLY_BACKTEST_CRASH_DB").unwrap();
         let ready = std::env::var("TRADEASSEMBLY_BACKTEST_CRASH_READY").unwrap();
-        let service = TradeAssemblyService::test_local(&db);
+        let handoff = std::env::var("TRADEASSEMBLY_BACKTEST_CRASH_HANDOFF").unwrap();
+        let service = TradeAssemblyService::test_local_with_handoff(&db, handoff).unwrap();
         let _ = backtest_lifecycle::process_with(&service, "crash-worker", &|_, _| {
             fs::write(&ready, b"running").unwrap();
             loop {
@@ -309,6 +310,7 @@ fn process_death_while_backtest_running_reclaims_without_duplicate_result() {
     let service = TradeAssemblyService::test_local(&path);
     let created = backtest_lifecycle::create(&service, prepare(&service, "process-death-1"));
     let run_id = created.body["runId"].as_str().unwrap().to_string();
+    let handoff = TradeAssemblyService::test_local_handoff(&path).unwrap();
     drop(service);
     let ready = path.clone() + ".running";
     let _ = fs::remove_file(&ready);
@@ -320,11 +322,16 @@ fn process_death_while_backtest_running_reclaims_without_duplicate_result() {
         ])
         .env("TRADEASSEMBLY_BACKTEST_CRASH_CHILD", "1")
         .env("TRADEASSEMBLY_BACKTEST_CRASH_DB", &path)
+        .env("TRADEASSEMBLY_BACKTEST_CRASH_HANDOFF", handoff)
         .env("TRADEASSEMBLY_BACKTEST_CRASH_READY", &ready)
         .spawn()
         .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !Path::new(&ready).exists() {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "child exited before Running"
+        );
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
@@ -380,6 +387,7 @@ fn process_death_while_backtest_running_reclaims_without_duplicate_result() {
     assert_eq!(repeated.status, 202, "{:#}", repeated.body);
     assert_eq!(restarted.runtime().backtests.list_runs().unwrap().len(), 1);
     let _ = fs::remove_file(&ready);
+    let _ = fs::remove_file(path + ".handoff");
 }
 
 #[test]

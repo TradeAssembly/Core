@@ -1390,6 +1390,11 @@ impl TradeAssemblyService {
                 // Preserve normal authentication/authority preparation, but
                 // recheck current grants and revocation on every snapshot read.
             }
+            Ok(record) if record.duplicate && normalized_path == "/plugins/oauth/start" => {
+                // The audit response redacts the authorization URL. The owning
+                // OAuth handler rechecks the caller, request binding and expiry
+                // before returning the durable attempt without another start.
+            }
             Ok(record) if record.duplicate => {
                 return record
                     .response_status
@@ -2747,6 +2752,7 @@ impl TradeAssemblyService {
                     // current durable state rather than replaying a previous snapshot.
                     Some(envelope)
                 }
+                Ok(record) if record.duplicate && op == "StartPluginOAuth" => Some(envelope),
                 Ok(record) if record.duplicate => {
                     return record
                         .response_status
@@ -4228,6 +4234,11 @@ impl TradeAssemblyService {
                     self.runtime.finance_authority.as_ref(),
                     envelope.clone(),
                 ) {
+                    Ok(record)
+                        if record.duplicate && name == "tradeassembly.plugin.oauth.start" =>
+                    {
+                        Some(envelope)
+                    }
                     Ok(record) if record.duplicate => {
                         return record
                             .response_status

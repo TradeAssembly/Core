@@ -827,6 +827,8 @@ where
     T: Send,
     F: FnOnce() -> T + Send,
 {
+    #[cfg(test)]
+    let operation = fault_tests::carry_sink(operation);
     std::thread::scope(|scope| scope.spawn(operation).join().map_err(|_| ()))
 }
 

@@ -22,6 +22,7 @@ const PLUGIN: &str = "oauth-fault-plugin";
 const TOKEN: &str = "oauth-fault-fixture-identity-token";
 const CREDENTIAL: &str = "oauth-fault-fixture-provider-token";
 
+#[derive(Clone)]
 struct Sink {
     db: String,
     lose_response: bool,
@@ -33,6 +34,16 @@ thread_local! {
 
 pub(super) fn active() -> bool {
     SINK.with(|sink| sink.borrow().is_some())
+}
+
+// Carry the controlled provider across the production blocking-thread boundary
+// so regressions exercise the public service path, not just its inner handler.
+pub(super) fn carry_sink<T, F: FnOnce() -> T + Send>(operation: F) -> impl FnOnce() -> T + Send {
+    let sink = SINK.with(|current| current.borrow().clone());
+    move || {
+        SINK.with(|current| *current.borrow_mut() = sink);
+        operation()
+    }
 }
 
 pub(super) fn actor_token(actor: &str) -> Result<String, &'static str> {
@@ -267,6 +278,68 @@ impl Drop for Fixture {
 
 fn poll_body() -> Value {
     json!({"instanceRef":INSTANCE,"connectionId":"fixture-connection"})
+}
+
+#[test]
+fn public_start_retries_recover_authorization_without_restarting_and_recheck_expiry() {
+    for surface in ["graphql", "http", "mcp"] {
+        let fixture = Fixture::new(false, false);
+        let invoke = || {
+            let arguments = json!({"instanceRef":INSTANCE,"environment":"production",
+                "scopes":["data"],"idempotency_key":"fixture-start"});
+            match surface {
+                "graphql" => fixture.service.execute_graphql(json!({
+                    "operationName":"StartPluginOAuth", "variables":arguments,
+                    "query":"mutation StartPluginOAuth { startPluginOAuth }"
+                })),
+                "http" => {
+                    fixture
+                        .service
+                        .handle_http("POST", "/plugins/oauth/start", arguments)
+                        .body
+                }
+                _ => fixture
+                    .service
+                    .call_mcp_tool("tradeassembly.plugin.oauth.start", arguments),
+            }
+        };
+        let first = invoke();
+        assert!(
+            first
+                .to_string()
+                .contains("https://broker.example/authorize"),
+            "{surface}: {first}"
+        );
+        let replay = invoke();
+        assert!(
+            replay
+                .to_string()
+                .contains("https://broker.example/authorize"),
+            "{surface}: {replay}"
+        );
+        assert_eq!(fixture.evidence()["startCount"], 1, "{surface}");
+        let (key, mut attempt) = fixture
+            .service
+            .runtime()
+            .storage
+            .list_json("plugin_oauth_attempts")
+            .unwrap()
+            .remove(0);
+        attempt["expiresAtMs"] = json!(0);
+        persist_attempt(&fixture.service, &key, attempt).unwrap();
+        let expired = invoke();
+        assert!(
+            expired.to_string().contains("plugin_oauth_attempt_ended"),
+            "{surface}: {expired}"
+        );
+        assert!(
+            !expired
+                .to_string()
+                .contains("https://broker.example/authorize"),
+            "{surface}"
+        );
+        assert_eq!(fixture.evidence()["startCount"], 1, "{surface}");
+    }
 }
 
 #[test]

@@ -78,6 +78,7 @@ mod research_notebook;
 mod risk;
 mod robustness;
 pub mod robustness_lifecycle;
+mod runtime_events;
 mod scheduler;
 pub mod selection_plans;
 pub mod session_dispatch;
@@ -1234,6 +1235,16 @@ impl TradeAssemblyService {
         }
         let normalized_method = method.to_ascii_uppercase();
         let normalized_path = normalize_path(path);
+        if self.invocation_owner().is_some()
+            && matches!(normalized_path.as_str(), "/runtime/events")
+        {
+            runtime_events::ensure_process_started(self);
+            return match normalized_method.as_str() {
+                "POST" => runtime_events::record(self, body),
+                "GET" => runtime_events::list(self),
+                _ => ServiceResponse::error(405, "method_not_allowed", false),
+            };
+        }
         if let Some(response) =
             object_authorization::authorize_private_request(self, method, path, &body)
         {

@@ -2,6 +2,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use tempfile::NamedTempFile;
@@ -281,6 +282,104 @@ fn service_with_clock(path: &str, now_ms: i64) -> (TradeAssemblyService, Arc<Tes
     let clock = Arc::new(TestClock::new(now_ms));
     runtime.clock = clock.clone();
     (TradeAssemblyService::from_runtime(path, runtime), clock)
+}
+
+fn epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+#[test]
+fn process_death_while_backtest_running_reclaims_without_duplicate_result() {
+    if std::env::var("TRADEASSEMBLY_BACKTEST_CRASH_CHILD").is_ok() {
+        let db = std::env::var("TRADEASSEMBLY_BACKTEST_CRASH_DB").unwrap();
+        let ready = std::env::var("TRADEASSEMBLY_BACKTEST_CRASH_READY").unwrap();
+        let service = TradeAssemblyService::test_local(&db);
+        let _ = backtest_lifecycle::process_with(&service, "crash-worker", &|_, _| {
+            fs::write(&ready, b"running").unwrap();
+            loop {
+                std::thread::park();
+            }
+        });
+        return;
+    }
+    let (_file, path) = service_path();
+    let service = TradeAssemblyService::test_local(&path);
+    let created = backtest_lifecycle::create(&service, prepare(&service, "process-death-1"));
+    let run_id = created.body["runId"].as_str().unwrap().to_string();
+    drop(service);
+    let ready = path.clone() + ".running";
+    let _ = fs::remove_file(&ready);
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "process_death_while_backtest_running_reclaims_without_duplicate_result",
+            "--nocapture",
+        ])
+        .env("TRADEASSEMBLY_BACKTEST_CRASH_CHILD", "1")
+        .env("TRADEASSEMBLY_BACKTEST_CRASH_DB", &path)
+        .env("TRADEASSEMBLY_BACKTEST_CRASH_READY", &ready)
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !Path::new(&ready).exists() {
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("child did not reach Running");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let running = TradeAssemblyService::test_local(&path)
+        .runtime()
+        .backtests
+        .get_run(&run_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        running.state,
+        tradeassembly_runtime::domain::BacktestRunState::Running
+    );
+    assert!(running.result.is_none());
+    child.kill().unwrap();
+    let _ = child.wait();
+    let restarted = service_with_clock(&path, epoch_ms() + 31_000).0;
+    let completed =
+        backtest_lifecycle::process_with(&restarted, "restart-worker", &|manifest, _| {
+            Ok(Some(result(manifest)))
+        });
+    assert_eq!(completed.status, 200, "{:#}", completed.body);
+    let run = restarted
+        .runtime()
+        .backtests
+        .get_run(&run_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        run.state,
+        tradeassembly_runtime::domain::BacktestRunState::Completed
+    );
+    assert!(run.result.is_some());
+    assert_eq!(restarted.runtime().backtests.list_runs().unwrap().len(), 1);
+    assert_eq!(
+        restarted
+            .runtime()
+            .backtests
+            .get_result(&run_id)
+            .unwrap()
+            .unwrap()
+            .run_id,
+        run_id
+    );
+    let repeated =
+        backtest_lifecycle::process_with(&restarted, "restart-worker-again", &|manifest, _| {
+            Ok(Some(result(manifest)))
+        });
+    assert_eq!(repeated.status, 202, "{:#}", repeated.body);
+    assert_eq!(restarted.runtime().backtests.list_runs().unwrap().len(), 1);
+    let _ = fs::remove_file(&ready);
 }
 
 #[test]

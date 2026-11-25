@@ -4,7 +4,7 @@ use tradeassembly_runtime as runtime_crate;
 mod controlled_warden;
 
 use serde_json::json;
-use tradeassembly_runtime::control_plane::ControlPlaneCommandEnvelope;
+use tradeassembly_runtime::control_plane::{http_envelope, ControlPlaneCommandEnvelope};
 use tradeassembly_runtime::finance_authority::{
     FinanceAuthorityPort, DECISION_NS, OUTCOME_NS, RECEIPT_NS,
 };
@@ -213,6 +213,111 @@ fn real_c3_local_entitlement_override_is_bound_and_reopens() {
         .unwrap();
     assert_eq!(observed["effectiveState"], "expired");
     warden.assert_healthy();
+}
+
+#[test]
+#[ignore = "requires explicitly selected real F2_TEST_WARDEN_BINARY"]
+fn real_control_plane_retry_renews_receipt_identity_without_changing_effect() {
+    let root = tempfile::tempdir().unwrap();
+    let root_path = root.path().canonicalize().unwrap();
+    let warden = controlled_warden::ControlledWarden::start(&root_path);
+    let service = TradeAssemblyService::test_local(root_path.join("retry.db").to_string_lossy());
+    let storage = service.runtime().storage.clone();
+    let envelope = http_envelope(
+        "test",
+        "POST",
+        "/product/strategy-execution-activations/activate",
+        &json!({
+            "strategyId": "strategy-retry",
+            "idempotencyKey": "real-retry-effect",
+            "accountMode": "paper"
+        }),
+    )
+    .unwrap();
+    assert_eq!(envelope.command_name, "execution.activate");
+    let authority = &warden.authority;
+    authority
+        .prepare_command(storage.as_ref(), &envelope)
+        .unwrap();
+    let first_decision = storage
+        .get_json(DECISION_NS, &envelope.command_id)
+        .unwrap()
+        .unwrap();
+    let first_receipt = storage
+        .get_json(RECEIPT_NS, &envelope.command_id)
+        .unwrap()
+        .unwrap();
+    let first_request_id = first_decision["request"]["request_id"].clone();
+    let first_attempt_key = first_decision["request"]["idempotency_key"].clone();
+    let mut expired = first_decision.clone();
+    expired["request"]["time_window"]["valid_until_epoch_ms"] = json!(1);
+    expired["request"]["session_expires_at_epoch_ms"] = json!(1);
+    storage
+        .put_json(
+            DECISION_NS,
+            &envelope.command_id,
+            expired,
+            &SideEffectContext::new(envelope.authority.clone(), envelope.idempotency_key.clone()),
+        )
+        .unwrap();
+    let mut attempt = storage
+        .get_json("warden_authorization_attempts", &envelope.command_id)
+        .unwrap()
+        .unwrap();
+    attempt["request"]["time_window"]["valid_until_epoch_ms"] = json!(1);
+    attempt["request"]["session_expires_at_epoch_ms"] = json!(1);
+    storage
+        .put_json(
+            "warden_authorization_attempts",
+            &envelope.command_id,
+            attempt,
+            &SideEffectContext::new(envelope.authority.clone(), envelope.idempotency_key.clone()),
+        )
+        .unwrap();
+    authority
+        .prepare_command(storage.as_ref(), &envelope)
+        .unwrap();
+    let renewed = storage
+        .get_json(DECISION_NS, &envelope.command_id)
+        .unwrap()
+        .unwrap();
+    let renewed_receipt = storage
+        .get_json(RECEIPT_NS, &envelope.command_id)
+        .unwrap()
+        .unwrap();
+    assert_ne!(first_request_id, renewed["request"]["request_id"]);
+    assert_ne!(first_attempt_key, renewed["request"]["idempotency_key"]);
+    assert_ne!(
+        first_receipt["receipt"]["receipt_id"],
+        renewed_receipt["receipt"]["receipt_id"]
+    );
+    let effect_extension =
+        "tradeassembly.control_plane.effect_idempotency.v1:effect_idempotency_key";
+    assert_eq!(
+        first_decision["request"]["context"]["extensions"][effect_extension]["value_digest"],
+        renewed["request"]["context"]["extensions"][effect_extension]["value_digest"]
+    );
+
+    authority
+        .prepare_command(storage.as_ref(), &envelope)
+        .unwrap();
+    assert_eq!(
+        renewed_receipt,
+        storage
+            .get_json(RECEIPT_NS, &envelope.command_id)
+            .unwrap()
+            .unwrap()
+    );
+    assert!(storage
+        .get_json(OUTCOME_NS, &envelope.command_id)
+        .unwrap()
+        .is_none());
+
+    let mut transplanted = envelope.clone();
+    transplanted.authority.actor = "foreign-actor".into();
+    assert!(authority
+        .prepare_command(storage.as_ref(), &transplanted)
+        .is_err());
 }
 
 #[test]

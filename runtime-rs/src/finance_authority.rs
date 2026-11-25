@@ -1035,7 +1035,13 @@ impl WardenSidecarAuthority {
             .as_str()
             .ok_or("warden_idempotency_key_missing")?;
         let decision = self.protected_post("/v1/actions/authorize", &request)?;
-        validate_decision_with_key(envelope, definition, &decision, pep, attempt_key)?;
+        validate_decision_with_key(
+            definition,
+            &decision,
+            pep,
+            attempt_key,
+            &request["request_id"],
+        )?;
         let receipt_id = decision["receipt"]["receipt_id"]
             .as_str()
             .ok_or_else(|| "warden_receipt_id_missing".to_string())?;
@@ -1311,6 +1317,18 @@ fn validate_request_binding(
     ] {
         expected[field] = request[field].clone();
     }
+    // Attempt 1 was emitted by the installed Core before receipt identity was
+    // renewed separately. Preserve that exact request_id only for the
+    // envelope-bound attempt-1 key; transplanted IDs still fail all bindings.
+    if key
+        == format!(
+            "{}:authorization-attempt:1",
+            envelope.idempotency_key.as_str()
+        )
+        && request["request_id"] == envelope.command_id
+    {
+        expected["request_id"] = Value::String(envelope.command_id.clone());
+    }
     // Legacy receipts predate the explicit effect digest extension and used the
     // effect key itself. No other missing/changed binding is accepted.
     let extension = "tradeassembly.control_plane.effect_idempotency.v1:effect_idempotency_key";
@@ -1362,11 +1380,11 @@ fn stored_control_plane_decision(
     validate_request_binding(request, envelope, definition)?;
     let decision = &stored["decision"];
     validate_decision_with_key(
-        envelope,
         definition,
         decision,
         EnforcementPoint::ControlPlane,
         attempt_key,
+        &request["request_id"],
     )?;
     let receipt = storage
         .get_json(RECEIPT_NS, &envelope.command_id)?
@@ -1722,7 +1740,7 @@ fn authorization_request_at_time(
     let evidence = authority_evidence(envelope);
     json!({
         "schema_version": "apf.action_authorization_request.v1",
-        "request_id": envelope.command_id,
+        "request_id": authorization_request_id(envelope, attempt_key),
         "idempotency_key": attempt_key,
         "session_id": string_field(&envelope.payload_preview, &["sessionId", "session_id"])
             .unwrap_or_else(|| format!("tradeassembly-session:{}", envelope.source_interface)),
@@ -1776,6 +1794,17 @@ fn authorization_request_at_time(
     })
 }
 
+/// Warden derives receipt identity from request_id. Keep the original command
+/// id only for the legacy effect-key request. Every newly generated attempt
+/// gets its own identity; persisted old-format attempt 1 is validated separately.
+fn authorization_request_id(envelope: &ControlPlaneCommandEnvelope, attempt_key: &str) -> String {
+    if attempt_key == envelope.idempotency_key.as_str() {
+        envelope.command_id.clone()
+    } else {
+        format!("{}:{}", envelope.command_id, hash_text(attempt_key))
+    }
+}
+
 fn validate_decision(
     envelope: &ControlPlaneCommandEnvelope,
     definition: &AuthorityActionDefinition,
@@ -1783,23 +1812,23 @@ fn validate_decision(
     pep: EnforcementPoint,
 ) -> Result<(), String> {
     validate_decision_with_key(
-        envelope,
         definition,
         decision,
         pep,
         envelope.idempotency_key.as_str(),
+        &Value::String(envelope.command_id.clone()),
     )
 }
 
 fn validate_decision_with_key(
-    envelope: &ControlPlaneCommandEnvelope,
     definition: &AuthorityActionDefinition,
     decision: &Value,
     pep: EnforcementPoint,
     attempt_key: &str,
+    request_id: &Value,
 ) -> Result<(), String> {
     if decision["schema_version"] != "apf.action_authorization_decision.v1"
-        || decision["request_id"] != envelope.command_id
+        || decision["request_id"] != *request_id
         || decision["idempotency_key"] != attempt_key
         || decision["pep_id"] != pep.id()
         || decision["receipt"]["action"] != definition.action
@@ -2877,8 +2906,30 @@ pub(crate) mod tests {
         let envelope = strategy_envelope("retry-attempt");
         let definition = authority_definition(&envelope).unwrap();
         let now = now_epoch_ms();
-        let first =
+        let mut first =
             authorization_attempt_request(&storage, &envelope, definition, json!(1), now).unwrap();
+        // Installed Core emitted attempt 1 with the command id as request_id.
+        // Preserve that exact legacy shape through expiry and renewal.
+        let mut legacy = storage
+            .get_json(AUTHORIZATION_ATTEMPT_NS, &envelope.command_id)
+            .unwrap()
+            .unwrap();
+        legacy["request"]["request_id"] = json!(envelope.command_id);
+        first["request_id"] = json!(envelope.command_id);
+        let mut transplanted = legacy.clone();
+        transplanted["request"]["request_id"] = json!("foreign-command");
+        assert!(validate_attempt_record(&transplanted, &envelope, definition).is_err());
+        storage
+            .put_json(
+                AUTHORIZATION_ATTEMPT_NS,
+                &envelope.command_id,
+                legacy,
+                &SideEffectContext::new(
+                    envelope.authority.clone(),
+                    envelope.idempotency_key.clone(),
+                ),
+            )
+            .unwrap();
         // No decision/receipt was persisted: simulate losing the authorize response.
         let replay =
             authorization_attempt_request(&storage, &envelope, definition, json!(1), now + 10)
@@ -2888,6 +2939,7 @@ pub(crate) mod tests {
             authorization_attempt_request(&storage, &envelope, definition, json!(1), now + 300_001)
                 .unwrap();
         assert_ne!(first["idempotency_key"], renewed["idempotency_key"]);
+        assert_ne!(first["request_id"], renewed["request_id"]);
         assert_eq!(
             renewed,
             authorization_attempt_request(&storage, &envelope, definition, json!(1), now + 300_002)

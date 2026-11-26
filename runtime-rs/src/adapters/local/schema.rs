@@ -66,7 +66,7 @@ pub fn assert_runtime_compatible(path: &Path) -> Result<(), String> {
                 .to_string(),
         );
     }
-    validate_local_schema(path)
+    require_schema_columns(&open_current_schema(path)?)
 }
 
 pub fn upgrade_local_schema(path: &Path) -> Result<LocalSchemaStatus, String> {
@@ -87,17 +87,26 @@ pub fn upgrade_local_schema(path: &Path) -> Result<LocalSchemaStatus, String> {
 }
 
 pub fn validate_local_schema(path: &Path) -> Result<(), String> {
-    let connection = open_read_only(path)?;
-    let version = user_version(&connection)?;
-    if version != LOCAL_SCHEMA_VERSION {
-        return Err("local database schema version mismatch".to_string());
-    }
+    let connection = open_current_schema(path)?;
     let integrity = connection
         .query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))
         .map_err(redacted_sqlite)?;
     if integrity != "ok" {
         return Err("local database integrity check failed".to_string());
     }
+    require_schema_columns(&connection)
+}
+
+fn open_current_schema(path: &Path) -> Result<Connection, String> {
+    let connection = open_read_only(path)?;
+    let version = user_version(&connection)?;
+    if version != LOCAL_SCHEMA_VERSION {
+        return Err("local database schema version mismatch".to_string());
+    }
+    Ok(connection)
+}
+
+fn require_schema_columns(connection: &Connection) -> Result<(), String> {
     for (table, columns) in [
         (
             "tradeassembly_kv",
@@ -127,7 +136,7 @@ pub fn validate_local_schema(path: &Path) -> Result<(), String> {
             &["evidence_id", "idempotency_key", "payload_json"][..],
         ),
     ] {
-        require_columns(&connection, table, columns)?;
+        require_columns(connection, table, columns)?;
     }
     Ok(())
 }
@@ -258,5 +267,39 @@ mod tests {
         let path = Path::new(":memory:");
         assert_runtime_compatible(path).unwrap();
         assert_eq!(inspect_local_schema(path).unwrap().action, "none");
+    }
+
+    #[test]
+    fn existing_schema_startup_uses_bounded_shape_check_and_deep_check_is_explicit() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("retained-runtime.db");
+        upgrade_local_schema(&path).unwrap();
+
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE retained_constraint (value INTEGER CHECK(value > 0));
+                 PRAGMA ignore_check_constraints = ON;
+                 INSERT INTO retained_constraint(value) VALUES (0);",
+            )
+            .unwrap();
+        drop(connection);
+
+        assert_eq!(
+            validate_local_schema(&path).unwrap_err(),
+            "local database integrity check failed"
+        );
+        assert_eq!(
+            upgrade_local_schema(&path).unwrap_err(),
+            "local database integrity check failed"
+        );
+        assert_runtime_compatible(&path).unwrap();
+
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch("DROP TABLE runtime_queue;")
+            .unwrap();
+        drop(connection);
+        assert!(assert_runtime_compatible(&path).is_err());
     }
 }

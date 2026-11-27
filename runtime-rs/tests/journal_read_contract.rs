@@ -32,7 +32,11 @@ fn large_execution_graphs_keep_run_evidence_and_the_original_archive_cursor() {
             Some(IdempotencyKey::new("large-execution-run").unwrap()),
         )
         .unwrap();
-    let cursor = alice.handle_http("GET", "/journal/cursor", json!({})).body;
+    let mut cursor = alice.handle_http("GET", "/journal/cursor", json!({})).body;
+    assert_eq!(
+        cursor.as_object_mut().unwrap().remove("completeness"),
+        Some(json!("available"))
+    );
     let page = alice.handle_http(
         "GET",
         "/journal/export-page",

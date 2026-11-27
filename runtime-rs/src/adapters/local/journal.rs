@@ -1,6 +1,8 @@
 // Copyright (c) 2026 OptionLab LLC. All rights reserved.
 
-use crate::ports::journal::{JournalEvent, JournalPage, JournalPort, LocalArchiveCursor};
+use crate::ports::journal::{
+    JournalEvent, JournalPage, JournalPort, LegacyVisibility, LocalArchiveCursor,
+};
 use crate::ports::{
     EventAppend, EventStreamPort, FailureMode, PortDescriptor, PortKind, VersionedPort,
 };
@@ -55,6 +57,20 @@ impl LocalJournal {
     }
 }
 
+fn visible(
+    owner: &crate::ports::ObjectOwner,
+    event: &JournalEvent,
+    legacy: Option<&LegacyVisibility<'_>>,
+) -> Result<bool, String> {
+    match &event.owner {
+        Some(actual) => Ok(actual == owner),
+        None => match legacy {
+            Some(check) => check(event),
+            None => Ok(false),
+        },
+    }
+}
+
 impl VersionedPort for LocalJournal {
     fn descriptors(&self) -> Vec<PortDescriptor> {
         let mut descriptor = PortDescriptor::new(PortKind::Evidence, STREAM)
@@ -94,33 +110,34 @@ impl JournalPort for LocalJournal {
         &self,
         owner: &crate::ports::ObjectOwner,
     ) -> Result<Option<crate::ports::journal::LocalArchiveCursor>, String> {
-        let mut after = 0;
-        let mut scanned = 0usize;
-        let mut cursor = None;
-        loop {
-            let page = self.events.replay(STREAM, after, PAGE_SIZE)?;
-            if page.is_empty() {
-                return Ok(cursor);
-            }
-            for record in page {
-                scanned += 1;
-                if scanned > 4096 || record.sequence <= after {
-                    return Err("journal_cursor_bounds_or_sequence_invalid".to_string());
-                }
-                after = record.sequence;
+        self.try_visible_owner_cursor(owner, None)
+    }
+
+    fn try_visible_owner_cursor(
+        &self,
+        owner: &crate::ports::ObjectOwner,
+        legacy: Option<&LegacyVisibility<'_>>,
+    ) -> Result<Option<LocalArchiveCursor>, String> {
+        let mut end = self.events.head_sequence(STREAM)?;
+        while end > 0 {
+            let after = end.saturating_sub(PAGE_SIZE as i64).max(0);
+            let rows = self.events.replay(STREAM, after, PAGE_SIZE)?;
+            for record in rows.into_iter().rev().filter(|r| r.sequence <= end) {
+                let sequence = record.sequence;
                 let record_hash = canonical_hash(&record.payload);
-                let event = Self::decode(record)?;
-                if event.owner.as_ref() == Some(owner) {
-                    cursor = Some(crate::ports::journal::LocalArchiveCursor {
-                        schema: "tradeassembly.local-archive-cursor.v1".to_string(),
-                        stream: STREAM.to_string(),
-                        sequence: after,
+                if visible(owner, &Self::decode(record)?, legacy)? {
+                    return Ok(Some(LocalArchiveCursor {
+                        schema: "tradeassembly.local-archive-cursor.v1".into(),
+                        stream: STREAM.into(),
+                        sequence,
                         record_hash: format!("sha256:{record_hash}"),
-                        scope: "authenticated_owner".to_string(),
-                    });
+                        scope: "authenticated_owner".into(),
+                    }));
                 }
             }
+            end = after;
         }
+        Ok(None)
     }
 
     fn try_owner_page(
@@ -130,22 +147,18 @@ impl JournalPort for LocalJournal {
         limit: usize,
         max_bytes: usize,
         requested_horizon: Option<&LocalArchiveCursor>,
-        legacy_visibility: Option<&dyn Fn(&JournalEvent) -> Result<bool, String>>,
+        legacy_visibility: Option<&LegacyVisibility<'_>>,
     ) -> Result<JournalPage, String> {
         if after_sequence < 0 || !(1..=100).contains(&limit) || max_bytes == 0 {
             return Err("journal_page_bounds_invalid".to_string());
         }
-        let current_horizon = self.try_owner_cursor(owner)?;
         let horizon = match requested_horizon {
-            None => current_horizon.clone(),
+            None => self.try_visible_owner_cursor(owner, legacy_visibility)?,
             Some(requested) => {
                 if requested.schema != "tradeassembly.local-archive-cursor.v1"
                     || requested.stream != STREAM
                     || requested.scope != "authenticated_owner"
                     || requested.sequence < after_sequence
-                    || current_horizon
-                        .as_ref()
-                        .is_none_or(|current| requested.sequence > current.sequence)
                 {
                     return Err("journal_page_horizon_invalid".to_string());
                 }
@@ -154,21 +167,23 @@ impl JournalPort for LocalJournal {
                 } else {
                     Vec::new()
                 };
-                let found = page.first().is_some_and(|record| {
-                    record.sequence == requested.sequence
-                        && requested.record_hash
-                            == format!("sha256:{}", canonical_hash(&record.payload))
-                        && Self::decode(record.clone())
-                            .map(|event| event.owner.as_ref() == Some(owner))
-                            .unwrap_or(false)
-                });
+                let found = match page.into_iter().next() {
+                    Some(record)
+                        if record.sequence == requested.sequence
+                            && requested.record_hash
+                                == format!("sha256:{}", canonical_hash(&record.payload)) =>
+                    {
+                        visible(owner, &Self::decode(record)?, legacy_visibility)?
+                    }
+                    _ => false,
+                };
                 if !found {
                     return Err("journal_page_horizon_invalid".to_string());
                 }
                 Some(requested.clone())
             }
         };
-        let horizon_sequence = horizon.as_ref().map_or(i64::MAX, |cursor| cursor.sequence);
+        let horizon_sequence = horizon.as_ref().map_or(0, |cursor| cursor.sequence);
         let mut events: Vec<JournalEvent> = Vec::new();
         let mut event_cursors = Vec::new();
         let mut next = None;
@@ -192,18 +207,7 @@ impl JournalPort for LocalJournal {
                 }
                 let hash = canonical_hash(&record.payload);
                 let event = Self::decode(record.clone())?;
-                if event
-                    .owner
-                    .as_ref()
-                    .is_some_and(|event_owner| event_owner != owner)
-                {
-                    scan_after = record.sequence;
-                    continue;
-                }
-                if event.owner.is_none()
-                    && !legacy_visibility
-                        .is_some_and(|predicate| predicate(&event).unwrap_or(false))
-                {
+                if !visible(owner, &event, legacy_visibility)? {
                     scan_after = record.sequence;
                     continue;
                 }
@@ -563,6 +567,31 @@ mod tests {
             .unwrap();
         assert!(tail.complete);
         assert!(tail.events.is_empty());
+        journal
+            .record(event_with_owner(
+                "legacy",
+                json!({"strategyId":"legacy-owned"}),
+                None,
+            ))
+            .unwrap();
+        let legacy = |e: &JournalEvent| Ok(e.payload["strategyId"] == "legacy-owned");
+        let page = journal
+            .try_owner_page(&owner_a, horizon.sequence, 10, 4096, None, Some(&legacy))
+            .unwrap();
+        let legacy_cursor = page.horizon.unwrap();
+        assert!(page.complete);
+        assert_eq!(page.events.len(), 1);
+        assert!(legacy_cursor.sequence > horizon.sequence);
+        assert_eq!(
+            journal
+                .try_visible_owner_cursor(&owner_a, Some(&legacy))
+                .unwrap()
+                .unwrap(),
+            legacy_cursor
+        );
+        assert!(journal
+            .try_owner_page(&owner_b, 0, 10, 4096, Some(&legacy_cursor), None)
+            .is_err());
     }
 
     #[test]

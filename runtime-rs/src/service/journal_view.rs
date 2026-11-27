@@ -196,18 +196,20 @@ pub(super) fn cursor(service: &TradeAssemblyService) -> ServiceResponse {
         None => return ServiceResponse::error(401, "journal_owner_required", false),
     };
     let runtime = service.runtime();
-    let cursor = match runtime.journal.try_owner_cursor(&owner) {
+    let cursor = match runtime.journal.try_visible_owner_cursor(
+        &owner,
+        Some(&|event| {
+            visible_event(service, &owner, event)
+                .map_err(|_| "journal_scope_unavailable".to_owned())
+        }),
+    ) {
         Ok(Some(cursor)) => cursor,
-        Ok(None) => match runtime.journal.try_events() {
-            Ok(events) if events.is_empty() => crate::ports::journal::LocalArchiveCursor {
-                schema: "tradeassembly.local-archive-cursor.v1".to_string(),
-                stream: "local.journal".to_string(),
-                sequence: 0,
-                record_hash: format!("sha256:{:x}", Sha256::digest(b"[]")),
-                scope: "authenticated_owner".to_string(),
-            },
-            Ok(_) => return ServiceResponse::error(503, "journal_cursor_unavailable", true),
-            Err(_) => return ServiceResponse::error(503, "journal_read_unavailable", true),
+        Ok(None) => crate::ports::journal::LocalArchiveCursor {
+            schema: "tradeassembly.local-archive-cursor.v1".to_string(),
+            stream: "local.journal".to_string(),
+            sequence: 0,
+            record_hash: format!("sha256:{:x}", Sha256::digest(b"[]")),
+            scope: "authenticated_owner".to_string(),
         },
         Err(_) => return ServiceResponse::error(503, "journal_cursor_unavailable", true),
     };

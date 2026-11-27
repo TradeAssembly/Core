@@ -514,6 +514,16 @@ impl EventStreamPort for LocalSqliteOperations {
         Ok(record)
     }
 
+    fn head_sequence(&self, stream: &str) -> Result<i64, String> {
+        self.connection()?
+            .query_row(
+                "SELECT COALESCE(MAX(sequence_num),0) FROM runtime_events WHERE stream_name=?1",
+                [stream],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_error)
+    }
+
     fn replay(
         &self,
         stream: &str,

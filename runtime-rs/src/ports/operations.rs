@@ -97,6 +97,23 @@ pub trait EventStreamPort: VersionedPort {
         after_sequence: i64,
         limit: usize,
     ) -> Result<Vec<EventRecord>, String>;
+    /// Upper bound for a finite traversal, using the stream's durable sequence.
+    fn head_sequence(&self, stream: &str) -> Result<i64, String> {
+        let mut after = 0;
+        loop {
+            let rows = self.replay(stream, after, 256)?;
+            let Some(last) = rows.last() else {
+                return Ok(after);
+            };
+            if last.sequence <= after {
+                return Err("event_stream_sequence_invalid".into());
+            }
+            after = last.sequence;
+            if rows.len() < 256 {
+                return Ok(after);
+            }
+        }
+    }
     fn checkpoint(&self, consumer: &str, stream: &str, sequence: i64) -> Result<(), String>;
     fn consumer_checkpoint(&self, consumer: &str, stream: &str) -> Result<i64, String>;
 }

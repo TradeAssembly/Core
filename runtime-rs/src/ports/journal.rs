@@ -32,6 +32,8 @@ pub struct JournalPage {
     pub complete: bool,
 }
 
+pub type LegacyVisibility<'a> = dyn Fn(&JournalEvent) -> Result<bool, String> + 'a;
+
 pub trait JournalPort: VersionedPort {
     fn record(&self, event: JournalEvent) -> Result<String, String>;
     fn try_events(&self) -> Result<Vec<JournalEvent>, String>;
@@ -40,6 +42,13 @@ pub trait JournalPort: VersionedPort {
     /// Never manufacture a count-based cursor for adapters without sequences.
     fn try_owner_cursor(&self, _owner: &ObjectOwner) -> Result<Option<LocalArchiveCursor>, String> {
         Err("journal_cursor_unsupported".to_string())
+    }
+    fn try_visible_owner_cursor(
+        &self,
+        owner: &ObjectOwner,
+        _legacy: Option<&LegacyVisibility<'_>>,
+    ) -> Result<Option<LocalArchiveCursor>, String> {
+        self.try_owner_cursor(owner)
     }
     /// Bounded owner-scoped traversal. Adapters without a durable ordered
     /// sequence must refuse this contract rather than invent a count cursor.
@@ -50,7 +59,7 @@ pub trait JournalPort: VersionedPort {
         _limit: usize,
         _max_bytes: usize,
         _horizon: Option<&LocalArchiveCursor>,
-        _legacy_visibility: Option<&dyn Fn(&JournalEvent) -> Result<bool, String>>,
+        _legacy_visibility: Option<&LegacyVisibility<'_>>,
     ) -> Result<JournalPage, String> {
         Err("journal_page_unsupported".to_string())
     }

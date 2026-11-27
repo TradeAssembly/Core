@@ -313,7 +313,13 @@ fn bounded_journal_pages_project_authenticated_rows_and_hold_horizon() {
         let page = alice.handle_http("GET", "/journal/export-page", request);
         assert_eq!(page.status, 200, "{}", page.body);
         assert!(page.body["ownerSha256"].as_str().is_some());
-        assert!(page.body["eventsSha256"].as_str().is_some());
+        let canonical = serde_json_canonicalizer::to_vec(&page.body["events"]).unwrap();
+        assert_eq!(
+            page.body["eventsSha256"],
+            format!("{:x}", Sha256::digest(canonical))
+        );
+        let framed = tradeassembly_runtime::cli::output::success(page.body.clone(), "journal");
+        assert!(framed.to_string().len() < 65536);
         assert!(page.body.to_string().len() <= 65536);
         if horizon.is_none() {
             horizon = Some(page.body["horizon"].clone());

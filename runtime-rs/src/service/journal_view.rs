@@ -64,19 +64,10 @@ fn visible_event(
     Ok(true)
 }
 
-fn export_hashes(
-    service: &TradeAssemblyService,
-    owner: &crate::ports::ObjectOwner,
-) -> Result<(String, String), ServiceResponse> {
-    let all_events = events(service)?;
-    let canonical = serde_json_canonicalizer::to_vec(&all_events)
-        .map_err(|_| ServiceResponse::error(503, "journal_export_unavailable", true))?;
-    let binding = serde_json_canonicalizer::to_vec(&("journal-owner-v1", owner))
-        .map_err(|_| ServiceResponse::error(503, "journal_export_unavailable", true))?;
-    Ok((
-        format!("{:x}", Sha256::digest(binding)),
-        format!("{:x}", Sha256::digest(canonical)),
-    ))
+fn export_hash(value: &impl serde::Serialize) -> Result<String, ServiceResponse> {
+    serde_json_canonicalizer::to_vec(value)
+        .map(|bytes| format!("{:x}", Sha256::digest(bytes)))
+        .map_err(|_| ServiceResponse::error(503, "journal_export_unavailable", true))
 }
 
 pub(super) fn export(service: &TradeAssemblyService) -> ServiceResponse {
@@ -87,19 +78,19 @@ pub(super) fn export(service: &TradeAssemblyService) -> ServiceResponse {
         Ok(events) => events,
         Err(error) => return error,
     };
-    let canonical = match serde_json_canonicalizer::to_vec(&events) {
-        Ok(bytes) => bytes,
-        Err(_) => return ServiceResponse::error(503, "journal_export_unavailable", true),
+    let events_sha = match export_hash(&events) {
+        Ok(hash) => hash,
+        Err(error) => return error,
     };
-    let binding = match serde_json_canonicalizer::to_vec(&("journal-owner-v1", owner)) {
-        Ok(bytes) => bytes,
-        Err(_) => return ServiceResponse::error(503, "journal_export_unavailable", true),
+    let owner_sha = match export_hash(&("journal-owner-v1", owner)) {
+        Ok(hash) => hash,
+        Err(error) => return error,
     };
     ServiceResponse::ok(json!({
         "schemaVersion": 1, "scope": "authenticated_owner",
         "legacyProjection": "owned_strategy_events_only",
-        "ownerSha256": format!("{:x}", Sha256::digest(binding)),
-        "eventsSha256": format!("{:x}", Sha256::digest(canonical)),
+        "ownerSha256": owner_sha,
+        "eventsSha256": events_sha,
         "events": events,
     }))
 }
@@ -130,6 +121,10 @@ pub(super) fn export_page(service: &TradeAssemblyService, request: Value) -> Ser
         limit,
         max_bytes,
         horizon.as_ref(),
+        Some(&|event| {
+            visible_event(service, &owner, event)
+                .map_err(|_| "journal_scope_unavailable".to_owned())
+        }),
     ) {
         Ok(page) => page,
         Err(error) if error == "journal_page_record_too_large" => {
@@ -137,8 +132,8 @@ pub(super) fn export_page(service: &TradeAssemblyService, request: Value) -> Ser
         }
         Err(_) => return ServiceResponse::error(503, "journal_page_unavailable", true),
     };
-    let (owner_sha256, events_sha256) = match export_hashes(service, &owner) {
-        Ok(hashes) => hashes,
+    let owner_sha256 = match export_hash(&("journal-owner-v1", &owner)) {
+        Ok(hash) => hash,
         Err(error) => return error,
     };
     let mut projected = Vec::new();
@@ -163,6 +158,10 @@ pub(super) fn export_page(service: &TradeAssemblyService, request: Value) -> Ser
             .map(|(_, cursor)| cursor.clone())
             .or_else(|| page.next.clone());
         let complete = page.complete && count == projected.len();
+        let events_sha256 = match export_hash(&page_events) {
+            Ok(hash) => hash,
+            Err(error) => return error,
+        };
         let response = json!({
             "schema": "tradeassembly.local-journal-page.v1",
             "scope": "authenticated_owner",
@@ -180,10 +179,11 @@ pub(super) fn export_page(service: &TradeAssemblyService, request: Value) -> Ser
             Ok(bytes) => bytes,
             Err(_) => return ServiceResponse::error(503, "journal_page_unavailable", true),
         };
-        if response_bytes.len() <= max_bytes {
+        // Budget the compact CLI success envelope and its terminating newline too.
+        if response_bytes.len() + 256 <= max_bytes {
             return ServiceResponse::ok(response);
         }
-        if count == 0 {
+        if count <= 1 {
             return ServiceResponse::error(413, "journal_page_record_too_large", false);
         }
         count -= 1;

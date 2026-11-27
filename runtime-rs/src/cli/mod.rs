@@ -1466,6 +1466,12 @@ pub async fn run_with_service(
                     Ok(service) => service,
                     Err(code) => return print_authentication_error(&code),
                 };
+            let compact_page = matches!(
+                &command,
+                Command::Journal {
+                    command: JournalCommand::ExportPage { .. }
+                }
+            );
             let command_name = command_name(&command);
             let response = if matches!(
                 command,
@@ -1494,10 +1500,14 @@ pub async fn run_with_service(
             } else {
                 output::success(response, command_name)
             };
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&output).expect("CLI output JSON")
-            );
+            if compact_page {
+                println!("{output}");
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&output).expect("CLI output JSON")
+                );
+            }
             i32::from(failed)
         }
     }

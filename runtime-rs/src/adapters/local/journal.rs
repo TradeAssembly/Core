@@ -14,6 +14,7 @@ use std::sync::Arc;
 const STREAM: &str = "local.journal";
 const EVENT_TYPE: &str = "journal.event";
 const PAGE_SIZE: usize = 256;
+const EXECUTION_ARCHIVE_INLINE_BYTES: usize = 60 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +29,52 @@ struct StoredJournalEvent {
 
 pub struct LocalJournal {
     events: Arc<dyn EventStreamPort>,
+}
+
+fn archive_execution_run(event: &mut JournalEvent) -> bool {
+    if event.payload["schemaVersion"] != "tradeassembly.execution_run.v1"
+        || event.payload["kind"] != "ExecutionRun"
+    {
+        return false;
+    }
+    // Core keeps the full graph in the original record. The archive retains its
+    // revision, fingerprint and source cursor, plus the outcome and controls.
+    let mut omitted = Vec::new();
+    for (group, field, path) in [
+        (
+            "readiness",
+            "capabilityResolution",
+            "readiness.capabilityResolution",
+        ),
+        (
+            "readiness",
+            "capabilityGraphRevision",
+            "readiness.capabilityGraphRevision",
+        ),
+        (
+            "immutableInput",
+            "capabilityGraphSnapshot",
+            "immutableInput.capabilityGraphSnapshot",
+        ),
+    ] {
+        if event
+            .payload
+            .get_mut(group)
+            .and_then(Value::as_object_mut)
+            .and_then(|object| object.remove(field))
+            .is_some()
+        {
+            omitted.push(path);
+        }
+    }
+    if omitted.is_empty() {
+        return false;
+    }
+    event.payload["archiveProjection"] = serde_json::json!({
+        "schema": "tradeassembly.execution-journal-projection.v1",
+        "omitted": omitted,
+    });
+    true
 }
 
 impl LocalJournal {
@@ -206,19 +253,27 @@ impl JournalPort for LocalJournal {
                     break;
                 }
                 let hash = canonical_hash(&record.payload);
-                let event = Self::decode(record.clone())?;
+                let mut event = Self::decode(record.clone())?;
                 if !visible(owner, &event, legacy_visibility)? {
                     scan_after = record.sequence;
                     continue;
                 }
-                let encoded = serde_json::to_vec(&event.payload)
-                    .map_err(|_| "journal_page_encoding_failed".to_string())?;
-                if encoded.len() > max_bytes {
-                    return Err("journal_page_record_too_large".to_string());
-                }
                 if events.len() >= limit {
                     truncated = true;
                     break;
+                }
+                let mut encoded = serde_json::to_vec(&event.payload)
+                    .map_err(|_| "journal_page_encoding_failed".to_string())?;
+                // Use a stable cutoff independent of the caller's page size.
+                // Replaying the same sequence must produce the same export.
+                if encoded.len() > EXECUTION_ARCHIVE_INLINE_BYTES
+                    && archive_execution_run(&mut event)
+                {
+                    encoded = serde_json::to_vec(&event.payload)
+                        .map_err(|_| "journal_page_encoding_failed".to_string())?;
+                }
+                if encoded.len() > max_bytes {
+                    return Err("journal_page_record_too_large".to_string());
                 }
                 scan_after = record.sequence;
                 events.push(event);

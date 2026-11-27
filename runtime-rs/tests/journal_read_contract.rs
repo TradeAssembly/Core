@@ -8,6 +8,67 @@ fn owner(base: &TradeAssemblyService, issuer: &str) -> TradeAssemblyService {
 }
 
 #[test]
+fn large_execution_graphs_keep_run_evidence_and_the_original_archive_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.db").to_string_lossy().into_owned();
+    let base = TradeAssemblyService::test_local(&db);
+    let alice = owner(&base, "https://alice.example");
+    let graph = "x".repeat(48 * 1024);
+    let run = json!({
+        "schemaVersion": "tradeassembly.execution_run.v1",
+        "kind": "ExecutionRun",
+        "state": "stopped",
+        "stateReason": "operator_stopped",
+        "strategyVersionId": "version-1",
+        "capabilityGraphFingerprint": "graph-digest",
+        "readiness": {"ready": true, "capabilityResolution": graph, "capabilityGraphRevision": graph},
+        "immutableInput": {"researchSelection": {"resultId": "result-1"}, "capabilityGraphSnapshot": graph},
+    });
+    alice
+        .record_side_effect(
+            "execution.run.updated",
+            run.clone(),
+            Some(AuthorityContext::local_cli()),
+            Some(IdempotencyKey::new("large-execution-run").unwrap()),
+        )
+        .unwrap();
+    let cursor = alice.handle_http("GET", "/journal/cursor", json!({})).body;
+    let page = alice.handle_http(
+        "GET",
+        "/journal/export-page",
+        json!({"afterSequence": 0, "limit": 100, "maxBytes": 65536}),
+    );
+    assert_eq!(page.status, 200);
+    assert_eq!(page.body["horizon"], cursor);
+    assert_eq!(page.body["next"], cursor);
+    assert_eq!(page.body["complete"], true);
+    assert_eq!(page.body["events"].as_array().unwrap().len(), 1);
+    let compact = &page.body["events"][0]["payload"];
+    assert_eq!(compact["strategyVersionId"], "version-1");
+    assert_eq!(compact["stateReason"], "operator_stopped");
+    assert_eq!(compact["capabilityGraphFingerprint"], "graph-digest");
+    assert_eq!(compact["readiness"], json!({"ready": true}));
+    assert_eq!(
+        compact["immutableInput"],
+        json!({"researchSelection": {"resultId": "result-1"}})
+    );
+    assert_eq!(
+        compact["archiveProjection"]["schema"],
+        "tradeassembly.execution-journal-projection.v1"
+    );
+    assert_eq!(
+        alice.runtime().journal.try_events().unwrap()[0].payload,
+        run
+    );
+    let repeat = alice.handle_http(
+        "GET",
+        "/journal/export-page",
+        json!({"afterSequence": 0, "limit": 1, "maxBytes": 32768, "horizon": cursor}),
+    );
+    assert_eq!(repeat.body["eventsSha256"], page.body["eventsSha256"]);
+}
+
+#[test]
 fn non_strategy_events_bind_full_owner_and_export_recomputable_digest() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("runtime.db").to_string_lossy().into_owned();

@@ -130,6 +130,7 @@ impl JournalPort for LocalJournal {
         limit: usize,
         max_bytes: usize,
         requested_horizon: Option<&LocalArchiveCursor>,
+        legacy_visibility: Option<&dyn Fn(&JournalEvent) -> Result<bool, String>>,
     ) -> Result<JournalPage, String> {
         if after_sequence < 0 || !(1..=100).contains(&limit) || max_bytes == 0 {
             return Err("journal_page_bounds_invalid".to_string());
@@ -148,34 +149,19 @@ impl JournalPort for LocalJournal {
                 {
                     return Err("journal_page_horizon_invalid".to_string());
                 }
-                let mut found = false;
-                let mut scan_after = 0;
-                loop {
-                    let page = self.events.replay(STREAM, scan_after, PAGE_SIZE)?;
-                    if page.is_empty() {
-                        break;
-                    }
-                    let page_len = page.len();
-                    for record in page {
-                        if record.sequence <= scan_after {
-                            return Err("journal_page_sequence_invalid".to_string());
-                        }
-                        scan_after = record.sequence;
-                        if record.sequence == requested.sequence {
-                            let hash = canonical_hash(&record.payload);
-                            let event = Self::decode(record)?;
-                            found = event.owner.as_ref() == Some(owner)
-                                && requested.record_hash == format!("sha256:{hash}");
-                            break;
-                        }
-                        if record.sequence > requested.sequence {
-                            break;
-                        }
-                    }
-                    if found || scan_after >= requested.sequence || page_len < PAGE_SIZE {
-                        break;
-                    }
-                }
+                let page = if requested.sequence > 0 {
+                    self.events.replay(STREAM, requested.sequence - 1, 1)?
+                } else {
+                    Vec::new()
+                };
+                let found = page.first().is_some_and(|record| {
+                    record.sequence == requested.sequence
+                        && requested.record_hash
+                            == format!("sha256:{}", canonical_hash(&record.payload))
+                        && Self::decode(record.clone())
+                            .map(|event| event.owner.as_ref() == Some(owner))
+                            .unwrap_or(false)
+                });
                 if !found {
                     return Err("journal_page_horizon_invalid".to_string());
                 }
@@ -183,54 +169,69 @@ impl JournalPort for LocalJournal {
             }
         };
         let horizon_sequence = horizon.as_ref().map_or(i64::MAX, |cursor| cursor.sequence);
-        let records = self.events.replay(STREAM, after_sequence, 257)?;
         let mut events: Vec<JournalEvent> = Vec::new();
         let mut event_cursors = Vec::new();
         let mut next = None;
-        let mut last_sequence = after_sequence;
+        let mut scan_after = after_sequence;
         let mut truncated = false;
-        for record in records.iter().take(256) {
-            if record.sequence <= last_sequence {
-                return Err("journal_page_sequence_invalid".to_string());
-            }
-            if record.sequence > horizon_sequence {
+        let mut complete = after_sequence >= horizon_sequence;
+        while !complete && !truncated {
+            let records = self.events.replay(STREAM, scan_after, PAGE_SIZE)?;
+            if records.is_empty() {
+                complete = true;
                 break;
             }
-            let hash = canonical_hash(&record.payload);
-            let event = Self::decode(record.clone())?;
-            if event
-                .owner
-                .as_ref()
-                .is_some_and(|event_owner| event_owner != owner)
-            {
-                continue;
+            let short_page = records.len() < PAGE_SIZE;
+            for record in records {
+                if record.sequence <= scan_after {
+                    return Err("journal_page_sequence_invalid".to_string());
+                }
+                if record.sequence > horizon_sequence {
+                    complete = true;
+                    break;
+                }
+                let hash = canonical_hash(&record.payload);
+                let event = Self::decode(record.clone())?;
+                if event
+                    .owner
+                    .as_ref()
+                    .is_some_and(|event_owner| event_owner != owner)
+                {
+                    scan_after = record.sequence;
+                    continue;
+                }
+                if event.owner.is_none()
+                    && !legacy_visibility
+                        .is_some_and(|predicate| predicate(&event).unwrap_or(false))
+                {
+                    scan_after = record.sequence;
+                    continue;
+                }
+                let encoded = serde_json::to_vec(&event.payload)
+                    .map_err(|_| "journal_page_encoding_failed".to_string())?;
+                if encoded.len() > max_bytes {
+                    return Err("journal_page_record_too_large".to_string());
+                }
+                if events.len() >= limit {
+                    truncated = true;
+                    break;
+                }
+                scan_after = record.sequence;
+                events.push(event);
+                let cursor = LocalArchiveCursor {
+                    schema: "tradeassembly.local-archive-cursor.v1".to_string(),
+                    stream: STREAM.to_string(),
+                    sequence: record.sequence,
+                    record_hash: format!("sha256:{hash}"),
+                    scope: "authenticated_owner".to_string(),
+                };
+                event_cursors.push(cursor.clone());
+                next = Some(cursor);
             }
-            let encoded = serde_json::to_vec(&event.payload)
-                .map_err(|_| "journal_page_encoding_failed".to_string())?;
-            if encoded.len() > max_bytes {
-                return Err("journal_page_record_too_large".to_string());
+            if short_page && !truncated {
+                complete = true;
             }
-            if events.len() >= limit {
-                truncated = true;
-                break;
-            }
-            events.push(event);
-            last_sequence = record.sequence;
-            let cursor = LocalArchiveCursor {
-                schema: "tradeassembly.local-archive-cursor.v1".to_string(),
-                stream: STREAM.to_string(),
-                sequence: record.sequence,
-                record_hash: format!("sha256:{hash}"),
-                scope: "authenticated_owner".to_string(),
-            };
-            event_cursors.push(cursor.clone());
-            next = Some(cursor);
         }
-        let complete = !truncated
-            && (horizon.as_ref().is_some_and(|cursor| {
-                next.as_ref()
-                    .is_some_and(|page| page.sequence >= cursor.sequence)
-            }) || (horizon.is_none() && records.len() <= 256));
         Ok(JournalPage {
             events,
             event_cursors,
@@ -453,7 +454,7 @@ mod tests {
         let mut seen = Vec::new();
         loop {
             let page = journal
-                .try_owner_page(&owner_a, after, 7, 4096, None)
+                .try_owner_page(&owner_a, after, 7, 4096, None, None)
                 .unwrap();
             seen.extend(
                 page.events
@@ -471,7 +472,7 @@ mod tests {
         assert!(seen.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(seen.iter().all(|index| index % 3 != 0));
         let snapshot = journal
-            .try_owner_page(&owner_a, 0, 7, 4096, None)
+            .try_owner_page(&owner_a, 0, 7, 4096, None, None)
             .unwrap()
             .horizon
             .unwrap();
@@ -483,7 +484,7 @@ mod tests {
             ))
             .unwrap();
         let resumed = journal
-            .try_owner_page(&owner_a, 0, 100, 4096, Some(&snapshot))
+            .try_owner_page(&owner_a, 0, 100, 4096, Some(&snapshot), None)
             .unwrap();
         assert!(resumed
             .events
@@ -491,7 +492,7 @@ mod tests {
             .all(|event| event.payload["index"].as_i64().unwrap() < 120));
         assert_eq!(
             journal
-                .try_owner_page(&owner_b, 0, 100, 4096, None)
+                .try_owner_page(&owner_b, 0, 100, 4096, None, None)
                 .unwrap()
                 .events
                 .len(),
@@ -510,9 +511,58 @@ mod tests {
                 100,
                 1024,
                 None,
+                None,
             )
             .unwrap_err();
         assert_eq!(error, "journal_page_record_too_large");
+    }
+
+    #[test]
+    fn owner_page_scans_foreign_chunks_and_accepts_horizon_tail() {
+        let dir = tempdir().unwrap();
+        let journal = LocalJournal::new(Arc::new(
+            crate::adapters::local::operations::LocalSqliteOperations::new(
+                dir.path().join("journal.sqlite").display().to_string(),
+                false,
+            ),
+        ));
+        let owner_a = crate::ports::ObjectOwner {
+            issuer: "issuer".into(),
+            subject: "a".into(),
+            tenant_ref: "tenant-a".into(),
+        };
+        let owner_b = crate::ports::ObjectOwner {
+            issuer: "issuer".into(),
+            subject: "b".into(),
+            tenant_ref: "tenant-b".into(),
+        };
+        for index in 0..300 {
+            journal
+                .record(event_with_owner(
+                    "actor",
+                    json!({"foreign": index}),
+                    Some(owner_b.clone()),
+                ))
+                .unwrap();
+        }
+        journal
+            .record(event_with_owner(
+                "actor",
+                json!({"owned": 1}),
+                Some(owner_a.clone()),
+            ))
+            .unwrap();
+        let page = journal
+            .try_owner_page(&owner_a, 0, 10, 4096, None, None)
+            .unwrap();
+        assert!(page.complete);
+        assert_eq!(page.events.len(), 1);
+        let horizon = page.horizon.clone().unwrap();
+        let tail = journal
+            .try_owner_page(&owner_a, horizon.sequence, 10, 4096, Some(&horizon), None)
+            .unwrap();
+        assert!(tail.complete);
+        assert!(tail.events.is_empty());
     }
 
     #[test]

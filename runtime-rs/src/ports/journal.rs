@@ -50,6 +50,7 @@ pub trait JournalPort: VersionedPort {
         _limit: usize,
         _max_bytes: usize,
         _horizon: Option<&LocalArchiveCursor>,
+        _legacy_visibility: Option<&dyn Fn(&JournalEvent) -> Result<bool, String>>,
     ) -> Result<JournalPage, String> {
         Err("journal_page_unsupported".to_string())
     }

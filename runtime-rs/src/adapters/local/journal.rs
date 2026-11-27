@@ -185,6 +185,7 @@ impl JournalPort for LocalJournal {
         let horizon_sequence = horizon.as_ref().map_or(i64::MAX, |cursor| cursor.sequence);
         let records = self.events.replay(STREAM, after_sequence, 257)?;
         let mut events: Vec<JournalEvent> = Vec::new();
+        let mut event_cursors = Vec::new();
         let mut next = None;
         let mut last_sequence = after_sequence;
         let mut truncated = false;
@@ -197,15 +198,11 @@ impl JournalPort for LocalJournal {
             }
             let hash = canonical_hash(&record.payload);
             let event = Self::decode(record.clone())?;
-            if event.owner.as_ref() != Some(owner) {
-                last_sequence = record.sequence;
-                next = Some(LocalArchiveCursor {
-                    schema: "tradeassembly.local-archive-cursor.v1".to_string(),
-                    stream: STREAM.to_string(),
-                    sequence: record.sequence,
-                    record_hash: format!("sha256:{hash}"),
-                    scope: "authenticated_owner".to_string(),
-                });
+            if event
+                .owner
+                .as_ref()
+                .is_some_and(|event_owner| event_owner != owner)
+            {
                 continue;
             }
             let encoded = serde_json::to_vec(&event.payload)
@@ -213,26 +210,21 @@ impl JournalPort for LocalJournal {
             if encoded.len() > max_bytes {
                 return Err("journal_page_record_too_large".to_string());
             }
-            if events.len() >= limit
-                || encoded.len()
-                    + events
-                        .iter()
-                        .map(|e| serde_json::to_vec(&e.payload).map(|v| v.len()).unwrap_or(0))
-                        .sum::<usize>()
-                    > max_bytes
-            {
+            if events.len() >= limit {
                 truncated = true;
                 break;
             }
             events.push(event);
             last_sequence = record.sequence;
-            next = Some(LocalArchiveCursor {
+            let cursor = LocalArchiveCursor {
                 schema: "tradeassembly.local-archive-cursor.v1".to_string(),
                 stream: STREAM.to_string(),
                 sequence: record.sequence,
                 record_hash: format!("sha256:{hash}"),
                 scope: "authenticated_owner".to_string(),
-            });
+            };
+            event_cursors.push(cursor.clone());
+            next = Some(cursor);
         }
         let complete = !truncated
             && (horizon.as_ref().is_some_and(|cursor| {
@@ -241,6 +233,7 @@ impl JournalPort for LocalJournal {
             }) || (horizon.is_none() && records.len() <= 256));
         Ok(JournalPage {
             events,
+            event_cursors,
             next,
             horizon,
             complete,

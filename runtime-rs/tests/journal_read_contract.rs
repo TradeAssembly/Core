@@ -277,3 +277,75 @@ fn operational_workspace_does_not_scale_with_journal_payload_and_export_retains_
     let other = bob.handle_http("GET", "/journal/export", json!({}));
     assert!(!other.body.to_string().contains("journal.large.observation"));
 }
+
+#[test]
+fn bounded_journal_pages_project_authenticated_rows_and_hold_horizon() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.db").to_string_lossy().into_owned();
+    let base = TradeAssemblyService::test_local(&db);
+    let alice = owner(&base, "https://alice.example");
+    let bob = owner(&base, "https://bob.example");
+    for index in 0..94 {
+        alice
+            .record_side_effect(
+                "journal.observation",
+                json!({"index": index}),
+                Some(AuthorityContext::local_cli()),
+                Some(IdempotencyKey::new(format!("page-a-{index}")).unwrap()),
+            )
+            .unwrap();
+    }
+    bob.record_side_effect(
+        "journal.observation",
+        json!({"index": "foreign"}),
+        Some(AuthorityContext::local_cli()),
+        Some(IdempotencyKey::new("page-b").unwrap()),
+    )
+    .unwrap();
+    let mut after = 0;
+    let mut horizon = None;
+    let mut seen = Vec::new();
+    loop {
+        let mut request = json!({"afterSequence": after, "limit": 20, "maxBytes": 65536});
+        if let Some(cursor) = &horizon {
+            request["horizon"] = serde_json::to_value(cursor).unwrap();
+        }
+        let page = alice.handle_http("GET", "/journal/export-page", request);
+        assert_eq!(page.status, 200, "{}", page.body);
+        assert!(page.body["ownerSha256"].as_str().is_some());
+        assert!(page.body["eventsSha256"].as_str().is_some());
+        assert!(page.body.to_string().len() <= 65536);
+        if horizon.is_none() {
+            horizon = Some(page.body["horizon"].clone());
+        }
+        seen.extend(
+            page.body["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|event| event["payload"]["index"].as_i64().unwrap()),
+        );
+        if page.body["complete"].as_bool().unwrap() {
+            break;
+        }
+        after = page.body["next"]["sequence"].as_i64().unwrap();
+    }
+    assert_eq!(seen.len(), 94);
+    assert!(seen.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(!seen.iter().any(|index| *index == -1));
+    alice
+        .record_side_effect(
+            "journal.observation",
+            json!({"index": 94}),
+            Some(AuthorityContext::local_cli()),
+            Some(IdempotencyKey::new("page-a-94").unwrap()),
+        )
+        .unwrap();
+    let resumed = alice.handle_http(
+        "GET",
+        "/journal/export-page",
+        json!({"afterSequence": 0, "limit": 100, "maxBytes": 65536, "horizon": horizon.unwrap()}),
+    );
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+    assert!(!resumed.body.to_string().contains("\"index\":94"));
+}

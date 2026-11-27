@@ -26,6 +26,7 @@ pub struct LocalArchiveCursor {
 #[derive(Clone, Debug, PartialEq)]
 pub struct JournalPage {
     pub events: Vec<JournalEvent>,
+    pub event_cursors: Vec<LocalArchiveCursor>,
     pub next: Option<LocalArchiveCursor>,
     pub horizon: Option<LocalArchiveCursor>,
     pub complete: bool,

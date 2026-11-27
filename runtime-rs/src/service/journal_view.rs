@@ -7,48 +7,14 @@ pub(super) fn events(service: &TradeAssemblyService) -> Result<Vec<Value>, Servi
     let owner = service
         .invocation_owner()
         .ok_or_else(|| ServiceResponse::error(401, "journal_owner_required", false))?;
-    let runtime = service.runtime();
-    let records = runtime
+    let records = service
+        .runtime()
         .journal
         .try_events()
         .map_err(|_| ServiceResponse::error(503, "journal_read_unavailable", true))?;
     let mut rows = Vec::new();
     for event in records {
-        if let Some(event_owner) = &event.owner {
-            if event_owner == &owner {
-                rows.push(row(event));
-            }
-            continue;
-        }
-        // Legacy writers use local-user for the acting machinery. Ownership is
-        // the referenced object's durable scope, never that display actor.
-        let mut references = Vec::new();
-        for field in ["strategy_id", "strategyId"] {
-            if let Some(id) = event.payload.get(field).and_then(Value::as_str) {
-                references.push(id);
-            }
-        }
-        if event.event_type == "strategy.created" {
-            if let Some(id) = event.payload.get("id").and_then(Value::as_str) {
-                references.push(id);
-            }
-        }
-        // Unbound legacy records must not become globally visible.
-        if references.is_empty() {
-            continue;
-        }
-        let mut visible = true;
-        for id in references {
-            let scope = runtime
-                .object_authorization
-                .scope("strategy", id)
-                .map_err(|_| ServiceResponse::error(503, "journal_scope_unavailable", true))?;
-            if !scope.is_some_and(|scope| scope.owner == owner) {
-                visible = false;
-                break;
-            }
-        }
-        if visible {
+        if visible_event(service, &owner, &event)? {
             rows.push(row(event));
         }
     }
@@ -61,6 +27,56 @@ fn row(event: crate::ports::journal::JournalEvent) -> Value {
         "owner": event.owner, "authority": event.authority,
         "idempotency_key": event.idempotency_key.as_str(), "payload": event.payload}),
     )
+}
+
+fn visible_event(
+    service: &TradeAssemblyService,
+    owner: &crate::ports::ObjectOwner,
+    event: &crate::ports::journal::JournalEvent,
+) -> Result<bool, ServiceResponse> {
+    if let Some(event_owner) = &event.owner {
+        return Ok(event_owner == owner);
+    }
+    let mut references = Vec::new();
+    for field in ["strategy_id", "strategyId"] {
+        if let Some(id) = event.payload.get(field).and_then(Value::as_str) {
+            references.push(id);
+        }
+    }
+    if event.event_type == "strategy.created" {
+        if let Some(id) = event.payload.get("id").and_then(Value::as_str) {
+            references.push(id);
+        }
+    }
+    if references.is_empty() {
+        return Ok(false);
+    }
+    for id in references {
+        let scope = service
+            .runtime()
+            .object_authorization
+            .scope("strategy", id)
+            .map_err(|_| ServiceResponse::error(503, "journal_scope_unavailable", true))?;
+        if !scope.is_some_and(|scope| scope.owner == *owner) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn export_hashes(
+    service: &TradeAssemblyService,
+    owner: &crate::ports::ObjectOwner,
+) -> Result<(String, String), ServiceResponse> {
+    let all_events = events(service)?;
+    let canonical = serde_json_canonicalizer::to_vec(&all_events)
+        .map_err(|_| ServiceResponse::error(503, "journal_export_unavailable", true))?;
+    let binding = serde_json_canonicalizer::to_vec(&("journal-owner-v1", owner))
+        .map_err(|_| ServiceResponse::error(503, "journal_export_unavailable", true))?;
+    Ok((
+        format!("{:x}", Sha256::digest(binding)),
+        format!("{:x}", Sha256::digest(canonical)),
+    ))
 }
 
 pub(super) fn export(service: &TradeAssemblyService) -> ServiceResponse {
@@ -121,26 +137,57 @@ pub(super) fn export_page(service: &TradeAssemblyService, request: Value) -> Ser
         }
         Err(_) => return ServiceResponse::error(503, "journal_page_unavailable", true),
     };
-    let events: Vec<Value> = page.events.into_iter().map(row).collect();
-    let response = json!({
-        "schema": "tradeassembly.local-journal-page.v1",
-        "scope": "authenticated_owner",
-        "afterSequence": after,
-        "limit": limit,
-        "maxBytes": max_bytes,
-        "events": events,
-        "next": page.next,
-        "horizon": page.horizon,
-        "complete": page.complete
-    });
-    let response_bytes = match serde_json::to_vec(&response) {
-        Ok(bytes) => bytes,
-        Err(_) => return ServiceResponse::error(503, "journal_page_unavailable", true),
+    let (owner_sha256, events_sha256) = match export_hashes(service, &owner) {
+        Ok(hashes) => hashes,
+        Err(error) => return error,
     };
-    if response_bytes.len() > max_bytes {
-        return ServiceResponse::error(413, "journal_page_size_exceeded", false);
+    let mut projected = Vec::new();
+    for (event, cursor) in page.events.iter().zip(page.event_cursors.iter()) {
+        let visible = match visible_event(service, &owner, event) {
+            Ok(visible) => visible,
+            Err(error) => return error,
+        };
+        if visible {
+            projected.push((row(event.clone()), cursor.clone()));
+        }
     }
-    ServiceResponse::ok(response)
+    let horizon = page.horizon;
+    let mut count = projected.len();
+    loop {
+        let page_events: Vec<Value> = projected[..count]
+            .iter()
+            .map(|(event, _)| event.clone())
+            .collect();
+        let next = projected
+            .get(count.saturating_sub(1))
+            .map(|(_, cursor)| cursor.clone())
+            .or_else(|| page.next.clone());
+        let complete = page.complete && count == projected.len();
+        let response = json!({
+            "schema": "tradeassembly.local-journal-page.v1",
+            "scope": "authenticated_owner",
+            "afterSequence": after,
+            "limit": limit,
+            "maxBytes": max_bytes,
+            "ownerSha256": owner_sha256,
+            "eventsSha256": events_sha256,
+            "events": page_events,
+            "next": next,
+            "horizon": horizon,
+            "complete": complete
+        });
+        let response_bytes = match serde_json::to_vec(&response) {
+            Ok(bytes) => bytes,
+            Err(_) => return ServiceResponse::error(503, "journal_page_unavailable", true),
+        };
+        if response_bytes.len() <= max_bytes {
+            return ServiceResponse::ok(response);
+        }
+        if count == 0 {
+            return ServiceResponse::error(413, "journal_page_record_too_large", false);
+        }
+        count -= 1;
+    }
 }
 
 pub(super) fn cursor(service: &TradeAssemblyService) -> ServiceResponse {

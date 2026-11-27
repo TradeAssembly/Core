@@ -182,6 +182,7 @@ const HTTP_ROUTE_REGISTRY: &[&str] = &[
     "GET /health",
     "GET /journal/events",
     "GET /journal/export",
+    "GET /journal/export-page",
     "GET /marketdata/bars",
     "GET /marketdata/instrument-packs",
     "GET /marketdata/instruments/aliases",

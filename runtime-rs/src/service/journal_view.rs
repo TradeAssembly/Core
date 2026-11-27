@@ -88,6 +88,48 @@ pub(super) fn export(service: &TradeAssemblyService) -> ServiceResponse {
     }))
 }
 
+pub(super) fn export_page(service: &TradeAssemblyService, request: Value) -> ServiceResponse {
+    let Some(owner) = service.invocation_owner() else {
+        return ServiceResponse::error(401, "journal_owner_required", false);
+    };
+    let after = request["afterSequence"].as_i64().unwrap_or(-1);
+    let limit = request["limit"].as_u64().unwrap_or(0) as usize;
+    let max_bytes = request["maxBytes"].as_u64().unwrap_or(0) as usize;
+    if after < 0 || !(1..=100).contains(&limit) || !(1024..=65536).contains(&max_bytes) {
+        return ServiceResponse::error(400, "journal_page_bounds_invalid", false);
+    }
+    let page = match service
+        .runtime()
+        .journal
+        .try_owner_page(&owner, after, limit, max_bytes)
+    {
+        Ok(page) => page,
+        Err(error) if error == "journal_page_record_too_large" => {
+            return ServiceResponse::error(413, "journal_page_record_too_large", false)
+        }
+        Err(_) => return ServiceResponse::error(503, "journal_page_unavailable", true),
+    };
+    let events: Vec<Value> = page.events.into_iter().map(row).collect();
+    let encoded = match serde_json::to_vec(&events) {
+        Ok(bytes) => bytes,
+        Err(_) => return ServiceResponse::error(503, "journal_page_unavailable", true),
+    };
+    if encoded.len() > max_bytes {
+        return ServiceResponse::error(413, "journal_page_size_exceeded", false);
+    }
+    ServiceResponse::ok(json!({
+        "schema": "tradeassembly.local-journal-page.v1",
+        "scope": "authenticated_owner",
+        "afterSequence": after,
+        "limit": limit,
+        "maxBytes": max_bytes,
+        "events": events,
+        "next": page.next,
+        "horizon": page.horizon,
+        "complete": page.complete
+    }))
+}
+
 pub(super) fn cursor(service: &TradeAssemblyService) -> ServiceResponse {
     let owner = match service.invocation_owner() {
         Some(owner) => owner,

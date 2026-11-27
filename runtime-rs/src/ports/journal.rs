@@ -23,6 +23,14 @@ pub struct LocalArchiveCursor {
     pub scope: String,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct JournalPage {
+    pub events: Vec<JournalEvent>,
+    pub next: Option<LocalArchiveCursor>,
+    pub horizon: Option<LocalArchiveCursor>,
+    pub complete: bool,
+}
+
 pub trait JournalPort: VersionedPort {
     fn record(&self, event: JournalEvent) -> Result<String, String>;
     fn try_events(&self) -> Result<Vec<JournalEvent>, String>;
@@ -31,5 +39,16 @@ pub trait JournalPort: VersionedPort {
     /// Never manufacture a count-based cursor for adapters without sequences.
     fn try_owner_cursor(&self, _owner: &ObjectOwner) -> Result<Option<LocalArchiveCursor>, String> {
         Err("journal_cursor_unsupported".to_string())
+    }
+    /// Bounded owner-scoped traversal. Adapters without a durable ordered
+    /// sequence must refuse this contract rather than invent a count cursor.
+    fn try_owner_page(
+        &self,
+        _owner: &ObjectOwner,
+        _after_sequence: i64,
+        _limit: usize,
+        _max_bytes: usize,
+    ) -> Result<JournalPage, String> {
+        Err("journal_page_unsupported".to_string())
     }
 }

@@ -484,6 +484,15 @@ pub enum JournalCommand {
     List,
     /// Export owner-scoped journal events as JSON on stdout.
     Export,
+    /// Export one bounded owner-scoped page. Cursor values are durable journal sequences.
+    ExportPage {
+        #[arg(long, default_value_t = 0)]
+        after_sequence: i64,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long, default_value_t = 65536)]
+        max_bytes: usize,
+    },
     /// Replay owner-scoped journal events and return deterministic counts.
     Replay,
     /// Return the authenticated owner's durable journal cursor.
@@ -2218,28 +2227,44 @@ fn execute_command_with_agent(
                     .body
             }
         },
-        Command::Journal { command } => match command {
-            JournalCommand::List => {
-                service
-                    .handle_http_from_source("cli", "GET", "/journal/events", json!({}))
-                    .body
+        Command::Journal { command } => {
+            match command {
+                JournalCommand::List => {
+                    service
+                        .handle_http_from_source("cli", "GET", "/journal/events", json!({}))
+                        .body
+                }
+                JournalCommand::Export => {
+                    service
+                        .handle_http_from_source("cli", "GET", "/journal/export", json!({}))
+                        .body
+                }
+                JournalCommand::ExportPage {
+                    after_sequence,
+                    limit,
+                    max_bytes,
+                } => service
+                    .handle_http_from_source(
+                        "cli",
+                        "GET",
+                        "/journal/export-page",
+                        json!({
+                            "afterSequence": after_sequence, "limit": limit, "maxBytes": max_bytes
+                        }),
+                    )
+                    .body,
+                JournalCommand::Replay => {
+                    service
+                        .handle_http_from_source("cli", "POST", "/journal/replay-report", json!({}))
+                        .body
+                }
+                JournalCommand::Cursor => {
+                    service
+                        .handle_http_from_source("cli", "GET", "/journal/cursor", json!({}))
+                        .body
+                }
             }
-            JournalCommand::Export => {
-                service
-                    .handle_http_from_source("cli", "GET", "/journal/export", json!({}))
-                    .body
-            }
-            JournalCommand::Replay => {
-                service
-                    .handle_http_from_source("cli", "POST", "/journal/replay-report", json!({}))
-                    .body
-            }
-            JournalCommand::Cursor => {
-                service
-                    .handle_http_from_source("cli", "GET", "/journal/cursor", json!({}))
-                    .body
-            }
-        },
+        }
         Command::Providers { command } => match command {
             ProviderCommand::List => {
                 service

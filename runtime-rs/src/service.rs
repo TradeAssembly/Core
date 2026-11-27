@@ -2403,6 +2403,7 @@ impl TradeAssemblyService {
             },
             ("GET", "/journal/cursor") => journal_view::cursor(self),
             ("GET", "/journal/export") => journal_view::export(self),
+            ("GET", "/journal/export-page") => journal_view::export_page(self, body),
             ("POST", "/journal/replay") => replay::journal_replay(self),
             ("POST", "/journal/replay-report") => replay::journal_replay(self),
             ("POST", "/journal/replay-harness") => replay::journal_replay_harness(self, body),

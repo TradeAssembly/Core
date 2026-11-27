@@ -1,6 +1,6 @@
 // Copyright (c) 2026 OptionLab LLC. All rights reserved.
 
-use crate::ports::journal::{JournalEvent, JournalPort};
+use crate::ports::journal::{JournalEvent, JournalPage, JournalPort, LocalArchiveCursor};
 use crate::ports::{
     EventAppend, EventStreamPort, FailureMode, PortDescriptor, PortKind, VersionedPort,
 };
@@ -121,6 +121,66 @@ impl JournalPort for LocalJournal {
                 }
             }
         }
+    }
+
+    fn try_owner_page(
+        &self,
+        owner: &crate::ports::ObjectOwner,
+        after_sequence: i64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<JournalPage, String> {
+        if after_sequence < 0 || !(1..=100).contains(&limit) || max_bytes == 0 {
+            return Err("journal_page_bounds_invalid".to_string());
+        }
+        let records = self.events.replay(STREAM, after_sequence, 256)?;
+        let mut events: Vec<JournalEvent> = Vec::new();
+        let mut next = None;
+        let mut last_sequence = after_sequence;
+        let mut truncated = false;
+        for record in records.iter().take(257) {
+            if record.sequence <= last_sequence {
+                return Err("journal_page_sequence_invalid".to_string());
+            }
+            last_sequence = record.sequence;
+            let hash = canonical_hash(&record.payload);
+            let event = Self::decode(record.clone())?;
+            if event.owner.as_ref() != Some(owner) {
+                continue;
+            }
+            let encoded = serde_json::to_vec(&event.payload)
+                .map_err(|_| "journal_page_encoding_failed".to_string())?;
+            if encoded.len() > max_bytes {
+                return Err("journal_page_record_too_large".to_string());
+            }
+            if events.len() >= limit
+                || encoded.len()
+                    + events
+                        .iter()
+                        .map(|e| serde_json::to_vec(&e.payload).map(|v| v.len()).unwrap_or(0))
+                        .sum::<usize>()
+                    > max_bytes
+            {
+                truncated = true;
+                break;
+            }
+            events.push(event);
+            next = Some(LocalArchiveCursor {
+                schema: "tradeassembly.local-archive-cursor.v1".to_string(),
+                stream: STREAM.to_string(),
+                sequence: record.sequence,
+                record_hash: format!("sha256:{hash}"),
+                scope: "authenticated_owner".to_string(),
+            });
+        }
+        let complete = !truncated && records.len() < 256;
+        let horizon = self.try_owner_cursor(owner)?;
+        Ok(JournalPage {
+            events,
+            next,
+            horizon,
+            complete,
+        })
     }
 
     fn try_events(&self) -> Result<Vec<JournalEvent>, String> {
@@ -301,6 +361,79 @@ mod tests {
             assert!(result.is_ok(), "journal append failed: {result:?}");
         }
         assert_eq!(journal.try_events().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bounded_owner_pages_are_contiguous_isolated_and_reject_oversized_rows() {
+        let dir = tempdir().unwrap();
+        let journal = LocalJournal::new(Arc::new(
+            crate::adapters::local::operations::LocalSqliteOperations::new(
+                dir.path().join("journal.sqlite").display().to_string(),
+                false,
+            ),
+        ));
+        let owner_a = crate::ports::ObjectOwner {
+            issuer: "issuer".into(),
+            subject: "a".into(),
+            tenant_ref: "tenant-a".into(),
+        };
+        let owner_b = crate::ports::ObjectOwner {
+            issuer: "issuer".into(),
+            subject: "b".into(),
+            tenant_ref: "tenant-b".into(),
+        };
+        for index in 0..120 {
+            let owner = if index % 3 == 0 { &owner_b } else { &owner_a };
+            journal
+                .record(event_with_owner(
+                    "actor",
+                    json!({"index": index}),
+                    Some(owner.clone()),
+                ))
+                .unwrap();
+        }
+        let mut after = 0;
+        let mut seen = Vec::new();
+        loop {
+            let page = journal.try_owner_page(&owner_a, after, 7, 4096).unwrap();
+            seen.extend(
+                page.events
+                    .iter()
+                    .map(|event| event.payload["index"].as_i64().unwrap()),
+            );
+            if page.complete {
+                break;
+            }
+            let cursor = page.next.expect("non-terminal page has a cursor");
+            assert!(cursor.sequence > after);
+            after = cursor.sequence;
+        }
+        assert_eq!(seen.len(), 80);
+        assert!(seen.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(seen.iter().all(|index| index % 3 != 0));
+        assert_eq!(
+            journal
+                .try_owner_page(&owner_b, 0, 100, 4096)
+                .unwrap()
+                .events
+                .len(),
+            40
+        );
+        let oversized = event_with_owner("actor", json!({"blob": "x".repeat(4097)}), Some(owner_a));
+        journal.record(oversized).unwrap();
+        let error = journal
+            .try_owner_page(
+                &crate::ports::ObjectOwner {
+                    issuer: "issuer".into(),
+                    subject: "a".into(),
+                    tenant_ref: "tenant-a".into(),
+                },
+                0,
+                100,
+                1024,
+            )
+            .unwrap_err();
+        assert_eq!(error, "journal_page_record_too_large");
     }
 
     #[test]

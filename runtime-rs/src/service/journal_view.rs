@@ -98,11 +98,23 @@ pub(super) fn export_page(service: &TradeAssemblyService, request: Value) -> Ser
     if after < 0 || !(1..=100).contains(&limit) || !(1024..=65536).contains(&max_bytes) {
         return ServiceResponse::error(400, "journal_page_bounds_invalid", false);
     }
-    let page = match service
-        .runtime()
-        .journal
-        .try_owner_page(&owner, after, limit, max_bytes)
+    let horizon = match request
+        .get("horizon")
+        .cloned()
+        .filter(|value| !value.is_null())
+        .map(serde_json::from_value)
+        .transpose()
     {
+        Ok(horizon) => horizon,
+        Err(_) => return ServiceResponse::error(400, "journal_page_horizon_invalid", false),
+    };
+    let page = match service.runtime().journal.try_owner_page(
+        &owner,
+        after,
+        limit,
+        max_bytes,
+        horizon.as_ref(),
+    ) {
         Ok(page) => page,
         Err(error) if error == "journal_page_record_too_large" => {
             return ServiceResponse::error(413, "journal_page_record_too_large", false)
@@ -110,14 +122,7 @@ pub(super) fn export_page(service: &TradeAssemblyService, request: Value) -> Ser
         Err(_) => return ServiceResponse::error(503, "journal_page_unavailable", true),
     };
     let events: Vec<Value> = page.events.into_iter().map(row).collect();
-    let encoded = match serde_json::to_vec(&events) {
-        Ok(bytes) => bytes,
-        Err(_) => return ServiceResponse::error(503, "journal_page_unavailable", true),
-    };
-    if encoded.len() > max_bytes {
-        return ServiceResponse::error(413, "journal_page_size_exceeded", false);
-    }
-    ServiceResponse::ok(json!({
+    let response = json!({
         "schema": "tradeassembly.local-journal-page.v1",
         "scope": "authenticated_owner",
         "afterSequence": after,
@@ -127,7 +132,15 @@ pub(super) fn export_page(service: &TradeAssemblyService, request: Value) -> Ser
         "next": page.next,
         "horizon": page.horizon,
         "complete": page.complete
-    }))
+    });
+    let response_bytes = match serde_json::to_vec(&response) {
+        Ok(bytes) => bytes,
+        Err(_) => return ServiceResponse::error(503, "journal_page_unavailable", true),
+    };
+    if response_bytes.len() > max_bytes {
+        return ServiceResponse::error(413, "journal_page_size_exceeded", false);
+    }
+    ServiceResponse::ok(response)
 }
 
 pub(super) fn cursor(service: &TradeAssemblyService) -> ServiceResponse {

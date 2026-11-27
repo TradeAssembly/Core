@@ -492,6 +492,10 @@ pub enum JournalCommand {
         limit: usize,
         #[arg(long, default_value_t = 65536)]
         max_bytes: usize,
+        #[arg(long)]
+        horizon_sequence: Option<i64>,
+        #[arg(long)]
+        horizon_record_hash: Option<String>,
     },
     /// Replay owner-scoped journal events and return deterministic counts.
     Replay,
@@ -2227,44 +2231,54 @@ fn execute_command_with_agent(
                     .body
             }
         },
-        Command::Journal { command } => {
-            match command {
-                JournalCommand::List => {
-                    service
-                        .handle_http_from_source("cli", "GET", "/journal/events", json!({}))
-                        .body
-                }
-                JournalCommand::Export => {
-                    service
-                        .handle_http_from_source("cli", "GET", "/journal/export", json!({}))
-                        .body
-                }
-                JournalCommand::ExportPage {
-                    after_sequence,
-                    limit,
-                    max_bytes,
-                } => service
-                    .handle_http_from_source(
-                        "cli",
-                        "GET",
-                        "/journal/export-page",
-                        json!({
-                            "afterSequence": after_sequence, "limit": limit, "maxBytes": max_bytes
-                        }),
-                    )
-                    .body,
-                JournalCommand::Replay => {
-                    service
-                        .handle_http_from_source("cli", "POST", "/journal/replay-report", json!({}))
-                        .body
-                }
-                JournalCommand::Cursor => {
-                    service
-                        .handle_http_from_source("cli", "GET", "/journal/cursor", json!({}))
-                        .body
-                }
+        Command::Journal { command } => match command {
+            JournalCommand::List => {
+                service
+                    .handle_http_from_source("cli", "GET", "/journal/events", json!({}))
+                    .body
             }
-        }
+            JournalCommand::Export => {
+                service
+                    .handle_http_from_source("cli", "GET", "/journal/export", json!({}))
+                    .body
+            }
+            JournalCommand::ExportPage {
+                after_sequence,
+                limit,
+                max_bytes,
+                horizon_sequence,
+                horizon_record_hash,
+            } => {
+                let mut request = json!({
+                    "afterSequence": after_sequence,
+                    "limit": limit,
+                    "maxBytes": max_bytes
+                });
+                if let (Some(sequence), Some(record_hash)) = (horizon_sequence, horizon_record_hash)
+                {
+                    request["horizon"] = json!({
+                        "schema": "tradeassembly.local-archive-cursor.v1",
+                        "stream": "local.journal",
+                        "sequence": sequence,
+                        "recordHash": record_hash,
+                        "scope": "authenticated_owner"
+                    });
+                }
+                service
+                    .handle_http_from_source("cli", "GET", "/journal/export-page", request)
+                    .body
+            }
+            JournalCommand::Replay => {
+                service
+                    .handle_http_from_source("cli", "POST", "/journal/replay-report", json!({}))
+                    .body
+            }
+            JournalCommand::Cursor => {
+                service
+                    .handle_http_from_source("cli", "GET", "/journal/cursor", json!({}))
+                    .body
+            }
+        },
         Command::Providers { command } => match command {
             ProviderCommand::List => {
                 service

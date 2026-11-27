@@ -48,6 +48,7 @@ pub trait JournalPort: VersionedPort {
         _after_sequence: i64,
         _limit: usize,
         _max_bytes: usize,
+        _horizon: Option<&LocalArchiveCursor>,
     ) -> Result<JournalPage, String> {
         Err("journal_page_unsupported".to_string())
     }

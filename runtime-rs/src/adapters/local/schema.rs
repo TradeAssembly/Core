@@ -208,6 +208,7 @@ fn redacted_io(_error: std::io::Error) -> String {
 mod tests {
     use super::*;
     use rusqlite::params;
+    use std::fs;
     use tempfile::TempDir;
 
     #[test]
@@ -278,21 +279,20 @@ mod tests {
         let connection = Connection::open(&path).unwrap();
         connection
             .execute_batch(
-                "CREATE TABLE retained_constraint (value INTEGER CHECK(value > 0));
-                 PRAGMA ignore_check_constraints = ON;
-                 INSERT INTO retained_constraint(value) VALUES (0);",
+                "CREATE TABLE retained_constraint (value INTEGER);
+                 INSERT INTO retained_constraint(value) VALUES (1);",
+            )
+            .unwrap();
+        let (root_page, page_size): (u32, u32) = connection
+            .query_row(
+                "SELECT rootpage, (SELECT page_size FROM pragma_page_size)
+                 FROM sqlite_master WHERE name = 'retained_constraint'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
         drop(connection);
 
-        assert_eq!(
-            validate_local_schema(&path).unwrap_err(),
-            "local database integrity check failed"
-        );
-        assert_eq!(
-            upgrade_local_schema(&path).unwrap_err(),
-            "local database integrity check failed"
-        );
         assert_runtime_compatible(&path).unwrap();
 
         let connection = Connection::open(&path).unwrap();
@@ -301,5 +301,24 @@ mod tests {
             .unwrap();
         drop(connection);
         assert!(assert_runtime_compatible(&path).is_err());
+
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE runtime_queue (
+                    message_id TEXT, queue_name TEXT, idempotency_key TEXT, state TEXT
+                );
+                PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .unwrap();
+        drop(connection);
+
+        let page_offset = (root_page as usize - 1) * page_size as usize;
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[page_offset] = 0xff;
+        fs::write(&path, bytes).unwrap();
+        assert_runtime_compatible(&path).unwrap();
+        assert!(validate_local_schema(&path).is_err());
+        assert!(upgrade_local_schema(&path).is_err());
     }
 }

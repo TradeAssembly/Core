@@ -280,8 +280,9 @@ fn typed_recompute_native(
         inner: runtime.finance_authority.clone(),
         revoked: revoked.clone(),
     });
+    let owner = s.invocation_owner().expect("native research owner");
     let native = crate::service::TradeAssemblyService::from_runtime(s.db(), runtime.clone())
-        .for_authenticated_invocation("fixture", "typed-research-owner", None, None);
+        .for_authenticated_invocation(&owner.issuer, &owner.subject, None, None);
     let manifest = s.runtime().backtests.get_manifest(id).unwrap().unwrap();
     let start = json!({"schemaVersion":"tradeassembly.typed_backtest_recompute_command.v1","kind":"start","scope":scope,"runId":id,"expectedManifestHash":manifest.manifest_hash,"expectedResultHash":original.result_hash,"idempotencyKey":"native-recompute-original"});
     let created = native.handle_http(
@@ -410,7 +411,7 @@ fn typed_recompute_native(
     assert_eq!(calls(), after_child);
     revoked.store(false, std::sync::atomic::Ordering::SeqCst);
     let restarted = crate::service::TradeAssemblyService::from_runtime(s.db(), runtime)
-        .for_authenticated_invocation("fixture", "typed-research-owner", None, None);
+        .for_authenticated_invocation(&owner.issuer, &owner.subject, None, None);
     let resume = command(&pending.body, "native-recompute-authorized-continuation");
     let resumed = restarted.handle_http("POST", &advance_path, json!({"request":resume}));
     assert_eq!(resumed.status, 202, "{}", resumed.body);
@@ -454,7 +455,7 @@ fn typed_recompute_native(
     assert_eq!(again_mcp["structuredContent"]["recomputationId"], recompute);
     assert_eq!(calls(), after_child);
     let foreign =
-        restarted.for_authenticated_invocation("fixture", "foreign-research-owner", None, None);
+        restarted.for_authenticated_invocation(&owner.issuer, "foreign-research-owner", None, None);
     assert_eq!(
         foreign.handle_http("GET", &inspect_path, json!({})).status,
         404

@@ -106,6 +106,8 @@ pub(super) struct Proof {
     pub(super) semantic_sha256: String,
     pub(super) evaluation_receipt_sha256: Vec<String>,
     pub(super) final_checkpoint_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) order_calculation_receipt_sha256: Option<Vec<String>>,
     pub(super) proof_sha256: String,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -136,6 +138,8 @@ struct State {
     phase: Phase,
     progress: typed_backtest::Progress,
     pending_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    calculation_steps: Option<u64>,
     proof: Option<Proof>,
     error: Option<Error>,
     state_sha256: String,
@@ -377,6 +381,9 @@ fn view(s: &TradeAssemblyService, state: &State) -> Result<Value, String> {
     v["framesProcessed"] =
         json!((state.progress.cursor_ms - b.event_start_ms) as u64 / b.interval_ms);
     v["framesRequired"] = json!((b.event_end_ms - b.event_start_ms) as u64 / b.interval_ms);
+    if let Some(count) = state.calculation_steps {
+        v["calculationSteps"] = json!(count);
+    }
     if let Some(proof) = &state.proof {
         v["proof"] = encode(proof)?;
     }
@@ -472,6 +479,7 @@ fn start(s: &TradeAssemblyService, c: &Command, sub: &Subject) -> Result<Service
             state_sha256: String::new(),
         },
         pending_key: None,
+        calculation_steps: None,
         proof: None,
         error: None,
         state_sha256: String::new(),
@@ -527,6 +535,173 @@ fn start(s: &TradeAssemblyService, c: &Command, sub: &Subject) -> Result<Service
     }
     Ok(ServiceResponse { status: 202, body })
 }
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the owner, work record and durable lease explicit at the scheduling boundary."
+)]
+fn advance_calculations(
+    s: &TradeAssemblyService,
+    c: &Command,
+    sub: &Subject,
+    id: &str,
+    expected_state: &str,
+    k: &str,
+    mut raw: Value,
+    mut state: State,
+    recorded: Option<Original>,
+    lease: &crate::ports::LeaseClaim,
+) -> Result<ServiceResponse, String> {
+    if let Some(record) = recorded {
+        if record.step.is_some() || state.pending_key.is_none() {
+            return Err("typed_recompute_calculation_command_changed".into());
+        }
+    } else {
+        if state.state_sha256 != expected_state {
+            return Err("typed_recompute_state_conflict".into());
+        }
+        state.pending_key.get_or_insert_with(|| k.into());
+        state.phase = Phase::Running;
+        state.error = None;
+        seal(&mut state)?;
+        let context = ctx(sub, k)?;
+        batch(
+            s,
+            vec![
+                StorageWrite::new(
+                    REQUESTS,
+                    k,
+                    encode(&Original {
+                        command: c.clone(),
+                        step: None,
+                    })?,
+                    context.clone(),
+                ),
+                StorageWrite::new(STATES, id, encode(&state)?, context),
+            ],
+            vec![
+                StorageExpectation::new(REQUESTS, k, None),
+                StorageExpectation::new(STATES, id, Some(raw)),
+            ],
+        )?;
+        raw = encode(&state)?;
+    }
+    let root_key = state
+        .pending_key
+        .clone()
+        .ok_or("typed_recompute_original_request_missing")?;
+    let version = backtest_lifecycle::exact_strategy_version(s, &sub.manifest)
+        .ok_or("backtest_strategy_version_required")?;
+    let snapshot = s
+        .runtime()
+        .dataset_snapshots
+        .get(&sub.manifest.content.configuration.dataset.dataset_id)?
+        .ok_or("backtest_dataset_unavailable")?;
+    let result = typed_backtest::advance_policy_recompute(
+        s,
+        &sub.manifest,
+        &version,
+        &snapshot,
+        &sub.expected,
+        &state.progress,
+        lease,
+        &root_key,
+    );
+    typed_backtest::owner(s, &sub.manifest)?;
+    s.require_background_worker_current()?;
+    if s.runtime().leases.current(&lease.resource)?.as_ref() != Some(lease)
+        || s.runtime().clock.trusted_now_ms()? >= lease.expires_at_ms
+    {
+        return Err("typed_recompute_lease_lost".into());
+    }
+    let status = match result {
+        Ok(Some(proof)) => {
+            state.proof = Some(proof);
+            state.phase = Phase::Completed;
+            state.error = None;
+            200
+        }
+        Ok(None) => {
+            state.phase = Phase::Running;
+            state.error = None;
+            state.calculation_steps = Some(
+                state
+                    .calculation_steps
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .filter(|n| *n <= 256)
+                    .ok_or("typed_recompute_calculation_bounds_invalid")?,
+            );
+            202
+        }
+        Err(code) => {
+            state.phase = Phase::Blocked;
+            state.error = Some(Error {
+                code: if code.len() <= 128
+                    && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    code
+                } else {
+                    "typed_recompute_calculation_refused".into()
+                },
+                retryable: true,
+            });
+            // Preserve the original inner command for an authorized retry.
+            seal(&mut state)?;
+            batch(
+                s,
+                vec![StorageWrite::new(STATES, id, encode(&state)?, ctx(sub, k)?)],
+                vec![StorageExpectation::new(STATES, id, Some(raw))],
+            )?;
+            return Err("typed_recompute_step_reconciliation_required".into());
+        }
+    };
+    typed_backtest::owner(s, &sub.manifest)?;
+    s.require_background_worker_current()?;
+    if s.runtime().leases.current(&lease.resource)?.as_ref() != Some(lease)
+        || s.runtime().clock.trusted_now_ms()? >= lease.expires_at_ms
+    {
+        return Err("typed_recompute_lease_lost".into());
+    }
+    state.pending_key = None;
+    seal(&mut state)?;
+    let body = view(s, &state)?;
+    let outcome = Outcome {
+        command_sha256: hash(c)?,
+        status,
+        body: body.clone(),
+    };
+    let context = ctx(sub, k)?;
+    let mut writes = vec![
+        StorageWrite::new(STATES, id, encode(&state)?, context.clone()),
+        StorageWrite::new(OUTCOMES, k, encode(&outcome)?, context.clone()),
+    ];
+    let mut expected = vec![
+        StorageExpectation::new(STATES, id, Some(raw)),
+        StorageExpectation::new(OUTCOMES, k, None),
+    ];
+    if root_key != k {
+        let root: Original = decode(
+            s.runtime()
+                .storage
+                .get_json(REQUESTS, &root_key)?
+                .ok_or("typed_recompute_original_request_missing")?,
+        )?;
+        writes.push(StorageWrite::new(
+            OUTCOMES,
+            &root_key,
+            encode(&Outcome {
+                command_sha256: hash(&root.command)?,
+                status,
+                body: body.clone(),
+            })?,
+            context,
+        ));
+        expected.push(StorageExpectation::new(OUTCOMES, &root_key, None));
+    }
+    batch(s, writes, expected).map_err(|_| "typed_recompute_state_seal_reconciliation_required")?;
+    Ok(ServiceResponse { status, body })
+}
+
 fn advance(
     s: &TradeAssemblyService,
     c: &Command,
@@ -592,6 +767,20 @@ fn advance(
             .typed_evaluation
             .as_ref()
             .unwrap();
+        if b.order_policy_model.is_some() && state.progress.cursor_ms == b.event_end_ms {
+            return advance_calculations(
+                s,
+                c,
+                sub,
+                recomputation_id,
+                expected_state_sha256,
+                &k,
+                raw,
+                state,
+                recorded,
+                &lease,
+            );
+        }
         let request = match recorded {
             Some(record) => {
                 if state.pending_key.is_none() {
@@ -704,7 +893,12 @@ fn advance(
         )?;
         state.pending_key = None;
         state.error = None;
-        let status = if state.progress.cursor_ms == b.event_end_ms {
+        let status = if state.progress.cursor_ms == b.event_end_ms && b.order_policy_model.is_some()
+        {
+            state.phase = Phase::Running;
+            state.calculation_steps = Some(0);
+            202
+        } else if state.progress.cursor_ms == b.event_end_ms {
             // Finalization is pure over original owned metadata and committed
             // receipts. A revoked source never causes new provider I/O here.
             let version = backtest_lifecycle::exact_strategy_version(s, &sub.manifest)

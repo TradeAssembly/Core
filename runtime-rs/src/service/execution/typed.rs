@@ -206,7 +206,33 @@ pub(super) fn save(s: &TradeAssemblyService, body: &Value) -> Value {
         {
             return Err("typed_execution_scope_or_mode_mismatch".into());
         }
-        let config = build(s, &c)?;
+        if body
+            .get("versionId")
+            .is_some_and(|version| version != &json!(c.scope.strategy_version_id))
+        {
+            return Err("typed_execution_reviewed_revision_changed".into());
+        }
+        let mut config = build(s, &c)?;
+        if body
+            .get("accountRef")
+            .is_some_and(|account| account != &config["accountRef"])
+        {
+            return Err("typed_execution_reviewed_account_changed".into());
+        }
+        super::bind_research_selection(s, body, &mut config)?;
+        let config = if config.get("researchSelection").is_some() {
+            // Binding is inherited before durable writes, as for every config.
+            s.bind_inherited_object(
+                "execution_config",
+                text(&config, "configId")?,
+                "strategy",
+                &c.scope.strategy_id,
+            )
+            .map_err(|_| "typed_execution_not_available")?;
+            super::persist_research_config(s, body, config)?
+        } else {
+            config
+        };
         let id = text(&config, "configId")?;
         s.bind_inherited_object("execution_config", id, "strategy", &c.scope.strategy_id)
             .map_err(|_| "typed_execution_not_available")?;
@@ -228,7 +254,8 @@ pub(in crate::service) fn current(
         .map_err(|_| "typed_execution_config_invalid")?;
     s.require_object("execution_config", text(config, "configId")?)
         .map_err(|_| "typed_execution_not_available")?;
-    let fresh = build(s, &c)?;
+    let mut fresh = build(s, &c)?;
+    super::bind_research_selection(s, config, &mut fresh)?;
     if fresh != *config {
         return Err("typed_execution_config_stale".into());
     }
@@ -297,6 +324,26 @@ pub(super) fn readiness(s: &TradeAssemblyService, config: &Value) -> Value {
             json!({"ready":false,"blockedReasons":[{"code":code}],"executionContractVersion":VERSION})
         }
     }
+}
+
+// Recovery may run with expired account observations, so it cannot call build()
+// (which requires fresh trading evidence). Preserve the saved configuration's
+// owner-bound identity while re-verifying any research provenance independently.
+pub(super) fn verify_saved_identity(
+    s: &TradeAssemblyService,
+    config: &Value,
+    unbound_id: &str,
+) -> Result<(), String> {
+    if config.get("researchSelection").is_some() {
+        let mut expected = config.clone();
+        super::bind_research_selection(s, config, &mut expected)?;
+        if expected != *config {
+            return Err("typed_execution_config_stale".into());
+        }
+    } else if text(config, "configId")? != unbound_id {
+        return Err("typed_execution_config_stale".into());
+    }
+    Ok(())
 }
 
 pub(super) fn config_id(

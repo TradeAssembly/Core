@@ -80,7 +80,17 @@ pub fn graphql_envelope(request: &Value) -> Result<ControlPlaneCommandEnvelope, 
     let command_name = graphql_command_name(&operation);
     let route_path = graphql_operation_route(&operation);
     let effective_payload = graphql_effective_payload(request, &operation);
-    let side_effect_class = if graphql_is_mutation(request) {
+    let side_effect_class = if matches!(
+        operation.as_str(),
+        "CreateInstrumentScreen"
+            | "PrepareSessionSchedule"
+            | "DenyEntitlementOverride"
+            | "RevokeEntitlementOverride"
+            | "ControlManagedPosition"
+            | "PreviewManagedPositionReassignment"
+            | "RevokeSightlineSelection"
+    ) || graphql_is_mutation(request)
+    {
         classify_side_effect("POST", route_path, &effective_payload)
     } else {
         "read".to_string()
@@ -356,11 +366,13 @@ fn command_payload_hash(command_name: &str, body: &Value) -> Result<String, Stri
 fn http_command_name(method: &str, path: &str) -> String {
     match (method, path) {
         ("GET", "/workspace/shell") => "workspace.shell.get".to_string(),
+        ("GET", "/workspace/operational") => "workspace.operational.get".to_string(),
         ("GET", "/workspace") => "workspace.get".to_string(),
         ("GET", "/strategies") => "strategy.list".to_string(),
         ("POST", "/strategies") | ("POST", "/product/strategies/create") => {
             "strategy.create".to_string()
         }
+        ("POST", "/product/strategies/preview-import") => "strategy.import.preview".to_string(),
         ("POST", "/strategies/draft") | ("POST", "/product/strategies/save-draft") => {
             "strategy.draft.save".to_string()
         }
@@ -388,6 +400,7 @@ fn http_command_name(method: &str, path: &str) -> String {
         ("POST", "/product/sightline/selections/share") => "sightline.selection.share".to_string(),
         ("POST", "/product/sightline/context/get") => "sightline.context.get".to_string(),
         ("POST", "/product/sightline/agents/connect") => "sightline.agent.connect".to_string(),
+        ("POST", "/product/sightline/selections/revoke") => "sightline.selection.revoke".into(),
         ("POST", "/product/sightline/presence/update") => "sightline.presence.update".to_string(),
         ("POST", "/product/sightline/navigation/request") => {
             "sightline.navigation.request".to_string()
@@ -411,6 +424,12 @@ fn http_command_name(method: &str, path: &str) -> String {
         ) => "strategy.position.inspect".into(),
         ("POST", "/product/strategies/positions/register") => "strategy.position.register".into(),
         ("POST", "/product/strategies/positions/advance") => "strategy.position.advance".into(),
+        ("POST", "/product/strategies/positions/control") => {
+            "execution.position_lifecycle.manage".into()
+        }
+        ("POST", "/product/strategies/positions/reassignment-preview") => {
+            "strategy.data_collection.create".into()
+        }
         ("POST", "/product/strategies/order-plans/prepare") => "strategy.order_plan.prepare".into(),
         ("POST", "/product/strategies/order-plans/reserve") => "strategy.order_plan.reserve".into(),
         ("POST", "/product/strategies/order-plans/release") => "strategy.order_plan.release".into(),
@@ -534,6 +553,12 @@ fn http_command_name(method: &str, path: &str) -> String {
         ("GET", path) if path.starts_with("/derivatives-analyses/") => {
             "research.derivatives.read".to_string()
         }
+        ("POST", "/backtest-batches") => "backtest.batch.create".to_string(),
+        ("POST", path) if path.starts_with("/backtest-batches/") && path.ends_with("/process") => {
+            "backtest.batch.process".to_string()
+        }
+        ("GET", "/backtest-batches") => "backtest.run.read".to_string(),
+        ("GET", path) if path.starts_with("/backtest-batches/") => "backtest.run.read".to_string(),
         ("POST", "/research-comparisons") => "research.comparison.run".to_string(),
         ("GET", "/research-comparisons") => "research.comparison.read".to_string(),
         ("GET", path) if path.starts_with("/research-comparisons/") => {
@@ -610,7 +635,9 @@ fn http_command_name(method: &str, path: &str) -> String {
         ("POST", "/product/strategies/ai-draft") => "strategy.draft.patch.propose".to_string(),
         ("PUT", "/providers/policy") => "provider.policy.update".to_string(),
         ("POST", "/entitlements/grant") => "entitlement.grant".to_string(),
-        ("POST", "/entitlements/deny") => "entitlement.deny".to_string(),
+        ("POST", "/entitlements/deny" | "/entitlements/overrides/deny") => {
+            "entitlement.deny".to_string()
+        }
         ("DELETE", path) if path.starts_with("/entitlements/") => "entitlement.revoke".to_string(),
         ("POST", "/plugins/manifests") => "plugin.manifest.install".to_string(),
         ("POST", "/plugins/packages") => "plugin.package.install".to_string(),
@@ -845,6 +872,11 @@ fn mcp_command_name(name: &str) -> String {
         "tradeassembly.backtest.recompute.start" | "tradeassembly.backtest.recompute.advance" => {
             return "backtest.run.execute".to_string()
         }
+        "tradeassembly.backtest.batch.create" => return "backtest.batch.create".to_string(),
+        "tradeassembly.backtest.batch.process" => return "backtest.batch.process".to_string(),
+        "tradeassembly.backtest.batch.get" | "tradeassembly.backtest.batch.list" => {
+            return "backtest.run.read".to_string()
+        }
         "tradeassembly.backtest.run" => {
             return "backtest.run.execute".to_string();
         }
@@ -1037,6 +1069,13 @@ fn mcp_route_path(name: &str, command_name: &str) -> String {
         "tradeassembly.backtest.recompute.inspect" => {
             "/backtests/{run_id}/recomputations/{recomputation_id}".to_string()
         }
+        "tradeassembly.backtest.batch.create" | "tradeassembly.backtest.batch.list" => {
+            "/backtest-batches".to_string()
+        }
+        "tradeassembly.backtest.batch.get" => "/backtest-batches/{batch_id}".to_string(),
+        "tradeassembly.backtest.batch.process" => {
+            "/backtest-batches/{batch_id}/process".to_string()
+        }
         "tradeassembly.backtest.run" => "/product/strategies/backtests/run".to_string(),
         "tradeassembly.backtest.get" => "/backtests/{run_id}".to_string(),
         "tradeassembly.backtest.list" => "/backtests".to_string(),
@@ -1080,7 +1119,15 @@ fn mcp_route_path(name: &str, command_name: &str) -> String {
 
 fn graphql_command_name(operation: &str) -> String {
     match operation {
+        "CreateBacktestBatch" => "backtest.batch.create".to_string(),
+        "ProcessBacktestBatch" => "backtest.batch.process".to_string(),
+        "BacktestBatch" | "BacktestBatches" => "backtest.run.read".to_string(),
         "CreateStrategy" => "strategy.create".to_string(),
+        "PreviewStrategyImport" => "strategy.import.preview".to_string(),
+        "CreateInstrumentScreen" => "strategy.instrument_screen.create".to_string(),
+        "InstrumentScreen" => "strategy.instrument_screen.get".to_string(),
+        "PrepareSessionSchedule" => "strategy.session_schedule.prepare".to_string(),
+        "SessionSchedule" => "strategy.session_schedule.get".to_string(),
         "CreateStrategyAiDraft" => "strategy.draft.patch.propose".to_string(),
         "SaveBuilderDraft" => "strategy.draft.save".to_string(),
         "SelectStrategySemanticNode" => "strategy.semantic.select".to_string(),
@@ -1097,6 +1144,7 @@ fn graphql_command_name(operation: &str) -> String {
         "ShareSightlineSelection" => "sightline.selection.share".to_string(),
         "SightlineGetContext" => "sightline.context.get".to_string(),
         "ConnectSightlineAgent" => "sightline.agent.connect".to_string(),
+        "RevokeSightlineSelection" => "sightline.selection.revoke".into(),
         "SightlineUpdatePresence" => "sightline.presence.update".to_string(),
         "SightlineCreateProposal" => "sightline.proposal.create".to_string(),
         "SightlineRequestApproval" => "sightline.approval.request".to_string(),
@@ -1116,6 +1164,8 @@ fn graphql_command_name(operation: &str) -> String {
         "ActivationReadiness" => "execution.activation.preflight".to_string(),
         "ActivateExecution" => "execution.activate".to_string(),
         "ControlStrategyExecution" => "execution.control".to_string(),
+        "ControlManagedPosition" => "execution.position_lifecycle.manage".into(),
+        "PreviewManagedPositionReassignment" => "strategy.data_collection.create".into(),
         "DeactivateStrategyExecution" => "execution.deactivate".to_string(),
         "ReconcileOrders" => "orders.reconcile".to_string(),
         "StoreCredentials" => "credential.store".to_string(),
@@ -1134,6 +1184,7 @@ fn graphql_command_name(operation: &str) -> String {
         "DisconnectPluginOAuth" => "credential.revoke".to_string(),
         "RevokePluginCredentials" => "credential.revoke".to_string(),
         "RefreshPluginHealth" => "plugin.instance.health.refresh".to_string(),
+        "DenyEntitlementOverride" => "entitlement.deny".to_string(),
         "RevokeEntitlementOverride" => "entitlement.revoke".to_string(),
         "RunBacktest" => "backtest.run.execute".to_string(),
         "CancelBacktest" | "RetryBacktest" | "ProcessBacktest" => {
@@ -1208,7 +1259,16 @@ fn graphql_command_name(operation: &str) -> String {
 
 fn graphql_operation_route(operation: &str) -> &str {
     match operation {
+        "ControlManagedPosition" => "/product/strategies/positions/control",
+        "PreviewManagedPositionReassignment" => {
+            "/product/strategies/positions/reassignment-preview"
+        }
         "CreateStrategy" => "/product/strategies/create",
+        "PreviewStrategyImport" => "/product/strategies/preview-import",
+        "CreateInstrumentScreen" => crate::service::instrument_screens::CREATE_PATH,
+        "InstrumentScreen" => crate::service::instrument_screens::GET_PATH,
+        "PrepareSessionSchedule" => crate::service::session_schedules::PREPARE_PATH,
+        "SessionSchedule" => crate::service::session_schedules::GET_PATH,
         "CreateStrategyAiDraft" => "/product/strategies/ai-draft",
         "SaveBuilderDraft" => "/product/strategies/save-draft",
         "SelectStrategySemanticNode" => "/product/strategies/semantic-selection",
@@ -1244,6 +1304,7 @@ fn graphql_operation_route(operation: &str) -> &str {
         "DisconnectPluginOAuth" => "/plugins/oauth/disconnect",
         "RevokePluginCredentials" => "/plugins/instances/{instance_ref}/credentials",
         "RefreshPluginHealth" => "/plugins/instances/{instance_ref}/health:refresh",
+        "DenyEntitlementOverride" => "/entitlements/overrides/deny",
         "RevokeEntitlementOverride" => "/entitlements/{grant_id}",
         "SightlineSessionState" => "/product/sightline/session-state",
         "PublishSightlineStrategyEditorSurface" => "/product/sightline/strategy-editor/publish",
@@ -1252,6 +1313,7 @@ fn graphql_operation_route(operation: &str) -> &str {
         "ShareSightlineSelection" => "/product/sightline/selections/share",
         "SightlineGetContext" => "/product/sightline/context/get",
         "ConnectSightlineAgent" => "/product/sightline/agents/connect",
+        "RevokeSightlineSelection" => "/product/sightline/selections/revoke",
         "SightlineUpdatePresence" => "/product/sightline/presence/update",
         "SightlineCreateProposal" => "/product/sightline/proposals/create",
         "SightlineRequestApproval" => "/product/sightline/approvals/request",
@@ -1259,6 +1321,9 @@ fn graphql_operation_route(operation: &str) -> &str {
         "SightlineFocusNode" => "/product/sightline/nodes/focus",
         "SightlineHighlightNode" => "/product/sightline/nodes/highlight",
         "SightlineEvents" => "/product/sightline/events",
+        "CreateBacktestBatch" | "BacktestBatches" => "/backtest-batches",
+        "BacktestBatch" => "/backtest-batches/{batch_id}",
+        "ProcessBacktestBatch" => "/backtest-batches/{batch_id}/process",
         "RunBacktest" => "/product/strategies/backtests/run",
         "BacktestRuns" => "/backtests",
         "BacktestRun" => "/backtests/{run_id}",
@@ -1393,6 +1458,15 @@ fn mcp_is_read(name: &str) -> bool {
 fn classify_side_effect(method: &str, path: &str, body: &Value) -> String {
     if is_read_http_route(method, path) {
         return "read".to_string();
+    }
+    if path.starts_with("/entitlements/") {
+        return "admin".to_string();
+    }
+    if path == "/product/strategies/positions/control" {
+        return "write".to_string();
+    }
+    if path == "/product/strategies/positions/reassignment-preview" {
+        return "research".to_string();
     }
     if path == "/product/strategies/positions/inspect"
         || path == "/product/strategies/provider-positions/inspect"
@@ -1546,7 +1620,9 @@ fn is_read_http_route(method: &str, path: &str) -> bool {
             | "/orders/status-stream/watch"
             | "/plugins/capabilities/resolve"
             | "/product/share-snapshots/view"
+            | "/product/share-snapshots/export"
             | "/product/strategies/validate-draft"
+            | "/product/strategies/preview-import"
             | "/product/strategies/validate-expression"
             | "/providers/broker-conformance"
             | "/strategy/contracts/capability:resolve"
@@ -1561,6 +1637,7 @@ fn is_read_http_route(method: &str, path: &str) -> bool {
             | "/product/strategies/version-history"
             | "/product/strategies/builder-state"
             | "/product/strategies/research-workspace"
+            | "/product/strategies/research/promote-to-paper"
             | "/product/strategies/execution-workspace"
             | "/product/strategy-execution-configs/activation-readiness"
             | "/product/run-center"
@@ -1581,6 +1658,63 @@ fn command_group(command_name: &str) -> &str {
 }
 
 fn target_object(path: &str, body: &Value) -> Option<String> {
+    if path == "/product/sightline/selections/revoke" {
+        return nested_value(body, "selectionId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    }
+    if matches!(
+        path,
+        "/product/strategies/positions/control"
+            | "/product/strategies/positions/reassignment-preview"
+    ) {
+        return nested_value(body, "control")?
+            .get("positionId")?
+            .as_str()
+            .map(str::to_string);
+    }
+    if path == "/entitlements/overrides/deny" {
+        return nested_value(body, "pluginInstanceRef")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+    }
+    if let Some(grant_id) = path.strip_prefix("/entitlements/") {
+        return match grant_id {
+            "{grant_id}" => nested_value(body, "grantId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
+            "deny" | "grant" => None,
+            value => Some(value.to_string()),
+        };
+    }
+    if path == crate::service::session_schedules::PREPARE_PATH {
+        return nested_value(body, "schedule")
+            .and_then(|schedule| schedule.pointer("/scope/strategyId"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+    }
+    if path == crate::service::session_schedules::GET_PATH {
+        return nested_value(body, "occurrenceId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+    }
+    if path == crate::service::instrument_screens::CREATE_PATH {
+        return nested_value(body, "screen")
+            .and_then(|screen| screen.pointer("/scope/strategyId"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+    }
+    if path == crate::service::instrument_screens::GET_PATH {
+        return nested_value(body, "selectionId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+    }
     if path == "/dataset-projections" {
         return body
             .pointer("/projection/scope/strategyId")
@@ -1745,7 +1879,10 @@ fn idempotency_key_from_body(
 fn implicit_rerunnable_command(command_name: &str) -> bool {
     matches!(
         command_name,
-        "credential.test" | "orders.reconcile" | "plugin.instance.health.refresh"
+        "credential.test"
+            | "orders.reconcile"
+            | "plugin.instance.health.refresh"
+            | "backtest.batch.process"
     )
 }
 
@@ -1968,6 +2105,61 @@ mod tests {
     }
 
     #[test]
+    fn paper_selection_revalidates_instead_of_replaying_legacy_mutation_response() {
+        let directory = tempdir().expect("temporary storage");
+        let database = directory.path().join("tradeassembly.db");
+        let storage = LocalSqliteStorage::new(database.to_string_lossy());
+        let authority = TestFinanceAuthority;
+        let body = json!({"strategyId":"strategy", "comparisonId":"comparison",
+            "sourceRunId":"run", "manifestHash":"sha256:manifest"});
+        let current = http_envelope(
+            "http",
+            "POST",
+            "/product/strategies/research/promote-to-paper",
+            &body,
+        )
+        .unwrap();
+        // Retained installations have a completed command from when this
+        // read-only resolver was incorrectly classified as a mutation.
+        let mut legacy = current.clone();
+        legacy.side_effect_class = "research".into();
+        prepare_command(&storage, &authority, legacy.clone()).unwrap();
+        complete_command_with_body(
+            &storage,
+            &authority,
+            &legacy,
+            200,
+            Some(json!({"body":{"status":"prepared","researchSelection":{
+                "strategyVersionId":"version", "strategySpecVersion":"3.0"}}})),
+        )
+        .unwrap();
+        let reread = prepare_command(&storage, &authority, current.clone()).unwrap();
+        assert_eq!(current.side_effect_class, "read");
+        assert!(!reread.duplicate);
+        assert!(reread.response_body.is_none());
+        assert!(reread.response_status.is_none());
+        let graphql = graphql_envelope(&json!({
+            "operationName":"PromoteStrategyResearchToPaper",
+            "query":"mutation PromoteStrategyResearchToPaper { promoteStrategyResearchToPaper }",
+            "variables":body,
+        }))
+        .unwrap();
+        assert_eq!(graphql.side_effect_class, "read");
+        // Configuration and activation remain mutations with retry protection.
+        for path in [
+            "/product/strategy-execution-configs/save",
+            "/execution/activate",
+        ] {
+            assert_ne!(
+                http_envelope("http", "POST", path, &json!({}))
+                    .unwrap()
+                    .side_effect_class,
+                "read"
+            );
+        }
+    }
+
+    #[test]
     fn plugin_package_replay_uses_immutable_identity_across_acquisition_changes() {
         let directory = tempdir().expect("temporary storage");
         let database = directory.path().join("tradeassembly.db");
@@ -2015,6 +2207,126 @@ mod tests {
         assert!(!serde_json::to_string(&envelope)
             .unwrap()
             .contains("SHOULD_NOT_LEAK"));
+    }
+
+    #[test]
+    fn instrument_screen_graphql_preserves_command_class_and_target() {
+        let create = graphql_envelope(&json!({
+            "operationName": "CreateInstrumentScreen",
+            "query": "mutation CreateInstrumentScreen { createInstrumentScreen }",
+            "variables": {
+                "screen": {"scope": {"strategyId": "strategy-screen"}},
+                "idempotencyKey": "screen-selection",
+            },
+        }))
+        .expect("screen create envelope");
+        assert_eq!(create.command_name, "strategy.instrument_screen.create");
+        assert_eq!(create.side_effect_class, "research");
+        assert_eq!(create.target_object.as_deref(), Some("strategy-screen"));
+
+        let read = graphql_envelope(&json!({
+            "operationName": "InstrumentScreen",
+            "query": "query InstrumentScreen { instrumentScreen }",
+            "variables": {"selectionId": "selection-screen"},
+        }))
+        .expect("screen read envelope");
+        assert_eq!(read.command_name, "strategy.instrument_screen.get");
+        assert_eq!(read.side_effect_class, "read");
+        assert_eq!(read.target_object.as_deref(), Some("selection-screen"));
+    }
+
+    #[test]
+    fn scoped_entitlement_commands_remain_admin_and_keep_the_target() {
+        for (operation, target, variables, command) in [
+            (
+                "DenyEntitlementOverride",
+                "local-data",
+                json!({"pluginInstanceRef": "local-data", "capability": "marketdata.bars"}),
+                "entitlement.deny",
+            ),
+            (
+                "RevokeEntitlementOverride",
+                "grant:owned-deny",
+                json!({"grantId": "grant:owned-deny"}),
+                "entitlement.revoke",
+            ),
+        ] {
+            let request = json!({
+                "operationName": operation,
+                "query": format!("query {operation} {{ __typename }}"),
+                "variables": variables,
+            });
+            let envelope = graphql_envelope(&request).unwrap();
+            assert_eq!(envelope.command_name, command);
+            assert_eq!(envelope.side_effect_class, "admin");
+            assert_eq!(envelope.target_object.as_deref(), Some(target));
+        }
+    }
+
+    #[test]
+    fn session_schedule_graphql_preserves_command_class_and_target() {
+        let prepare = graphql_envelope(&json!({
+            "operationName": "PrepareSessionSchedule",
+            "query": "mutation PrepareSessionSchedule { prepareSessionSchedule }",
+            "variables": {
+                "schedule": {"scope": {"strategyId": "strategy-schedule"}},
+                "idempotencyKey": "session-receipt",
+            },
+        }))
+        .expect("schedule prepare envelope");
+        assert_eq!(prepare.command_name, "strategy.session_schedule.prepare");
+        assert_eq!(prepare.side_effect_class, "research");
+        assert_eq!(prepare.target_object.as_deref(), Some("strategy-schedule"));
+
+        let read = graphql_envelope(&json!({
+            "operationName": "SessionSchedule",
+            "query": "query SessionSchedule { sessionSchedule }",
+            "variables": {"occurrenceId": "occurrence-calendar"},
+        }))
+        .expect("schedule read envelope");
+        assert_eq!(read.command_name, "strategy.session_schedule.get");
+        assert_eq!(read.side_effect_class, "read");
+        assert_eq!(read.target_object.as_deref(), Some("occurrence-calendar"));
+    }
+
+    #[test]
+    fn strategy_import_review_only_audits_the_source_binding() {
+        let payload = json!({"strategyImportSource": "private uploaded strategy"});
+        let preview = http_envelope(
+            "http",
+            "POST",
+            "/product/strategies/preview-import",
+            &payload,
+        )
+        .expect("preview envelope");
+        assert_eq!(preview.command_name, "strategy.import.preview");
+        assert_eq!(preview.side_effect_class, "read");
+        assert_eq!(
+            preview.payload_preview["strategyImportSource"],
+            "[REDACTED]"
+        );
+        let graphql = graphql_envelope(&json!({
+            "operationName": "PreviewStrategyImport",
+            "query": "query PreviewStrategyImport { previewStrategyImport }",
+            "variables": payload,
+        }))
+        .expect("GraphQL preview envelope");
+        assert_eq!(graphql.command_name, preview.command_name);
+        assert_eq!(graphql.side_effect_class, "read");
+        assert!(!graphql
+            .payload_preview
+            .to_string()
+            .contains("private uploaded strategy"));
+        let replacement = http_envelope(
+            "http",
+            "POST",
+            "/product/strategies/preview-import",
+            &json!({
+                "strategyImportSource": "a different upload"
+            }),
+        )
+        .expect("replacement envelope");
+        assert_ne!(preview.payload_hash, replacement.payload_hash);
     }
 
     #[test]

@@ -44,9 +44,28 @@ fn set(s: &TradeAssemblyService, id: &str, enabled: bool) -> Result<(), String> 
         return Err("session_dispatch_source_changed".into());
     }
     let old = s.runtime().storage.get_json(INTENTS, id)?;
+    let mut expectations = vec![StorageExpectation::new(INTENTS, id, old.clone())];
+    if enabled {
+        if let Some(activation_id) = &j.request.execution_activation_id {
+            // Serialize a start with activation Stop. No retained intent may be
+            // enabled after a stopped run has been acknowledged, even if the
+            // worker's earlier admission check raced that control operation.
+            let run_id = format!("run_{activation_id}");
+            for (namespace, key) in [
+                ("execution_runs", run_id.as_str()),
+                ("execution_activations", activation_id.as_str()),
+            ] {
+                let state = s.runtime().storage.get_json(namespace, key)?;
+                if state.as_ref().is_none_or(|v| v["state"] != "active") {
+                    return Err("session_dispatch_activation_not_active".into());
+                }
+                expectations.push(StorageExpectation::new(namespace, key, state));
+            }
+        }
+    }
     if old.is_some() {
         let i = intent(s, id)?.ok_or("session_dispatch_worker_intent_invalid")?;
-        if i.enabled == enabled {
+        if i.enabled == enabled && !enabled {
             return Ok(());
         }
     }
@@ -62,7 +81,7 @@ fn set(s: &TradeAssemblyService, id: &str, enabled: bool) -> Result<(), String> 
     let key = format!("worker-intent:{}", hash(&(&old, &i))?);
     if s.runtime().storage.put_json_batch(
         &[StorageWrite::new(INTENTS, id, value(&i)?, context(&key)?)],
-        &[StorageExpectation::new(INTENTS, id, old)],
+        &expectations,
     )? != ComparePutOutcome::Updated
     {
         return Err("session_dispatch_worker_intent_conflict".into());
@@ -104,6 +123,7 @@ struct Slot {
     running: bool,
     iterations: u64,
     last_error: Option<String>,
+    last_observed_at_ms: Option<i64>,
 }
 fn registry() -> &'static Mutex<BTreeMap<String, Slot>> {
     static SLOTS: OnceLock<Mutex<BTreeMap<String, Slot>>> = OnceLock::new();
@@ -133,7 +153,9 @@ pub(super) fn status(s: &TradeAssemblyService, id: &str) -> Value {
     };
     let slots = registry().lock().unwrap_or_else(|p| p.into_inner());
     let mut result = match slots.get(&key) {
-        Some(v) => json!({"running":v.running,"iterations":v.iterations,"lastError":v.last_error}),
+        Some(v) => {
+            json!({"running":v.running,"iterations":v.iterations,"lastError":v.last_error,"lastObservedAtMs":v.last_observed_at_ms})
+        }
         None => json!({"running":false,"iterations":0,"lastError":null}),
     };
     drop(slots);
@@ -271,6 +293,7 @@ fn spawn(service: TradeAssemblyService, id: String) -> Result<(), String> {
                 running: true,
                 iterations: 0,
                 last_error: None,
+                last_observed_at_ms: None,
             },
         );
         wake
@@ -416,6 +439,14 @@ fn run_loop(s: &TradeAssemblyService, id: &str, k: &str, wake: &Wake) -> Result<
         if j.paused {
             return Ok(());
         }
+        let checked_at_ms = s.runtime().clock.trusted_now_ms()?;
+        if let Some(slot) = registry()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(k)
+        {
+            slot.last_observed_at_ms = Some(checked_at_ms);
+        }
         let health = automatic_health::advance_worker_job(s, &j)?;
         if !health.ready {
             let now = s.runtime().clock.trusted_now_ms()?;
@@ -462,6 +493,7 @@ fn run_loop(s: &TradeAssemblyService, id: &str, k: &str, wake: &Wake) -> Result<
             .get_mut(k)
         {
             v.iterations = iteration;
+            v.last_observed_at_ms = Some(s.runtime().clock.now_ms());
         }
         if response.status >= 400 || response.body["ok"] == false {
             return Err(super::super::service_error_code(&response.body)
@@ -554,6 +586,7 @@ fn record_resume_failure(s: &TradeAssemblyService, id: &str, error: String) -> R
                 running: false,
                 iterations: 0,
                 last_error: Some(error),
+                last_observed_at_ms: None,
             },
         );
     }

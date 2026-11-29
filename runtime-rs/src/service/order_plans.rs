@@ -902,19 +902,46 @@ fn calculation(
     ),
     String,
 > {
+    calculation_binding(
+        s,
+        &c.scope,
+        &c.capability_graph_revision,
+        &c.mode,
+        p,
+        &f.metadata,
+    )
+}
+
+/// Shared pure-calculator admission. Callers retain their own authority, data
+/// provenance and before/after binding checks; backtest applicability is explicit.
+pub(super) fn calculation_binding(
+    s: &TradeAssemblyService,
+    scope: &data_plans::PlanScope,
+    graph_revision: &str,
+    mode: &str,
+    p: &Policy,
+    metadata: &InstrumentMetadata,
+) -> Result<
+    (
+        CapabilityGraphResolution,
+        CapabilitySelection,
+        data_binding::PinnedOperation,
+    ),
+    String,
+> {
     let epoch = chrono::DateTime::from_timestamp_millis(s.runtime().clock.now_ms())
         .ok_or("order_plan_clock_invalid")?
         .to_rfc3339();
     let revision = capability_graph::revision_for_context(
         s,
-        &c.capability_graph_revision,
-        &c.scope.strategy_id,
-        &c.scope.strategy_version_id,
-        &c.mode,
+        graph_revision,
+        &scope.strategy_id,
+        &scope.strategy_version_id,
+        mode,
         &epoch,
     )
     .map_err(|_| "order_plan_graph_stale")?;
-    if revision["strategySpecHash"] != c.scope.strategy_spec_hash {
+    if revision["strategySpecHash"] != scope.strategy_spec_hash {
         return Err("order_plan_graph_mismatch".into());
     }
     let graph: CapabilityGraphResolution = serde_json::from_value(revision["graph"].clone())
@@ -950,21 +977,30 @@ fn calculation(
         || contract.semantics_version != p.semantics_version
         || !selected.operation.traits.deterministic
         || !selected.operation.traits.replayable
-        || !selected.operation.traits.modes.contains(&c.mode)
-        || !contract.applicability.modes.contains(&c.mode)
+        || !selected
+            .operation
+            .traits
+            .modes
+            .iter()
+            .any(|value| value == mode)
+        || !contract
+            .applicability
+            .modes
+            .iter()
+            .any(|value| value == mode)
         || !contract
             .applicability
             .asset_classes
-            .contains(&f.metadata.asset_class)
+            .contains(&metadata.asset_class)
         || !contract
             .applicability
             .instrument_families
-            .contains(&f.metadata.instrument_family)
+            .contains(&metadata.instrument_family)
         || !selected
             .operation
             .traits
             .instrument_families
-            .contains(&f.metadata.instrument_family)
+            .contains(&metadata.instrument_family)
         || contract.warmup.minimum_observations != 1
         || contract.warmup.observations_parameter.is_some()
         || contract.warmup.additional_observations != 0
@@ -1094,6 +1130,36 @@ fn risk(
     order: &BrokerOrderV2,
     available: Decimal,
 ) -> Result<Decimal, String> {
+    validate_proposal_risk(
+        p,
+        &ProposalRiskInputs {
+            account: &f.account,
+            metadata: &f.metadata,
+            quote: &f.quote,
+            unreserved_cash: f.available,
+            gross_floor: f.gross_floor,
+        },
+        order,
+        available,
+    )
+}
+
+/// Pure risk inputs. Research must supply explicitly modeled facts; this type
+/// confers neither broker authority nor a cash reservation.
+pub(super) struct ProposalRiskInputs<'a> {
+    pub account: &'a AccountSnapshot,
+    pub metadata: &'a InstrumentMetadata,
+    pub quote: &'a Quote,
+    pub unreserved_cash: Decimal,
+    pub gross_floor: Decimal,
+}
+
+pub(super) fn validate_proposal_risk(
+    p: &Policy,
+    f: &ProposalRiskInputs<'_>,
+    order: &BrokerOrderV2,
+    available: Decimal,
+) -> Result<Decimal, String> {
     order.validate()?;
     if order.position_action != p.position_action
         || order.time_in_force != p.time_in_force
@@ -1136,7 +1202,7 @@ fn risk(
         .checked_add(p.fee_cash_cap)?;
     within(cash_required, p.max_purchase_cash)?;
     within(cash_required, available)?;
-    let already_reserved = f.available.checked_subtract(available)?;
+    let already_reserved = f.unreserved_cash.checked_subtract(available)?;
     let provider_gross = *f.account.gross_exposure.required()?;
     let mut gross = if provider_gross.compare(f.gross_floor)?.is_lt() {
         f.gross_floor
@@ -1172,6 +1238,34 @@ fn risk(
     )?;
     Ok(cash_required)
 }
+/// Invoke an already admitted pure calculation, preserving its complete response
+/// for provenance. This does not validate source bindings or reserve cash.
+pub(super) fn invoke_calculation(
+    s: &TradeAssemblyService,
+    request: &PluginOperationRequest,
+    ctx: &SideEffectContext,
+) -> Result<(PluginOperationResponse, calc::CalculationOutput), String> {
+    let correlation = &request.correlation_id;
+    let mut call = ctx.clone();
+    call.idempotency_key = IdempotencyKey::new(format!("order-plan-calculation:{correlation}"))?;
+    let response = measured("prepare.calculation", || {
+        s.runtime().plugin_operations.invoke(request, &call)
+    })?;
+    if response.correlation_id != *correlation
+        || response.schema_ref != calc::OUTPUT_SCHEMA
+        || response.reconciliation_required
+        || response.freshness_state != "fresh"
+        || !jsonschema::validator_for(&calc::output_schema())
+            .map_err(|_| "order_plan_schema_invalid")?
+            .is_valid(&response.payload)
+    {
+        return Err("order_plan_calculation_response_invalid".into());
+    }
+    let proposal: calc::CalculationOutput = serde_json::from_value(response.payload.clone())
+        .map_err(|_| "order_plan_calculation_response_invalid")?;
+    Ok((response, proposal))
+}
+
 pub fn prepare(
     s: &TradeAssemblyService,
     c: PrepareCommand,
@@ -1277,23 +1371,7 @@ pub fn prepare(
         input: value(&input)?,
         evidence_refs: f.receipts.values().cloned().collect(),
     };
-    let mut call = ctx.clone();
-    call.idempotency_key = IdempotencyKey::new(format!("order-plan-calculation:{correlation}"))?;
-    let response = measured("prepare.calculation", || {
-        s.runtime().plugin_operations.invoke(&request, &call)
-    })?;
-    if response.correlation_id != correlation
-        || response.schema_ref != calc::OUTPUT_SCHEMA
-        || response.reconciliation_required
-        || response.freshness_state != "fresh"
-        || !jsonschema::validator_for(&calc::output_schema())
-            .map_err(|_| "order_plan_schema_invalid")?
-            .is_valid(&response.payload)
-    {
-        return Err("order_plan_calculation_response_invalid".into());
-    }
-    let proposal: calc::CalculationOutput = serde_json::from_value(response.payload.clone())
-        .map_err(|_| "order_plan_calculation_response_invalid")?;
+    let (response, proposal) = invoke_calculation(s, &request, ctx)?;
     let order = BrokerOrderV2 {
         schema_version: OrderVersion::V2,
         instrument: InstrumentIdentity {

@@ -251,7 +251,7 @@ fn loads_agent_state_only_from_named_verified_provenance() {
         capability_resolver: Arc::clone(&service.runtime().capability_resolver),
         clock: Arc::clone(&service.runtime().clock),
         leases: Arc::clone(&service.runtime().leases),
-        owner: owner.clone(),
+        owner: owner.clone().into(),
     };
     let adapter = ContextCapturingAdapter {
         runtime: service.clone(),

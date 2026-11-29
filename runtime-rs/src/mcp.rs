@@ -337,7 +337,11 @@ pub fn call_tool(name: &str, arguments: Value) -> Value {
             "compatible": false,
             "blockers": [{"code": "service_required", "message": "Use TradeAssemblyService-backed MCP execution for plugin provider pack compatibility."}]
         }),
-        "tradeassembly.backtest.run"
+        "tradeassembly.backtest.batch.create"
+        | "tradeassembly.backtest.batch.list"
+        | "tradeassembly.backtest.batch.get"
+        | "tradeassembly.backtest.batch.process"
+        | "tradeassembly.backtest.run"
         | "tradeassembly.backtest.get"
         | "tradeassembly.backtest.report"
         | "tradeassembly.backtest.export"
@@ -996,10 +1000,10 @@ fn tool_specs() -> Vec<ToolSpec> {
         tool("tradeassembly.auth.status", "OIDC Session Status", "Inspect the redacted OIDC session status for this MCP process.", json!({"type": "object", "properties": {}, "additionalProperties": false}), true),
         tool("tradeassembly.setup.status", "TradeAssembly Setup Status", "Summarize local setup, MCP transport, Studio URL, and credential posture. Use surface=agent for agent-only acceptance; omitted surface retains Studio checks.", object_schema([("db", db_property()), ("studio_base_url", studio_property()), ("surface", enum_string_schema("Requested setup surface; defaults to studio.", &["agent", "studio"]))], []), true),
         tool("tradeassembly.account.status", "Account Status", "Read local account, install, entitlement, telemetry, and credential-custody posture without hosted services.", object_schema([("profile", string_schema("Config profile.", Some("local"))), ("studio_base_url", studio_property())], []), true),
-        tool("tradeassembly.account.login", "Sign In", "Open browser sign-in without an existing session. Returns promptly; use account.login.status to check completion. Never accepts passwords or tokens.", object_schema([], []), false),
+        tool("tradeassembly.account.login", "Sign In", "Start sign-in without an existing session. Set no_browser=true to open the browserUrl returned by account.login.status in a browser of your choice. Keep this MCP connection alive until completion. Never accepts passwords or tokens.", object_schema([("no_browser", json!({"type":"boolean","description":"Return the authorization URL without launching the system browser.","default":false}))], []), false),
         tool("tradeassembly.account.login.status", "Sign-in Progress", "Check browser sign-in completion without returning credentials.", object_schema([], []), true),
         tool("tradeassembly.setup.inspect", "Inspect Setup", "Inspect setup without starting automation. Returns evidence and one next action; private state requires a verified identity. Use surface=agent for agent-only acceptance; omitted surface retains Studio checks. Broker and restart verification remain required.", object_schema([("surface", enum_string_schema("Requested setup surface; defaults to studio.", &["agent", "studio"]))], []), true),
-        tool("tradeassembly.broker.connect", "Connect Broker", "Prepare browser-based broker setup, creating a connection if needed. Choose paper or live explicitly. The authenticated MCP session supplies the actor; authority_context is optional compatibility input and its actor is ignored. Never put credentials in tool arguments.", object_schema([("instanceRef", string_schema("Optional existing broker instance.", None)), ("pluginRef", string_schema("Optional installed Alpaca plugin identifier.", None)), ("mode", enum_string_schema("Owner-selected environment.", &["paper", "live"])), ("idempotency_key", string_schema("Command idempotency key.", None)), ("authority_context", object_like_schema("Optional compatibility authority context; actor is bound from the authenticated session."))], ["mode", "idempotency_key"]), false),
+        tool("tradeassembly.broker.connect", "Connect Broker", "Prepare browser-based broker setup, creating a connection if needed. Choose paper or live explicitly. The authenticated MCP session supplies the actor; authority_context is optional compatibility input and its actor is ignored. Never put credentials in tool arguments.", object_schema([("instanceRef", string_schema("Optional existing broker instance.", None)), ("pluginRef", string_schema("Optional installed Alpaca plugin identifier.", None)), ("mode", enum_string_schema("Owner-selected broker account mode.", &["paper", "live"])), ("environment", enum_string_schema("Deployment environment; defaults to the packaged connection profile. Required when no profile is installed.", &["staging", "production"])), ("idempotency_key", string_schema("Command idempotency key.", None)), ("authority_context", object_like_schema("Optional compatibility authority context; actor is bound from the authenticated session."))], ["mode", "idempotency_key"]), false),
         tool("tradeassembly.broker.status", "Broker Connection Status", "Read durable connection facts; installation and credential presence do not prove account connectivity.", object_schema([("instanceRef", string_schema("Optional broker instance.", None))], []), true),
         tool("tradeassembly.broker.verify", "Verify Broker Connection", "Read account health and record verification for the explicit environment. The authenticated MCP session supplies the actor; authority_context is optional compatibility input and its actor is ignored. Never places an order; declared capabilities are not execution proof.", object_schema([("instanceRef", string_schema("Broker instance.", None)), ("mode", enum_string_schema("Owner-selected environment.", &["paper", "live"])), ("idempotency_key", string_schema("Command idempotency key.", None)), ("authority_context", object_like_schema("Optional compatibility authority context; actor is bound from the authenticated session."))], ["instanceRef", "mode", "idempotency_key"]), false),
         tool("tradeassembly.install.claim", "Install Claim", "Claim the local install id to the local identity profile with idempotency evidence.", object_schema([("profile", string_schema("Config profile.", Some("local"))), ("install_id", string_schema("Optional install id.", None)), ("studio_base_url", studio_property())], []), false),
@@ -1083,6 +1087,13 @@ fn tool_specs() -> Vec<ToolSpec> {
         tool_with_metadata("tradeassembly.backtest.recompute.start","Start Typed Backtest Recompute","Admit one immutable original typed recomputation generation. Requires actual current local owner and normal research authority; never grants trading authority.",object_schema([("request",crate::service::backtest_recomputations::tool_schema("start")),("db",db_property())],["request"]),false,false,true),
         tool_with_metadata("tradeassembly.backtest.recompute.advance","Advance Typed Backtest Recompute","Perform at most one retained original typed evaluator step; exact stable key retries recover the original outcome.",object_schema([("request",crate::service::backtest_recomputations::tool_schema("advance")),("db",db_property())],["request"]),false,false,true),
         tool_with_metadata("tradeassembly.backtest.recompute.inspect","Inspect Typed Backtest Recompute","Read an owned recomputation/proof without invoking plugins or allocating a generation.",object_schema([("request",crate::service::backtest_recomputations::tool_schema("inspect")),("db",db_property())],["request"]),true,false,true),
+        tool("tradeassembly.backtest.batch.create", "Create Variant Batch", "Persist two to five explicitly reviewed immutable variants on identical verified data and execution assumptions before any backtest starts. Does not publish drafts or activate Paper.", object_schema([
+            ("requests", json!({"type":"array","minItems":2,"maxItems":5,"items":{"type":"object","properties":{"configuration":embedded_schema::<crate::backtest_contracts::BacktestConfiguration>("/properties/requests/items/properties/configuration")},"additionalProperties":true}})),
+            ("idempotency_key", string_schema("Stable key for this reviewed batch; retain it after a lost response.", None)), ("db", db_property())
+        ], ["requests", "idempotency_key"]), false),
+        tool("tradeassembly.backtest.batch.list", "List Variant Batches", "Read saved variant batches owned by the caller in one strategy.", object_schema([("strategy_id", string_schema("Owned strategy ID.", None)), ("db", db_property())], ["strategy_id"]), true),
+        tool("tradeassembly.backtest.batch.get", "Read Variant Batch", "Read exact saved configurations and durable child outcomes after restart.", object_schema([("batch_id", string_schema("Owned batch ID.", None)), ("db", db_property())], ["batch_id"]), true),
+        tool("tradeassembly.backtest.batch.process", "Advance Variant Batch", "Perform one bounded child admission or evaluation step. Repeated calls reuse the same child identities; read batch state after interruption. This does not control Paper deployments.", object_schema([("batch_id", string_schema("Owned batch ID.", None)), ("db", db_property())], ["batch_id"]), false),
         tool("tradeassembly.backtest.run", "Run Backtest", "Create a durable deterministic BacktestRun for one immutable StrategyVersion and dataset snapshot.", object_schema([("db", db_property()), ("request", backtest_request_schema()), ("strategy_id", string_schema("Strategy ID for compatibility configuration.", None)), ("strategy_version_id", string_schema("Immutable StrategyVersion ID.", None)), ("dataset_id", string_schema("Immutable dataset snapshot ID.", None)), ("purpose", string_schema("Controlled purpose.", Some("strategy_backtest_research"))), ("client", string_schema("Client context.", Some("self"))), ("idempotency_key", string_schema("Request-equivalence idempotency key.", None))], ["idempotency_key"]), false),
         tool("tradeassembly.backtest.get", "Get Backtest", "Read one durable BacktestRun and its current attempt.", object_schema([("run_id", string_schema("Backtest run ID.", None)), ("db", db_property())], ["run_id"]), true),
         tool("tradeassembly.backtest.report", "Get Backtest Report", "Project one integrity-verified completed BacktestRun into its deterministic report.", object_schema([("backtest_id", string_schema("Backtest ID.", None)), ("db", db_property())], ["backtest_id"]), true),
@@ -1111,7 +1122,7 @@ fn tool_specs() -> Vec<ToolSpec> {
         tool_with_metadata("tradeassembly.robustness.report", "Get Robustness Report", "Read the persisted manifest and result for one completed robustness run. The adapter performs no calculations.", object_schema([("run_id", string_schema("Durable robustness run ID.", None)), ("studio_base_url", studio_property()), ("db", db_property())], ["run_id"]), true, false, false),
         tool_with_metadata("tradeassembly.robustness.replay", "Replay Robustness Run", "Recompute one completed robustness run from persisted immutable inputs and fail closed on any mismatch.", object_schema([("run_id", string_schema("Durable robustness run ID.", None)), ("idempotency_key", string_schema("Caller-controlled idempotency key for the replay command.", None)), ("actor", string_schema("Initiating authority actor.", Some("local-user"))), ("studio_base_url", studio_property()), ("db", db_property())], ["run_id", "idempotency_key"]), false, false, true),
         tool_with_metadata("tradeassembly.robustness.export", "Export Robustness Report", "Write a content-addressed JSON or CSV export from one completed persisted robustness result.", object_schema([("run_id", string_schema("Durable robustness run ID.", None)), ("format", enum_string_schema("Export format.", &["json", "csv"])), ("idempotency_key", string_schema("Caller-controlled idempotency key for the export command.", None)), ("actor", string_schema("Initiating authority actor.", Some("local-user"))), ("studio_base_url", studio_property()), ("db", db_property())], ["run_id", "format", "idempotency_key"]), false, false, true),
-        tool_with_metadata("tradeassembly.robustness.process", "Process Robustness Run", "Claim and process one queued robustness run using a stable worker identity. Processing is durable, replay-safe, and returns the persisted lifecycle record.", object_schema([("worker", string_schema("Stable worker identity used for the durable queue lease.", None)), ("db", db_property())], ["worker"]), false, false, true),
+        tool_with_metadata("tradeassembly.robustness.process", "Process Robustness Run", "Process the selected owned robustness run using a stable worker identity. Authenticated callers must supply run_id. Processing retains caller authority and claims only that run.", object_schema([("worker", string_schema("Stable worker identity used for the durable queue lease.", None)), ("run_id", string_schema("Exact owned robustness run; required for authenticated callers.", None)), ("db", db_property())], ["worker"]), false, false, true),
         tool_with_metadata("tradeassembly.robustness.cancel", "Cancel Robustness Run", "Cancel one queued or running robustness run with an idempotent command. Late worker completion is fenced by the durable lifecycle.", object_schema([("run_id", string_schema("Durable robustness run ID.", None)), ("idempotency_key", string_schema("Caller-controlled idempotency key for this cancellation command.", None)), ("actor", string_schema("Initiating authority actor.", Some("local-user"))), ("surface", string_schema("Initiating surface.", Some("mcp"))), ("db", db_property())], ["run_id", "idempotency_key"]), false, true, true),
         tool_with_metadata("tradeassembly.robustness.retry", "Retry Robustness Run", "Retry one failed robustness run as a new immutable attempt with durable idempotency and preserved prior evidence.", object_schema([("run_id", string_schema("Durable robustness run ID.", None)), ("idempotency_key", string_schema("Caller-controlled idempotency key for this retry command.", None)), ("actor", string_schema("Initiating authority actor.", Some("local-user"))), ("surface", string_schema("Initiating surface.", Some("mcp"))), ("db", db_property())], ["run_id", "idempotency_key"]), false, false, true),
         tool_with_metadata("tradeassembly.derivatives.create", "Create Derivatives Analysis", "Create a durable derivatives analysis from one completed immutable backtest. All marks, lifecycle evidence, and provenance are resolved by the service; caller values cannot become observed evidence.", derivatives_create_schema(), false, false, true),
@@ -1322,13 +1333,23 @@ fn is_sensitive_key(key: &str) -> bool {
 }
 
 pub fn tool_error(name: &str, code: &str, message: &str, details: Option<Value>) -> Value {
+    tool_error_with_retryability(name, code, message, details, false)
+}
+
+pub fn tool_error_with_retryability(
+    name: &str,
+    code: &str,
+    message: &str,
+    details: Option<Value>,
+    retryable: bool,
+) -> Value {
     let details = details.map(redact_sensitive_payload);
     let mut payload = json!({
         "ok": false,
         "error": {
             "code": code,
             "message": message,
-            "retryable": false
+            "retryable": retryable
         },
         "tool": name,
         "noAdviceNotice": NO_ADVICE_NOTICE
@@ -1797,7 +1818,7 @@ fn robustness_run_schema() -> Value {
                         ),
                         (
                             "engine_version",
-                            string_schema("Pinned robustness engine version.", Some("robustness-engine-v1")),
+                            string_schema("Pinned robustness engine version.", Some(crate::robustness_engine::ROBUSTNESS_ENGINE_VERSION)),
                         ),
                         (
                             "client",
@@ -2247,6 +2268,10 @@ mod tests {
         "tradeassembly.provider.list",
         "tradeassembly.plugin.status",
         "tradeassembly.indicator.status",
+        "tradeassembly.backtest.batch.create",
+        "tradeassembly.backtest.batch.list",
+        "tradeassembly.backtest.batch.get",
+        "tradeassembly.backtest.batch.process",
         "tradeassembly.backtest.run",
         "tradeassembly.backtest.get",
         "tradeassembly.backtest.report",
@@ -2311,6 +2336,30 @@ mod tests {
         "tradeassembly.execution.replay",
         "tradeassembly.studio.link",
     ];
+
+    #[test]
+    fn broker_connection_advertises_explicit_deployment_environment() {
+        let definitions = super::tool_definitions();
+        for name in [
+            "tradeassembly.broker.connect",
+            "tradeassembly.onboarding.start",
+        ] {
+            let tool = definitions
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap();
+            assert_eq!(
+                tool["inputSchema"]["properties"]["environment"]["enum"],
+                json!(["staging", "production"])
+            );
+            assert_eq!(
+                tool["inputSchema"]["properties"]["mode"]["enum"],
+                json!(["paper", "live"])
+            );
+        }
+    }
 
     #[test]
     fn tool_definitions_cover_required_agent_surface() {

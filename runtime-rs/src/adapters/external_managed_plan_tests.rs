@@ -86,9 +86,9 @@ fn exercise_native_managed_plan(
     entry: &str,
     root: &std::path::Path,
     stale: bool,
-    plan_lane: (bool, bool),
+    plan_lane: (bool, bool, bool),
 ) {
-    let (actual_math, metadata_round_only) = plan_lane;
+    let (actual_math, metadata_round_only, ownership_case) = plan_lane;
     use crate::service::{
         data_collections as collections, order_plans as plans, session_schedules as schedules,
     };
@@ -451,9 +451,14 @@ fn exercise_native_managed_plan(
     let schedule = execution_schedule.expect("fresh execution calendar prepared before close");
     let occurrence = schedule["managementWindow"]["windowId"].as_str()
         .unwrap_or_else(|| schedule["schedule"]["occurrence"]["occurrenceId"].as_str().unwrap());
+    let ownership_generation = if ownership_case {
+        exercise_owned_position_transfer(s, scope, revision, id, root)
+    } else {
+        0
+    };
     let advance = |receipt: &Value, key: &str| {
         let ids = managed_plan_fixture_observations(s, scope, revision, key);
-        s.handle_http("POST",plans::management::ADVANCE,json!({"scope":scope,"advance":{"executionOccurrenceId":occurrence,"positionId":id,"accountCollectionId":ids["account"],"metadataCollectionId":ids["metadata"],"quoteCollectionId":ids["quote"],"reversalSignalReceiptSha256":receipt["receiptSha256"]},"accountMode":"paper","idempotencyKey":key}))
+        s.handle_http("POST",plans::management::ADVANCE,json!({"scope":scope,"advance":{"executionOccurrenceId":occurrence,"positionId":id,"expectedOwnershipGeneration":ownership_generation,"accountCollectionId":ids["account"],"metadataCollectionId":ids["metadata"],"quoteCollectionId":ids["quote"],"reversalSignalReceiptSha256":receipt["receiptSha256"]},"accountMode":"paper","idempotencyKey":key}))
     };
     let submits = fs::read_to_string(root.join("synthetic-broker/calls.log")).unwrap();
     let unready = if actual_math || provisional {
@@ -490,6 +495,11 @@ fn exercise_native_managed_plan(
     let decision = &advanced.body["decision"];
     assert!(decision["planId"].is_string(), "{}", advanced.body);
     let close = decision["planId"].as_str().unwrap();
+    if ownership_case {
+        let blocked = position_control(s, &advanced.body["position"], ownership_generation, "take_over", "takeover-close-pending", None);
+        assert_eq!(blocked.status, 409, "{}", blocked.body);
+        assert_eq!(blocked.body["error"]["code"], "managed_ownership_reconciliation_required");
+    }
     assert_eq!(
         fs::read_to_string(root.join("synthetic-broker/calls.log")).unwrap(),
         submits,
@@ -571,6 +581,99 @@ fn exercise_native_managed_plan(
     }
 
 }
+#[test]
+#[ignore = "explicit native synthetic position ownership and close fencing fixture"]
+fn native_managed_position_ownership_reopens_and_fences_prior_generation() {
+    crate::build_identity::install("1111111111111111111111111111111111111111").unwrap();
+    native_execution_plan_fixture(Some("financial_screen_managed_plan_ownership"));
+}
+
+fn position_control(
+    service: &crate::service::TradeAssemblyService,
+    position: &Value,
+    generation: u64,
+    action: &str,
+    key: &str,
+    evidence: Option<Value>,
+) -> crate::service::ServiceResponse {
+    service.handle_http("POST", crate::service::order_plans::management::ownership::CONTROL, json!({
+        "accountMode": "paper",
+        "control": {
+            "positionId": position["positionId"], "activationId": position["activationId"],
+            "expectedGeneration": generation, "expectedStateSha256": position["stateSha256"],
+            "action": action, "reassignmentEvidence": evidence,
+        },
+        "idempotencyKey": key,
+    }))
+}
+
+fn exercise_owned_position_transfer(
+    service: &crate::service::TradeAssemblyService,
+    scope: &data_plans::PlanScope,
+    revision: &str,
+    position_id: &str,
+    root: &std::path::Path,
+) -> u64 {
+    use crate::service::order_plans::management;
+    let original = management::inspect(service, position_id).unwrap()["position"].clone();
+    let ledger = || service.runtime().storage.list_json("execution_cash_reservations_v1").unwrap();
+    let calls = || fs::read_to_string(root.join("synthetic-broker/calls.log")).unwrap();
+    let cash_before = ledger();
+    let calls_before = calls();
+    let foreign = service.for_authenticated_invocation("fixture", "foreign", None, None);
+    assert_eq!(position_control(&foreign, &original, 0, "take_over", "foreign-takeover", None).status, 404);
+    let gate = std::sync::Barrier::new(2);
+    let attempt = |key| {
+        gate.wait();
+        position_control(service, &original, 0, "take_over", key, None)
+    };
+    let outcomes = std::thread::scope(|threads| {
+        let first = threads.spawn(|| attempt("takeover-first"));
+        let second = attempt("takeover-second");
+        [first.join().unwrap(), second]
+    });
+    assert_eq!(outcomes.iter().filter(|outcome| outcome.status == 200).count(), 1, "{outcomes:?}");
+    let winner = outcomes.iter().position(|outcome| outcome.status == 200).unwrap();
+    let receipt = &outcomes[winner].body;
+    assert_eq!(receipt["item"]["state"], "unmanaged");
+    assert_eq!(receipt["item"]["quantity"], "0.4");
+    let winner_key = ["takeover-first", "takeover-second"][winner];
+    assert_eq!(position_control(service, &original, 0, "take_over", winner_key, None).body["journalRef"], receipt["journalRef"]);
+
+    let owner = service.invocation_owner().unwrap();
+    let reopened = crate::service::TradeAssemblyService::from_runtime(service.db(), (*service.runtime()).clone())
+        .for_authenticated_invocation(owner.issuer, owner.subject, None, None);
+    let observed = management::inspect(&reopened, position_id).unwrap();
+    let unmanaged = &observed["position"];
+    assert_eq!(unmanaged["operatorControl"]["manager"], "operator");
+    assert_eq!(observed["journal"].as_array().unwrap().iter()
+        .filter(|event| event["event"] == "position_taken_over").count(), 1);
+    let stale_advance = |key| reopened.handle_http("POST", management::ADVANCE, json!({
+        "scope": scope, "accountMode":"paper", "idempotencyKey": key,
+        "advance": {"positionId":position_id,"executionOccurrenceId":"prior-occurrence",
+            "expectedOwnershipGeneration":0,"accountCollectionId":"","metadataCollectionId":"",
+            "quoteCollectionId":"","reversalSignalReceiptSha256":null},
+    }));
+    assert_eq!(stale_advance("advance-while-unmanaged").body["error"]["code"], "managed_position_unmanaged");
+
+    let missing = position_control(&reopened, unmanaged, 1, "reassign", "missing-reassign-evidence", None);
+    assert_eq!(missing.body["error"]["code"], "managed_ownership_evidence_required");
+    let observations = managed_plan_fixture_observations(service, scope, revision, "reassign-fresh");
+    let reassigned = position_control(&reopened, unmanaged, 1, "reassign", "reassign-confirmed", Some(json!({
+        "accountCollectionId": observations["account"],
+        "metadataCollectionId": observations["metadata"],
+        "quoteCollectionId": observations["quote"],
+    })));
+    assert_eq!(reassigned.status, 200, "{}", reassigned.body);
+    assert_eq!(reassigned.body["item"]["state"], "managed");
+    assert_eq!(reassigned.body["item"]["quantity"], "0.4");
+    assert_eq!(reassigned.body["checks"]["risk"], "verified");
+    assert_eq!(stale_advance("advance-after-reassign").body["error"]["code"], "managed_ownership_generation_stale");
+    assert_eq!(cash_before, ledger());
+    assert_eq!(calls_before, calls());
+    2
+}
+
 #[test]
 #[ignore = "explicit native generic managed-plan removed-membership/reversal/C5/final-settlement fixture"]
 fn native_managed_plan_generic_reversal_survives_removed_membership() {

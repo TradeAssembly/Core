@@ -23,6 +23,10 @@ use std::sync::Arc;
 
 pub mod account_identity;
 mod admission;
+mod authenticated_paper;
+pub use authenticated_paper::{
+    AuthenticatedPaperBrokerSubmissionBoundary, AuthenticatedPaperPorts,
+};
 mod observation;
 pub mod v2;
 pub(crate) use observation::validate_order_identity;
@@ -55,7 +59,47 @@ pub struct BrokerSubmissionDependencies {
     pub capability_resolver: Arc<dyn CapabilityResolverPort>,
     pub clock: Arc<dyn ClockPort>,
     pub leases: Arc<dyn LeaseRepository>,
-    pub owner: LocalOwnerIdentity,
+    pub owner: BrokerOwnerIdentity,
+}
+
+/// A trusted owner binding. Only an installation owner can supply Live mandates.
+#[derive(Clone)]
+pub struct BrokerOwnerIdentity {
+    stable_identity_id: String,
+    issuer: String,
+    subject: String,
+    local_owner: Option<LocalOwnerIdentity>,
+    identity: Option<Arc<dyn crate::ports::IdentityPort>>,
+}
+
+impl From<LocalOwnerIdentity> for BrokerOwnerIdentity {
+    fn from(owner: LocalOwnerIdentity) -> Self {
+        Self {
+            stable_identity_id: owner.stable_identity_id.clone(),
+            issuer: owner.issuer.clone(),
+            subject: owner.subject.clone(),
+            local_owner: Some(owner),
+            identity: None,
+        }
+    }
+}
+
+impl BrokerOwnerIdentity {
+    fn verify_current(&self, now_ms: i64) -> Result<(), String> {
+        if let Some(port) = &self.identity {
+            let claims = port
+                .resolve(&self.stable_identity_id, now_ms)
+                .map_err(|_| "broker_paper_identity_unavailable")?;
+            if claims.issuer != self.issuer
+                || claims.subject != self.subject
+                || claims.audience.is_empty()
+                || claims.expires_at_ms <= now_ms
+            {
+                return Err("broker_paper_identity_mismatch_or_expired".into());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// State passed to the later intent/risk/C5 implementation.  This is not a
@@ -379,8 +423,17 @@ fn load_current_state_inner(
 
     let current = if request.mode == "live" {
         Some(
-            binding_from_observed_state(&config, &revision, &selected, &instance, &deps.owner)
-                .map_err(str::to_string)?,
+            binding_from_observed_state(
+                &config,
+                &revision,
+                &selected,
+                &instance,
+                deps.owner
+                    .local_owner
+                    .as_ref()
+                    .ok_or("broker_live_installation_owner_required")?,
+            )
+            .map_err(str::to_string)?,
         )
     } else {
         None

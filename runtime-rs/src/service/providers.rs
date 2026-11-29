@@ -1,18 +1,21 @@
 use super::{plugin_lifecycle, ServiceResponse, TradeAssemblyService};
 use crate::capability::{
-    local_full_entitlements, CAPABILITY_RESOLUTION_SCHEMA_VERSION, LOCAL_FULL_PROFILE,
+    grant_is_expired, local_full_entitlements, parse_entitlement_instant,
+    CAPABILITY_RESOLUTION_SCHEMA_VERSION, LOCAL_FULL_PROFILE,
 };
 use crate::instrument_packs;
 use crate::ports::{
     AuthorityContext, CapabilityGraphRequest, CapabilityRequirement,
-    CapabilityRequirementConstraints, CapabilityResolverCatalog, CredentialResolutionStatus,
-    EntitlementGrant, IdempotencyKey, PluginCatalogEntry, PluginOperationContract,
-    PluginOperationRequest, PluginOperationTraits, SideEffectContext,
+    CapabilityRequirementConstraints, CapabilityResolverCatalog, ComparePutOutcome,
+    CredentialResolutionStatus, EntitlementGrant, IdempotencyKey, PluginCatalogEntry,
+    PluginOperationContract, PluginOperationRequest, PluginOperationTraits, SideEffectContext,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const ENTITLEMENT_NS: &str = "entitlement_grants";
+pub(crate) const SCOPED_DENY_PATH: &str = "/entitlements/overrides/deny";
+pub(crate) const REVOKE_OVERRIDE_ROUTE: &str = "/entitlements/{grant_id}";
 
 pub(crate) fn list(service: &TradeAssemblyService) -> Vec<Value> {
     plugin_catalog(service)
@@ -368,6 +371,12 @@ fn string_array_field(value: &Value, keys: &[&str]) -> Vec<String> {
 }
 
 pub(crate) fn deny_entitlement(service: &TradeAssemblyService, body: Value) -> Value {
+    if service.invocation_owner().is_some() {
+        return entitlement_error(
+            "entitlement_instance_scope_required",
+            "This session can deny a capability on an owned plugin instance.",
+        );
+    }
     let Some(capability) = explicit_capability_from(&body) else {
         return entitlement_error(
             "capability_required",
@@ -414,6 +423,123 @@ pub(crate) fn deny_entitlement(service: &TradeAssemblyService, body: Value) -> V
                 .map(str::to_string)
                 .or_else(|| Some("explicit local deny".to_string())),
         },
+        None,
+    )
+}
+
+pub(crate) fn deny_instance_entitlement(service: &TradeAssemblyService, body: Value) -> Value {
+    let Some(instance_ref) = owned_entitlement_instance(service, &body) else {
+        return unavailable_override();
+    };
+    let Some(capability) = explicit_capability_from(&body) else {
+        return entitlement_error("capability_required", "Select a declared capability.");
+    };
+    if !plugin_catalog(service).iter().any(|plugin| {
+        plugin.instance_ref == instance_ref
+            && plugin
+                .operations
+                .iter()
+                .any(|operation| operation.capability == capability)
+    }) {
+        return entitlement_error(
+            "entitlement_capability_not_declared",
+            "Select a capability declared by this plugin instance.",
+        );
+    }
+    let Ok(envelope) = crate::control_plane::http_envelope("http", "POST", SCOPED_DENY_PATH, &body)
+    else {
+        return entitlement_error(
+            "entitlement_command_invalid",
+            "Invalid entitlement command.",
+        );
+    };
+    let Some(command_id) = body["controlPlaneCommandId"].as_str() else {
+        return entitlement_error(
+            "entitlement_command_invalid",
+            "Invalid entitlement command.",
+        );
+    };
+    let grant_id = format!(
+        "{}{command_id}",
+        EntitlementGrant::LOCAL_INSTANCE_DENY_PREFIX
+    );
+    let now = trusted_entitlement_time(service);
+    // A retry after a successful write returns the durable grant even when the
+    // original transport failed or the grant has since expired or been revoked.
+    match service
+        .runtime()
+        .storage
+        .get_json(ENTITLEMENT_NS, &grant_id)
+    {
+        Ok(Some(value)) => {
+            return match serde_json::from_value::<EntitlementGrant>(value) {
+                Ok(grant)
+                    if grant.local_deny_instance() == Some(instance_ref)
+                        && grant.capability == capability =>
+                {
+                    json!({"ok": true, "grant": entitlement_view(service, &grant, now.as_deref())})
+                }
+                _ => unavailable_override(),
+            }
+        }
+        Ok(None) => {}
+        Err(_) => return entitlement_storage_failed(),
+    }
+    let Some(now) = now else {
+        return entitlement_error(
+            "entitlement_clock_unavailable",
+            "The trusted clock is unavailable.",
+        );
+    };
+    let expires_at = match body.get("expiresAt").filter(|value| !value.is_null()) {
+        None => None,
+        Some(value) => {
+            let Some(expiry) = value.as_str().and_then(parse_entitlement_instant) else {
+                return entitlement_error(
+                    "entitlement_expiry_invalid",
+                    "Enter an RFC 3339 expiry.",
+                );
+            };
+            if parse_entitlement_instant(&now).is_none_or(|now| expiry <= now) {
+                return entitlement_error(
+                    "entitlement_expiry_invalid",
+                    "Enter an expiry in the future.",
+                );
+            }
+            Some(expiry.to_rfc3339())
+        }
+    };
+    let Ok(idempotency_key) = IdempotencyKey::new(
+        body["controlPlaneIdempotencyKey"]
+            .as_str()
+            .unwrap_or_default(),
+    ) else {
+        return entitlement_error(
+            "entitlement_command_invalid",
+            "Invalid entitlement command.",
+        );
+    };
+    let context = SideEffectContext::new(envelope.authority, idempotency_key);
+    persist_entitlement(
+        service,
+        EntitlementGrant {
+            grant_id,
+            profile: LOCAL_FULL_PROFILE.to_string(),
+            source: "local_override".to_string(),
+            capability,
+            effect: "deny".to_string(),
+            state: "active".to_string(),
+            scope: "plugin_instance".to_string(),
+            source_type: "local_override".to_string(),
+            source_ref: Some("tradeassembly.local_admin".to_string()),
+            precedence: 100,
+            limits: BTreeMap::from([("targetPluginInstanceRef".to_string(), json!(instance_ref))]),
+            issued_at: Some(now),
+            expires_at,
+            revoked_at: None,
+            reason: Some("explicit local instance deny".to_string()),
+        },
+        Some(context),
     )
 }
 
@@ -432,19 +558,31 @@ pub(crate) fn grant_entitlement(_service: &TradeAssemblyService, body: Value) ->
     )
 }
 
-fn persist_entitlement(service: &TradeAssemblyService, grant: EntitlementGrant) -> Value {
-    let context = context("entitlement.updated", &grant.grant_id);
-    service
-        .runtime()
-        .storage
-        .put_json(
+fn persist_entitlement(
+    service: &TradeAssemblyService,
+    grant: EntitlementGrant,
+    command_context: Option<SideEffectContext>,
+) -> Value {
+    let now = trusted_entitlement_time(service);
+    let runtime = service.runtime();
+    let storage = runtime.storage.as_ref();
+    let value = serde_json::to_value(&grant).expect("serialize entitlement grant");
+    let stored = if let Some(context) = command_context {
+        storage
+            .put_json_if_absent(ENTITLEMENT_NS, &grant.grant_id, value, &context)
+            .map(|_| ())
+    } else {
+        storage.put_json(
             ENTITLEMENT_NS,
             &grant.grant_id,
-            serde_json::to_value(&grant).expect("serialize entitlement grant"),
-            &context,
+            value,
+            &context("entitlement.updated", &grant.grant_id),
         )
-        .expect("persist entitlement grant");
-    json!({"ok": true, "grant": grant})
+    };
+    match stored {
+        Ok(()) => json!({"ok": true, "grant": entitlement_view(service, &grant, now.as_deref())}),
+        Err(_) => entitlement_storage_failed(),
+    }
 }
 
 pub(crate) fn entitlements(service: &TradeAssemblyService) -> Vec<EntitlementGrant> {
@@ -559,41 +697,186 @@ fn entitlements_matching(
 }
 
 pub(crate) fn list_entitlements(service: &TradeAssemblyService) -> Value {
+    let now = trusted_entitlement_time(service);
+    let grants = entitlements(service)
+        .iter()
+        .filter(|grant| {
+            !grant
+                .grant_id
+                .starts_with(EntitlementGrant::LOCAL_INSTANCE_DENY_PREFIX)
+                || grant.local_deny_instance().is_some_and(|instance_ref| {
+                    service.object_is_visible("plugin_instance", instance_ref)
+                })
+        })
+        .map(|grant| entitlement_view(service, grant, now.as_deref()))
+        .collect::<Vec<_>>();
     json!({
         "profile": {"id": LOCAL_FULL_PROFILE, "source": "local", "default": true},
-        "grants": entitlements(service),
+        "grants": grants,
         "allowGrantsHostOwned": true,
+        "localInstanceDenies": service.invocation_actor_kind == "user"
+            && service.invocation_owner().is_some(),
     })
 }
 
-pub(crate) fn revoke_entitlement(service: &TradeAssemblyService, grant_id: &str) -> Value {
-    let Ok(Some(value)) = service.runtime().storage.get_json(ENTITLEMENT_NS, grant_id) else {
-        return entitlement_error(
-            "entitlement_override_not_found",
-            "Only durable local entitlement overrides can be revoked.",
-        );
+fn owned_entitlement_instance<'a>(
+    service: &TradeAssemblyService,
+    body: &'a Value,
+) -> Option<&'a str> {
+    let instance_ref = body["pluginInstanceRef"]
+        .as_str()
+        .filter(|value| !value.is_empty())?;
+    if service.invocation_actor_kind != "user" || service.invocation_owner().is_none() {
+        return None;
+    }
+    service
+        .require_object("plugin_instance", instance_ref)
+        .ok()?;
+    Some(instance_ref)
+}
+
+fn override_revocable(service: &TradeAssemblyService, grant: &EntitlementGrant) -> bool {
+    if !grant.is_local_deny() {
+        return false;
+    }
+    match grant.local_deny_instance() {
+        Some(instance_ref) => {
+            service.invocation_actor_kind == "user"
+                && service.object_is_visible("plugin_instance", instance_ref)
+        }
+        None => {
+            !grant
+                .grant_id
+                .starts_with(EntitlementGrant::LOCAL_INSTANCE_DENY_PREFIX)
+                && service.invocation_owner().is_none()
+        }
+    }
+}
+
+fn stored_revocable_override(
+    service: &TradeAssemblyService,
+    grant_id: &str,
+) -> Option<(Value, EntitlementGrant)> {
+    let value = service
+        .runtime()
+        .storage
+        .get_json(ENTITLEMENT_NS, grant_id)
+        .ok()??;
+    let grant: EntitlementGrant = serde_json::from_value(value.clone()).ok()?;
+    (grant.grant_id == grant_id && override_revocable(service, &grant)).then_some((value, grant))
+}
+
+pub(crate) fn entitlement_preflight(
+    service: &TradeAssemblyService,
+    method: &str,
+    path: &str,
+    body: &Value,
+) -> Option<Value> {
+    let unavailable = match (method, path) {
+        ("POST", SCOPED_DENY_PATH) => owned_entitlement_instance(service, body).is_none(),
+        ("DELETE", path) if path.starts_with("/entitlements/") => {
+            let grant_id = path.strip_prefix("/entitlements/").unwrap_or_default();
+            stored_revocable_override(service, grant_id).is_none()
+        }
+        _ => false,
     };
-    let Ok(mut grant) = serde_json::from_value::<EntitlementGrant>(value) else {
+    unavailable.then(unavailable_override)
+}
+
+fn trusted_entitlement_time(service: &TradeAssemblyService) -> Option<String> {
+    let now_ms = service.runtime().clock.trusted_now_ms().ok()?;
+    Some(chrono::DateTime::from_timestamp_millis(now_ms)?.to_rfc3339())
+}
+
+fn entitlement_view(
+    service: &TradeAssemblyService,
+    grant: &EntitlementGrant,
+    now: Option<&str>,
+) -> Value {
+    let mut view = serde_json::to_value(grant).expect("serialize entitlement grant");
+    let effective_state = if grant.revoked_at.is_some() || grant.state == "revoked" {
+        "revoked"
+    } else if grant.expires_at.is_some() && now.is_none() {
+        "unavailable"
+    } else if grant_is_expired(grant, now) {
+        "expired"
+    } else {
+        &grant.state
+    };
+    view["effectiveState"] = json!(effective_state);
+    view["revocable"] = json!(effective_state != "revoked" && override_revocable(service, grant));
+    if let Some(instance_ref) = grant.local_deny_instance() {
+        view["pluginInstanceRef"] = json!(instance_ref);
+    }
+    view
+}
+
+pub(crate) fn revoke_entitlement(
+    service: &TradeAssemblyService,
+    grant_id: &str,
+    body: &Value,
+) -> Value {
+    let Some((stored, mut grant)) = stored_revocable_override(service, grant_id) else {
+        return unavailable_override();
+    };
+    let now = trusted_entitlement_time(service);
+    if grant.revoked_at.is_some() || grant.state == "revoked" {
+        return json!({"ok": true, "grant": entitlement_view(service, &grant, now.as_deref())});
+    }
+    let Some(revoked_at) = now.as_ref() else {
         return entitlement_error(
-            "entitlement_override_invalid",
-            "The stored entitlement override is invalid.",
+            "entitlement_clock_unavailable",
+            "The trusted clock is unavailable.",
         );
     };
     grant.state = "revoked".to_string();
-    grant.revoked_at = Some(format!("epoch-ms:{}", service.runtime().clock.now_ms()));
-    let context = context("entitlement.revoked", grant_id);
-    match service.runtime().storage.put_json(
+    grant.revoked_at = Some(revoked_at.clone());
+    let route = format!("/entitlements/{grant_id}");
+    let Ok(envelope) = crate::control_plane::http_envelope("http", "DELETE", &route, body) else {
+        return entitlement_error(
+            "entitlement_command_invalid",
+            "Invalid entitlement command.",
+        );
+    };
+    let context = SideEffectContext::new(envelope.authority, envelope.idempotency_key);
+    match service.runtime().storage.compare_and_put_json(
         ENTITLEMENT_NS,
         grant_id,
+        stored,
         serde_json::to_value(&grant).expect("serialize revoked entitlement"),
         &context,
     ) {
-        Ok(()) => json!({"ok": true, "grant": grant}),
+        Ok(ComparePutOutcome::Updated) => {
+            json!({"ok": true, "grant": entitlement_view(service, &grant, now.as_deref())})
+        }
+        Ok(ComparePutOutcome::Conflict) => match stored_revocable_override(service, grant_id) {
+            Some((_, grant)) if grant.revoked_at.is_some() => {
+                json!({"ok": true, "grant": entitlement_view(service, &grant, now.as_deref())})
+            }
+            _ => entitlement_error(
+                "entitlement_revoke_conflict",
+                "The entitlement changed during revocation. Refresh and try again.",
+            ),
+        },
         Err(_) => entitlement_error(
             "entitlement_revoke_failed",
             "The entitlement override could not be revoked.",
         ),
     }
+}
+
+fn unavailable_override() -> Value {
+    entitlement_error(
+        "entitlement_override_not_found",
+        "The requested local entitlement scope is unavailable.",
+    )
+}
+
+fn entitlement_storage_failed() -> Value {
+    entitlement_error(
+        "entitlement_store_failed",
+        "The entitlement override could not be recorded.",
+    )
 }
 
 pub(crate) fn invoke_operation(

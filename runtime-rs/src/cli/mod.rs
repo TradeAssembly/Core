@@ -43,6 +43,12 @@ pub enum Command {
         warden_binary: Option<PathBuf>,
         #[arg(long, default_value_t = 8181)]
         warden_port: u16,
+        /// Explicitly authorize a verified replacement of this enrolled digest.
+        #[arg(long, requires = "authorize_warden_sha256")]
+        enrolled_warden_sha256: Option<String>,
+        /// Exact authenticated candidate digest; compatibility is checked separately.
+        #[arg(long, requires = "enrolled_warden_sha256")]
+        authorize_warden_sha256: Option<String>,
     },
     /// Run this installation's deterministic policy service.
     Policy {
@@ -74,6 +80,11 @@ pub enum Command {
     },
     /// Describe durable strategy results; absent metrics remain unavailable.
     ResultSummary {
+        #[arg(long)]
+        strategy_id: String,
+    },
+    /// Read bounded scheduler evidence from the selected local strategy.
+    SchedulerObservation {
         #[arg(long)]
         strategy_id: String,
     },
@@ -249,6 +260,11 @@ pub enum WorkspaceCommand {
 
 #[derive(Subcommand)]
 pub enum PolicyCommand {
+    /// Prepare this runtime's policy for an existing stopped installation.
+    Prepare {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
     /// Run in the foreground; does not activate strategies or start an agent.
     Serve {
         #[arg(long)]
@@ -285,15 +301,32 @@ pub fn run_installation_command(cli: &Cli) -> Option<i32> {
             state_dir,
             warden_binary,
             warden_port,
+            enrolled_warden_sha256,
+            authorize_warden_sha256,
         } => {
             let binary = warden_binary.clone().map(Ok).unwrap_or_else(|| {
                 std::env::current_exe()
                     .map(|path| path.with_file_name("warden"))
                     .map_err(|_| "installation_executable_unavailable".to_string())
             });
-            binary
-                .and_then(|binary| crate::local_install::prepare(state_dir, &binary, *warden_port))
+            binary.and_then(|binary| {
+                if let (Some(enrolled), Some(candidate)) =
+                    (enrolled_warden_sha256, authorize_warden_sha256)
+                {
+                    crate::local_install::authorize_update(
+                        state_dir,
+                        &binary,
+                        *warden_port,
+                        enrolled,
+                        candidate,
+                    )?;
+                }
+                crate::local_install::prepare(state_dir, &binary, *warden_port)
+            })
         }
+        Command::Policy {
+            command: PolicyCommand::Prepare { state_dir },
+        } => crate::local_install::prepare_existing_policy(state_dir),
         Command::Policy {
             command: PolicyCommand::Launchd { command },
         } => run_policy_launchd(command),
@@ -451,6 +484,19 @@ pub enum JournalCommand {
     List,
     /// Export owner-scoped journal events as JSON on stdout.
     Export,
+    /// Export one bounded owner-scoped page. Cursor values are durable journal sequences.
+    ExportPage {
+        #[arg(long, default_value_t = 0)]
+        after_sequence: i64,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long, default_value_t = 65536)]
+        max_bytes: usize,
+        #[arg(long)]
+        horizon_sequence: Option<i64>,
+        #[arg(long)]
+        horizon_record_hash: Option<String>,
+    },
     /// Replay owner-scoped journal events and return deterministic counts.
     Replay,
     /// Return the authenticated owner's durable journal cursor.
@@ -1420,6 +1466,12 @@ pub async fn run_with_service(
                     Ok(service) => service,
                     Err(code) => return print_authentication_error(&code),
                 };
+            let compact_page = matches!(
+                &command,
+                Command::Journal {
+                    command: JournalCommand::ExportPage { .. }
+                }
+            );
             let command_name = command_name(&command);
             let response = if matches!(
                 command,
@@ -1448,10 +1500,14 @@ pub async fn run_with_service(
             } else {
                 output::success(response, command_name)
             };
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&output).expect("CLI output JSON")
-            );
+            if compact_page {
+                println!("{output}");
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&output).expect("CLI output JSON")
+                );
+            }
             i32::from(failed)
         }
     }
@@ -1940,14 +1996,32 @@ fn serve_mcp_stdio(
                             ),
                         }
                     } else if name == "tradeassembly.account.login"
+                        && args
+                            .get("no_browser")
+                            .is_some_and(|value| !value.is_boolean())
+                    {
+                        crate::mcp::tool_error(
+                            name,
+                            "invalid_arguments",
+                            "no_browser must be a boolean.",
+                            None,
+                        )
+                    } else if name == "tradeassembly.account.login"
                         || name == "tradeassembly.account.login.status"
                     {
                         let result = tokio::task::block_in_place(|| {
                             tokio::runtime::Handle::current().block_on(async {
                                 if let Some(onboarding) = onboarding.as_ref() {
                                     onboarding
-                                        .login(name == "tradeassembly.account.login")
+                                        .login(
+                                            name == "tradeassembly.account.login",
+                                            args["no_browser"] == true,
+                                        )
                                         .await
+                                } else if name == "tradeassembly.account.login"
+                                    && args["no_browser"] == true
+                                {
+                                    bootstrap.start_without_browser().await
                                 } else if name == "tradeassembly.account.login" {
                                     bootstrap.start().await
                                 } else {
@@ -2125,6 +2199,10 @@ fn execute_command_with_agent(
             crate::service::public_workspace::result_summary(service, &strategy_id)
                 .unwrap_or_else(|code| json!({"ok":false,"error":{"code":code}}))
         }
+        Command::SchedulerObservation { strategy_id } => {
+            crate::service::read_scheduler_handoff(service, &strategy_id)
+                .unwrap_or_else(|code| json!({"ok":false,"error":{"code":code}}))
+        }
         Command::Strategy { command } => match command {
             StrategyCommand::List => {
                 service
@@ -2172,6 +2250,32 @@ fn execute_command_with_agent(
             JournalCommand::Export => {
                 service
                     .handle_http_from_source("cli", "GET", "/journal/export", json!({}))
+                    .body
+            }
+            JournalCommand::ExportPage {
+                after_sequence,
+                limit,
+                max_bytes,
+                horizon_sequence,
+                horizon_record_hash,
+            } => {
+                let mut request = json!({
+                    "afterSequence": after_sequence,
+                    "limit": limit,
+                    "maxBytes": max_bytes
+                });
+                if let (Some(sequence), Some(record_hash)) = (horizon_sequence, horizon_record_hash)
+                {
+                    request["horizon"] = json!({
+                        "schema": "tradeassembly.local-archive-cursor.v1",
+                        "stream": "local.journal",
+                        "sequence": sequence,
+                        "recordHash": record_hash,
+                        "scope": "authenticated_owner"
+                    });
+                }
+                service
+                    .handle_http_from_source("cli", "GET", "/journal/export-page", request)
                     .body
             }
             JournalCommand::Replay => {
@@ -3780,6 +3884,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Journal { .. } => "journal",
         Command::Workspace { .. } => "workspace",
         Command::ResultSummary { .. } => "result-summary",
+        Command::SchedulerObservation { .. } => "scheduler-observation",
         Command::Providers { .. } => "providers",
         Command::Credentials { .. } => "credentials",
         Command::Account { .. } => "account",

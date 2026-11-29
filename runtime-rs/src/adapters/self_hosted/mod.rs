@@ -260,6 +260,8 @@ pub fn runtime_from_config_with_authority(
         )?,
     );
     Ok(ServiceRuntime {
+        research_capacity: None,
+        execution_capacity: None,
         storage: state.clone(),
         object_authorization: Arc::new(
             crate::adapters::object_authorization::StorageObjectAuthorization::new(state.clone()),
@@ -1336,6 +1338,26 @@ impl JournalPort for SelfHostedPostgresState {
 }
 
 impl SchedulerPort for SelfHostedPostgresState {
+    fn observe(
+        &self,
+        schedule_key: &str,
+    ) -> Result<Option<crate::schedule_observation::ScheduleObservation>, String> {
+        self.with_client(|client| {
+            client
+                .query_opt(
+                    "SELECT state, due_at_ms FROM runtime_schedules WHERE schedule_key=$1",
+                    &[&schedule_key],
+                )
+                .map(|row| {
+                    row.map(|row| crate::schedule_observation::ScheduleObservation {
+                        state: row.get(0),
+                        due_at_ms: row.get(1),
+                    })
+                })
+                .map_err(redacted_pg_error)
+        })
+    }
+
     fn schedule(&self, work: ScheduledWork) -> Result<(), String> {
         self.with_client(|client| {
             client.execute(
@@ -1578,6 +1600,25 @@ impl InboxRepository for SelfHostedPostgresState {
 }
 
 impl LeaseRepository for SelfHostedPostgresState {
+    fn current(&self, resource: &str) -> Result<Option<LeaseClaim>, String> {
+        self.with_client(|client| {
+            client
+                .query_opt(
+                    "SELECT owner, fencing_token, expires_at_ms FROM runtime_leases WHERE resource=$1 AND expires_at_ms > 0",
+                    &[&resource],
+                )
+                .map_err(redacted_pg_error)
+                .map(|row| {
+                    row.map(|row| LeaseClaim {
+                        resource: resource.to_string(),
+                        owner: row.get(0),
+                        fencing_token: row.get(1),
+                        expires_at_ms: row.get(2),
+                    })
+                })
+        })
+    }
+
     fn acquire(
         &self,
         resource: &str,
@@ -1613,8 +1654,8 @@ impl LeaseRepository for SelfHostedPostgresState {
     fn renew(&self, claim: &LeaseClaim, now_ms: i64, lease_ms: i64) -> Result<LeaseClaim, String> {
         self.with_client(|client| {
             let count = client.execute(
-                "UPDATE runtime_leases SET expires_at_ms=$4 WHERE resource=$1 AND owner=$2 AND fencing_token=$3",
-                &[&claim.resource, &claim.owner, &claim.fencing_token, &(now_ms + lease_ms)],
+                "UPDATE runtime_leases SET expires_at_ms=$4 WHERE resource=$1 AND owner=$2 AND fencing_token=$3 AND expires_at_ms > $5",
+                &[&claim.resource, &claim.owner, &claim.fencing_token, &(now_ms + lease_ms), &now_ms],
             ).map_err(redacted_pg_error)?;
             if count == 1 {
                 Ok(LeaseClaim {
@@ -1630,7 +1671,7 @@ impl LeaseRepository for SelfHostedPostgresState {
     fn release(&self, claim: &LeaseClaim) -> Result<(), String> {
         self.with_client(|client| {
             let count = client.execute(
-                "DELETE FROM runtime_leases WHERE resource=$1 AND owner=$2 AND fencing_token=$3",
+                "UPDATE runtime_leases SET expires_at_ms=0 WHERE resource=$1 AND owner=$2 AND fencing_token=$3 AND expires_at_ms > 0",
                 &[&claim.resource, &claim.owner, &claim.fencing_token],
             ).map_err(redacted_pg_error)?;
             if count == 1 {

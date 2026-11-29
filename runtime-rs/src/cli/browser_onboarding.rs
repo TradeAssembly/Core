@@ -76,11 +76,13 @@ pub(super) struct BrowserOnboarding {
 }
 
 impl BrowserOnboarding {
-    pub(super) async fn login(&self, start: bool) -> Result<Value, String> {
+    pub(super) async fn login(&self, start: bool, no_browser: bool) -> Result<Value, String> {
         if let Some(error) = self.profile_error.as_ref() {
             return Err(error.clone());
         }
-        if start {
+        if start && no_browser {
+            self.bootstrap.start_without_browser().await
+        } else if start {
             self.bootstrap.start().await
         } else {
             self.bootstrap.status().await
@@ -2415,6 +2417,25 @@ mod tests {
             json!({"onboardingId":result["onboardingId"]}),
         );
         assert_eq!(status["status"], "cancelled");
+    }
+
+    #[test]
+    fn broker_connect_without_profile_requires_explicit_environment_and_replays() {
+        let (_dir, c) = fixture();
+        let mut arguments = json!({"mode":"paper","idempotency_key":"broker-environment"});
+        let missing = invoke(&c, "tradeassembly.broker.connect", arguments.clone());
+        assert_eq!(missing["error"]["code"], "onboarding_environment_required");
+        arguments["environment"] = json!("staging");
+        let first = invoke(&c, "tradeassembly.broker.connect", arguments.clone());
+        assert_eq!(first["environment"], "staging");
+        assert_eq!(first["mode"], "paper");
+        assert!(first["onboardingId"].as_str().is_some());
+        assert_eq!(first["ready"], false);
+        let retry = invoke(&c, "tradeassembly.broker.connect", arguments.clone());
+        assert_eq!(first["onboardingId"], retry["onboardingId"]);
+        arguments["environment"] = json!("production");
+        let conflict = invoke(&c, "tradeassembly.broker.connect", arguments);
+        assert_eq!(conflict["error"]["code"], "onboarding_idempotency_conflict");
     }
 
     #[test]

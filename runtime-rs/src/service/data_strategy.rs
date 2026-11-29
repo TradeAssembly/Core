@@ -62,7 +62,7 @@ pub(super) fn program_for_content(
                 return Err("managed_plan_entry_admission_invalid".into());
             }
             if source.command.scope != content.scope
-                || super::selection_plans::template(service, &content.scope)?.is_none()
+                || super::selection_plans::schedulable_template(service, &content.scope)?.is_none()
             {
                 return Err("selection_plan_source_invalid".into());
             }

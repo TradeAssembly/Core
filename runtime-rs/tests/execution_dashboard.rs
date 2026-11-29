@@ -69,6 +69,78 @@ fn activate_with_orchestrator(
     activated.body["body"].clone()
 }
 
+fn scheduler_handoff(service: &TradeAssemblyService) -> Value {
+    execute_command(
+        service,
+        Cli::try_parse_from([
+            "tradeassembly",
+            "scheduler-observation",
+            "--strategy-id",
+            "strat_local_btc_demo",
+        ])
+        .unwrap()
+        .command,
+    )
+}
+
+#[test]
+fn scheduler_handoff_retains_owner_capture_and_tracks_terminal_and_external_activation() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = TradeAssemblyService::test_local(temp.path().join("handoff.db").to_string_lossy());
+    let owner = base.for_authenticated_invocation("test", "handoff-owner", None, None);
+    let other = base.for_authenticated_invocation("test", "other-owner", None, None);
+    let started = activate(&owner, "handoff-owner");
+    assert_eq!(started["status"], "active");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let capture = loop {
+        let capture = scheduler_handoff(&owner);
+        if capture["workerStatus"] == "observed"
+            && capture["checkpointId"].is_string()
+            && capture["checkpointId"] != started["run"]["checkpointId"]
+        {
+            break capture;
+        }
+        assert!(std::time::Instant::now() < deadline, "{capture}");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    assert_eq!(
+        capture["schemaVersion"],
+        "tradeassembly.core.scheduler-observation/v1"
+    );
+    assert_eq!(capture["activationId"], started["activationId"]);
+    assert!(capture["nextDueAtMs"].is_i64());
+    let observation_id = capture["worker"]["observationId"].as_str().unwrap();
+    assert!(observation_id.len() <= 160, "{observation_id}");
+    assert!(capture["worker"]["processBootId"].is_null());
+    assert_eq!(scheduler_handoff(&owner), capture);
+    assert_eq!(
+        scheduler_handoff(&base)["error"]["code"],
+        "scheduler_observation_owner_required"
+    );
+    assert_eq!(
+        scheduler_handoff(&other)["error"]["code"],
+        "object_not_available"
+    );
+
+    owner.handle_http(
+        "POST",
+        "/product/strategy-execution-activations/deactivate",
+        json!({"activationId":started["activationId"]}),
+    );
+    let stopped = scheduler_handoff(&owner);
+    assert_eq!(stopped["workerStatus"], "stopped");
+    assert!(stopped["worker"].is_null());
+    assert!(stopped["nextDueAtMs"].is_null());
+
+    let external = activate_with_orchestrator(&owner, "handoff-external", "external_agent");
+    let excluded = scheduler_handoff(&owner);
+    assert_eq!(excluded["activationId"], external["activationId"]);
+    assert_eq!(excluded["workerStatus"], "not_applicable");
+    assert!(excluded["worker"].is_null());
+    assert!(excluded["nextDueAtMs"].is_null());
+    assert!(excluded["checkpointId"].is_null());
+}
+
 #[test]
 fn authenticated_external_session_attaches_to_real_activation_and_rejects_other_owner() {
     let temp = tempfile::tempdir().unwrap();
@@ -407,7 +479,7 @@ fn namespace_count(service: &TradeAssemblyService, namespace: &str) -> usize {
 fn dashboard_uses_compact_audit_reference_while_replay_keeps_complete_evidence() {
     let db = test_db("compact-audit-reference");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let _ = activate(&service, "compact-audit-reference");
     put(
         &service,
@@ -574,7 +646,7 @@ fn execution_workspace_orders_saved_configs_by_durable_recency() {
 fn activation_replay_is_config_bound_and_initial_ledger_has_no_sample_evidence() {
     let db = test_db("activation-binding");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let first = activate(&service, "binding-first");
     let activation_id = first["activationId"].as_str().expect("activation id");
     let ledger = &first["run"]["ledger"];
@@ -651,7 +723,7 @@ fn activation_replay_is_config_bound_and_initial_ledger_has_no_sample_evidence()
 fn dashboard_query_is_pure_activation_scoped_and_evidence_derived() {
     let db = test_db("scope-and-truth");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let left = activate(&service, "left");
     let right = activate(&service, "right");
     let left_id = left["activationId"].as_str().expect("left activation");
@@ -825,6 +897,15 @@ fn dashboard_query_is_pure_activation_scoped_and_evidence_derived() {
     assert_eq!(positions.len(), 1, "{positions:#?}");
     assert_eq!(positions[0]["symbol"], "ETH/USD");
     assert_eq!(
+        response.body["execution"]["accountImpact"]["grossExposure"],
+        2350.0
+    );
+    assert_eq!(
+        response.body["execution"]["accountImpact"]["netExposure"],
+        2350.0
+    );
+
+    assert_eq!(
         response.body["execution"]["reconciliation"]["state"],
         "required"
     );
@@ -879,7 +960,7 @@ fn dashboard_query_is_pure_activation_scoped_and_evidence_derived() {
 fn dashboard_selection_and_cursor_are_consistent_across_interfaces() {
     let db = test_db("interface-parity");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let activation = activate(&service, "interfaces");
     let activation_id = activation["activationId"]
         .as_str()
@@ -995,7 +1076,7 @@ fn explicit_unknown_activation_does_not_fall_back_to_another_run() {
 fn audited_cancel_and_liquidate_are_idempotent_durable_and_activation_scoped() {
     let db = test_db("audited-controls");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let left = activate(&service, "controls-left");
     let right = activate(&service, "controls-right");
     let left_id = left["activationId"].as_str().expect("left activation");
@@ -1166,7 +1247,7 @@ fn audited_cancel_and_liquidate_are_idempotent_durable_and_activation_scoped() {
         "user_requested_paper_liquidation"
     );
 
-    let restarted = TradeAssemblyService::test_local(&db);
+    let restarted = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     assert_eq!(namespace_count(&restarted, "execution_control_outcomes"), 2);
     let workspace = restarted.handle_http(
         "POST",
@@ -1195,7 +1276,7 @@ fn audited_cancel_and_liquidate_are_idempotent_durable_and_activation_scoped() {
 fn external_plugin_cancel_and_liquidate_fail_closed_with_affected_refs() {
     let db = test_db("external-control-fail-closed");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let activation = activate(&service, "external-controls");
     let activation_id = activation["activationId"].as_str().expect("activation id");
     put(
@@ -1270,10 +1351,69 @@ fn external_plugin_cancel_and_liquidate_fail_closed_with_affected_refs() {
 }
 
 #[test]
+fn activation_only_manual_override_cannot_claim_item_handoff() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("item-handoff.db");
+    let db = db.to_str().unwrap();
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(db);
+    let activation = activate(&service, "manual-handoff");
+    let activation_id = activation["activationId"].as_str().expect("activation");
+    put(
+        &service,
+        "execution_orders",
+        "handoff-order",
+        json!({
+            "id": "handoff-order", "activation_id": activation_id, "status": "submitted",
+            "brokerExecution": "local-simulated",
+        }),
+    );
+    put(
+        &service,
+        "positions",
+        "handoff-position",
+        json!({
+            "id": "handoff-position", "activation_id": activation_id, "status": "open",
+        }),
+    );
+    let runtime = service.runtime();
+    let store = runtime.storage.as_ref();
+    let controls_before = store.list_json("execution_controls").unwrap();
+    let orders_before = store.list_json("execution_orders").unwrap();
+    let positions_before = store.list_json("positions").unwrap();
+    let request = json!({
+        "activationId": activation_id,
+        "action": "manual_override",
+        "idempotencyKey": "controls-durable-item-required",
+    });
+    let control_path = "/product/strategy-execution-activations/control";
+    let response = service.handle_http("POST", control_path, request.clone());
+    let outcome = &response.body["body"]["outcome"];
+    assert_eq!(outcome["status"], "rejected", "{:#}", response.body);
+    assert_eq!(
+        outcome["failureReason"],
+        "execution_item_handoff_unavailable"
+    );
+    assert_eq!(outcome["affected"]["orderRefs"], json!([]));
+    assert_eq!(outcome["affected"]["positionRefs"], json!([]));
+    assert_eq!(outcome["affected"]["generatedOrderRefs"], json!([]));
+    assert_eq!(
+        store.list_json("execution_controls").unwrap(),
+        controls_before
+    );
+    assert_eq!(store.list_json("execution_orders").unwrap(), orders_before);
+    assert_eq!(store.list_json("positions").unwrap(), positions_before);
+    let restart = TradeAssemblyService::test_local_with_explicit_execution_driver(db);
+    let replay = restart.handle_http("POST", control_path, request);
+    assert_eq!(replay.body["duplicate"], true, "{:#}", replay.body);
+    assert_eq!(replay.body["body"]["outcome"], *outcome);
+    assert_eq!(namespace_count(&restart, "execution_control_outcomes"), 1);
+}
+
+#[test]
 fn stop_and_emergency_stop_do_not_silently_cancel_or_liquidate() {
     let db = test_db("stop-semantics");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let normal = activate(&service, "normal-stop");
     let emergency = activate(&service, "emergency-stop");
     let normal_id = normal["activationId"].as_str().expect("normal activation");
@@ -1355,4 +1495,68 @@ fn stop_and_emergency_stop_do_not_silently_cancel_or_liquidate() {
     {
         assert_eq!(value["status"], "open");
     }
+}
+
+#[test]
+fn supervision_latest_window_preserves_forward_history_and_activation_scope() {
+    let db = test_db("latest-window");
+    let _ = std::fs::remove_file(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
+    let activation = activate(&service, "latest-window");
+    let id = activation["activationId"].as_str().unwrap();
+    // Seed durable observations beyond the former 100-event ceiling.
+    for sequence in 1001..=1125 {
+        for owner in [id, "foreign-activation"] {
+            let key = format!("{owner}:{sequence}");
+            put(
+                &service,
+                "execution_events",
+                &key,
+                json!({
+                    "eventId": key, "activationId": owner, "sequence": sequence,
+                    "eventType": "execution.tick.completed", "status": "completed",
+                }),
+            );
+        }
+    }
+    let count = namespace_count(&service, "execution_events");
+    let read = |extra: Value| {
+        let mut query =
+            json!({"strategyId":"strat_local_btc_demo", "activationId":id, "eventLimit":100});
+        query
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let response =
+            service.handle_http("POST", "/product/strategies/execution-workspace", query);
+        assert_eq!(response.status, 200, "{}", response.body);
+        response.body
+    };
+    let latest = read(json!({"eventWindow":"latest"}));
+    let events = latest["events"].as_array().unwrap();
+    assert_eq!(events.len(), 100);
+    assert_eq!(events[0]["sequence"], 1026);
+    assert_eq!(events[99]["sequence"], 1125);
+    assert!(events.iter().all(|event| event["activationId"] == id));
+    assert_eq!(latest["snapshot"]["cursor"]["nextSequence"], 1125);
+    let forward = read(json!({"afterSequence":1000}));
+    assert_eq!(forward["events"][0]["sequence"], 1001);
+    assert_eq!(forward["events"][99]["sequence"], 1100);
+    assert_eq!(
+        read(json!({"eventWindow":"latest", "afterSequence":1000}))["events"],
+        forward["events"]
+    );
+    assert_eq!(
+        read(json!({"eventWindow":"latest", "afterSequence":1125}))["events"],
+        json!([])
+    );
+    assert_eq!(
+        read(json!({"event_window":"latest", "eventLimit":500}))["events"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["sequence"],
+        1125
+    );
+    assert_eq!(namespace_count(&service, "execution_events"), count);
 }

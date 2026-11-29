@@ -15,6 +15,7 @@ mod agent_deployment;
 mod agent_orders;
 mod attribution_journal;
 mod backtest;
+mod backtest_batches;
 pub mod backtest_lifecycle;
 pub(crate) mod backtest_recomputations;
 mod broker_onboarding;
@@ -38,6 +39,8 @@ mod dataset_projections;
 mod default_free_plugins;
 mod derivatives;
 mod execution;
+mod research_admission;
+pub(crate) use execution::read_scheduler_handoff;
 mod external_agent_session;
 mod external_broker_evidence;
 mod fill_quality;
@@ -79,6 +82,7 @@ mod scheduler;
 pub mod selection_plans;
 pub mod session_dispatch;
 pub mod session_schedules;
+mod sharing;
 mod sightline;
 mod strategy;
 pub(crate) mod typed_backtest;
@@ -295,6 +299,7 @@ pub struct TradeAssemblyService {
     graph_metadata: Option<Arc<graph_metadata::GraphMetadata>>,
     // Restrictive, in-memory worker provenance; never caller supplied or stored.
     background_worker_job: Option<String>,
+    automatic_execution_worker: bool,
 }
 
 impl fmt::Debug for TradeAssemblyService {
@@ -385,6 +390,7 @@ impl TradeAssemblyService {
             package_validation_round: false,
             graph_metadata: None,
             background_worker_job: None,
+            automatic_execution_worker: true,
         };
         execution::resume_local_scheduler_workers(&service);
         session_dispatch::resume_local_workers(&service);
@@ -395,7 +401,30 @@ impl TradeAssemblyService {
     pub fn test_local(db: impl Into<String>) -> Self {
         let db = db.into();
         assert_test_database_is_owned(&db);
-        Self::test_local_with_config(RuntimeConfig::local(db))
+        Self::test_local_with_config(RuntimeConfig::local(db), true)
+    }
+
+    /// Construct an owned fixture that drives scheduler notices and observations explicitly.
+    #[doc(hidden)]
+    pub fn test_local_with_explicit_execution_driver(db: impl Into<String>) -> Self {
+        let db = db.into();
+        assert_test_database_is_owned(&db);
+        Self::test_local_with_config(RuntimeConfig::local(db), false)
+    }
+
+    /// Register an owned fixture before configuring its explicit driver and adapters.
+    #[doc(hidden)]
+    pub fn test_local_with_explicit_execution_adapter(
+        db: impl Into<String>,
+        configure: impl FnOnce(&mut ServiceRuntime),
+    ) -> Self {
+        let db = db.into();
+        assert_test_database_is_owned(&db);
+        let mut runtime = crate::adapters::local::test_runtime(db.clone());
+        configure(&mut runtime);
+        let mut service = Self::from_runtime(db, runtime);
+        service.automatic_execution_worker = false;
+        service
     }
 
     /// Mint a bounded cross-process fixture handoff for an already-owned test
@@ -446,6 +475,17 @@ impl TradeAssemblyService {
         token: impl AsRef<str>,
     ) -> Result<Self, String> {
         let db = db.into();
+        Self::register_test_local_handoff(&db, token)?;
+        Ok(Self::test_local(db))
+    }
+
+    /// Verify fixture ownership without constructing a runtime or starting workers.
+    #[doc(hidden)]
+    pub fn register_test_local_handoff(
+        db: impl Into<String>,
+        token: impl AsRef<str>,
+    ) -> Result<(), String> {
+        let db = db.into();
         let path = test_database_path(&db)?;
         let metadata = std::fs::metadata(&path).map_err(|_| "test_database_unavailable")?;
         let sidecar = test_database_handoff_path(&path);
@@ -478,7 +518,7 @@ impl TradeAssemblyService {
         let identity = test_database_identity(&metadata, &path);
         registry.insert(path, identity);
         drop(registry);
-        Ok(Self::test_local(db))
+        Ok(())
     }
 
     #[doc(hidden)]
@@ -487,10 +527,10 @@ impl TradeAssemblyService {
         assert_test_database_is_owned(&db);
         let mut config = RuntimeConfig::local(db);
         config.plugin_sandbox_allow_local_egress = true;
-        Self::test_local_with_config(config)
+        Self::test_local_with_config(config, true)
     }
 
-    fn test_local_with_config(config: RuntimeConfig) -> Self {
+    fn test_local_with_config(config: RuntimeConfig, automatic_execution_worker: bool) -> Self {
         broker_onboarding::initialize_process_observation();
         let mut config = config;
         config.oidc_profile = "oidc_test".to_string();
@@ -527,6 +567,7 @@ impl TradeAssemblyService {
             package_validation_round: false,
             graph_metadata: None,
             background_worker_job: None,
+            automatic_execution_worker,
         };
         execution::resume_local_scheduler_workers(&service);
         service
@@ -570,6 +611,7 @@ impl TradeAssemblyService {
             package_validation_round: false,
             graph_metadata: None,
             background_worker_job: None,
+            automatic_execution_worker: true,
         })
     }
 
@@ -600,6 +642,7 @@ impl TradeAssemblyService {
             package_validation_round: false,
             graph_metadata: None,
             background_worker_job: None,
+            automatic_execution_worker: true,
         }
     }
 
@@ -730,6 +773,15 @@ impl TradeAssemblyService {
             .collect()
     }
 
+    fn retain_command_response(envelope: &control_plane::ControlPlaneCommandEnvelope) -> bool {
+        // These reads always reproject consent. The command receipt records
+        // the audit status without retaining a copy of selected context.
+        !matches!(
+            envelope.command_name.as_str(),
+            "sightline.context.get" | "sightline.session.get"
+        )
+    }
+
     fn complete_prepared_command_with_body(
         &self,
         envelope: &Option<control_plane::ControlPlaneCommandEnvelope>,
@@ -742,7 +794,7 @@ impl TradeAssemblyService {
                 self.runtime.finance_authority.as_ref(),
                 envelope,
                 status,
-                body,
+                body.filter(|_| Self::retain_command_response(envelope)),
             )?;
         }
         Ok(())
@@ -904,6 +956,14 @@ impl TradeAssemblyService {
             Ok(claims) => claims,
             Err(_) => return Err(ServiceResponse::unauthorized("studio_identity_invalid")),
         };
+        // Typed execution and background work resolve this exact verified actor.
+        // Project only authenticated claims; never synthesize or extend expiry.
+        self.register_verified_invocation_identity(
+            &claims.subject,
+            &claims,
+            self.runtime.clock.now_ms(),
+        )
+        .map_err(|_| ServiceResponse::unauthorized("studio_identity_projection_unavailable"))?;
         let principal = auth::SessionPrincipal {
             provider: "oidc".to_string(),
             issuer: claims.issuer,
@@ -1179,6 +1239,11 @@ impl TradeAssemblyService {
         {
             return response;
         }
+        if let Some(refusal) =
+            providers::entitlement_preflight(self, &normalized_method, &normalized_path, &body)
+        {
+            return ServiceResponse::ok(refusal);
+        }
         if let Some(response) =
             backtest::preflight(self, &normalized_method, &normalized_path, &body)
         {
@@ -1188,6 +1253,11 @@ impl TradeAssemblyService {
             return response;
         }
         if let Some(response) = order_plans::management::preflight(self, &normalized_path, &body) {
+            return response;
+        }
+        if let Some(response) =
+            order_plans::management::ownership::preflight(self, &normalized_path, &body)
+        {
             return response;
         }
         if let Some(response) = order_plans::preflight(self, &normalized_path, &body) {
@@ -1262,6 +1332,11 @@ impl TradeAssemblyService {
         if normalized_method == "POST" && normalized_path == "/execution/recover-original" {
             return self.dispatch_http(method, path, body);
         }
+        if normalized_method == "POST" && normalized_path == sightline::REVOKE_SELECTION_PATH {
+            if let Some(code) = sightline::revoke_selection_refusal(self, &body) {
+                return ServiceResponse::forbidden(code);
+            }
+        }
         let body = self.enrich_control_plane_body(&normalized_path, body);
         let envelope = match control_plane::http_envelope(source_interface, method, path, &body) {
             Ok(envelope) => inherit_trusted_correlation(envelope, &body),
@@ -1291,6 +1366,24 @@ impl TradeAssemblyService {
                 envelope.clone(),
             )
         }) {
+            Ok(record)
+                if record.duplicate
+                    && envelope.side_effect_class.as_str() == "read"
+                    && matches!(
+                        normalized_path.as_str(),
+                        "/product/strategies/share-workspace"
+                            | "/product/share-snapshots/view"
+                            | "/product/share-snapshots/export"
+                    ) =>
+            {
+                // Preserve normal authentication/authority preparation, but
+                // recheck current grants and revocation on every snapshot read.
+            }
+            Ok(record) if record.duplicate && normalized_path == "/plugins/oauth/start" => {
+                // The audit response redacts the authorization URL. The owning
+                // OAuth handler rechecks the caller, request binding and expiry
+                // before returning the durable attempt without another start.
+            }
             Ok(record) if record.duplicate => {
                 return record
                     .response_status
@@ -1339,7 +1432,7 @@ impl TradeAssemblyService {
                 self.runtime.finance_authority.as_ref(),
                 &envelope,
                 response.status,
-                Some(response.body.clone()),
+                Self::retain_command_response(&envelope).then(|| response.body.clone()),
             )
         })
         .is_err()
@@ -1485,6 +1578,11 @@ impl TradeAssemblyService {
             }
             (
                 "POST",
+                control @ (order_plans::management::ownership::CONTROL
+                | order_plans::management::ownership::PREVIEW),
+            ) => order_plans::management::ownership::response(self, control, body),
+            (
+                "POST",
                 "/product/strategies/positions/register" | "/product/strategies/positions/advance",
             ) => order_plans::management::response(self, &normalized_path, body),
             ("GET", path) if path.starts_with("/product/strategies/positions/") => {
@@ -1544,18 +1642,14 @@ impl TradeAssemblyService {
             ("POST", "/product/strategies/management-windows/prepare") => {
                 management_windows::prepare_response(self, body)
             }
-            ("POST", "/product/strategies/session-schedules/prepare") => {
+            ("POST", session_schedules::PREPARE_PATH) => {
                 session_schedules::prepare_response(self, body)
             }
-            ("POST", "/product/strategies/session-schedules/get") => {
-                session_schedules::get_response(self, body)
-            }
-            ("POST", "/product/strategies/instrument-screens/create") => {
+            ("POST", session_schedules::GET_PATH) => session_schedules::get_response(self, body),
+            ("POST", instrument_screens::CREATE_PATH) => {
                 instrument_screens::create_response(self, body)
             }
-            ("POST", "/product/strategies/instrument-screens/get") => {
-                instrument_screens::read_response(self, body)
-            }
+            ("POST", instrument_screens::GET_PATH) => instrument_screens::read_response(self, body),
             ("POST", "/product/strategies/data-collections/create") => {
                 data_collections::create_response(self, body)
             }
@@ -1591,6 +1685,9 @@ impl TradeAssemblyService {
             ("GET", "/ready") => ServiceResponse::ok(json!({"status": "ready"})),
             ("GET", "/workspace/shell") => ServiceResponse::ok(self.workspace_shell()),
             ("GET", "/workspace") => ServiceResponse::ok(self.workspace()),
+            ("GET", "/workspace/operational") => {
+                ServiceResponse::ok(workspace::operational_workspace(self))
+            }
             ("POST", "/graphql") => ServiceResponse::ok(self.execute_graphql(body)),
             ("POST", "/demo/btc-exit") => ServiceResponse::ok(self.seed_btc_demo()),
             ("POST", "/demo/reset") | ("POST", "/demo/reset-btc") => {
@@ -1611,11 +1708,16 @@ impl TradeAssemblyService {
                 }
             }
             ("GET", "/strategies") => ServiceResponse::ok(json!(self.strategies())),
+            ("POST", "/product/strategies/preview-import") => strategy::preview_import(&body),
             ("POST", "/strategies") | ("POST", "/product/strategies/create") => {
                 let result = self.create_strategy(body);
                 if result["ok"].as_bool() == Some(false) {
+                    let code = result["error"]["code"]
+                        .as_str()
+                        .filter(|code| code.starts_with("strategy_import_"))
+                        .unwrap_or("strategy_draft_invalid");
                     ServiceResponse::bad_request_with_details(
-                        "strategy_draft_invalid",
+                        code,
                         json!({
                             "validation": result["body"]["validation"],
                             "persistenceViolations": result["body"]["persistenceViolations"],
@@ -1664,6 +1766,9 @@ impl TradeAssemblyService {
             }
             ("POST", "/product/sightline/presence/update") => {
                 ServiceResponse::ok(sightline::update_presence(self, body))
+            }
+            ("POST", sightline::REVOKE_SELECTION_PATH) => {
+                ServiceResponse::ok(sightline::revoke_selection(self, body))
             }
             ("POST", "/product/sightline/navigation/request") => {
                 ServiceResponse::ok(sightline::request_navigation(self, body))
@@ -1740,9 +1845,12 @@ impl TradeAssemblyService {
             ("POST", "/entitlements/deny") => {
                 ServiceResponse::ok(providers::deny_entitlement(self, body))
             }
+            ("POST", providers::SCOPED_DENY_PATH) => {
+                ServiceResponse::ok(providers::deny_instance_entitlement(self, body))
+            }
             ("GET", "/entitlements") => ServiceResponse::ok(providers::list_entitlements(self)),
             ("DELETE", path) if path.starts_with("/entitlements/") => {
-                ServiceResponse::ok(providers::revoke_entitlement(self, path_id(path)))
+                ServiceResponse::ok(providers::revoke_entitlement(self, path_id(path), &body))
             }
             ("POST", "/entitlements/grant") => {
                 ServiceResponse::ok(providers::grant_entitlement(self, body))
@@ -1933,6 +2041,20 @@ impl TradeAssemblyService {
                     json!({"path": path, "workspacePrimitive": "plugins"}),
                 )
             }
+            ("POST", "/backtest-batches") => backtest_batches::create(self, body),
+            ("GET", "/backtest-batches") => backtest_batches::list(self, &body),
+            ("GET", path) if path.starts_with("/backtest-batches/") => {
+                backtest_batches::get(self, path.trim_start_matches("/backtest-batches/"))
+            }
+            ("POST", path)
+                if path.starts_with("/backtest-batches/") && path.ends_with("/process") =>
+            {
+                backtest_batches::process(
+                    self,
+                    path.trim_start_matches("/backtest-batches/")
+                        .trim_end_matches("/process"),
+                )
+            }
             ("POST", "/strategies/{strategy_id}/backtests") | ("POST", "/backtests") => {
                 backtest_lifecycle::create(self, body)
             }
@@ -2033,11 +2155,14 @@ impl TradeAssemblyService {
                     .unwrap_or("reportJson"),
             ),
             ("POST", "/robustness-runs") => robustness::create(self, body),
-            ("POST", "/robustness-runs:process") => robustness::process(
+            ("POST", "/robustness-runs:process") => robustness::process_request(
                 self,
                 body.get("worker")
                     .and_then(Value::as_str)
                     .unwrap_or("local-robustness-worker"),
+                body.get("runId")
+                    .or_else(|| body.get("run_id"))
+                    .and_then(Value::as_str),
             ),
             ("GET", "/robustness-runs") => robustness::list(self),
             ("GET", path) if path.starts_with("/robustness-runs/") && path.ends_with("/report") => {
@@ -2140,7 +2265,7 @@ impl TradeAssemblyService {
             ("GET", "/research/sweeps") => ServiceResponse::ok(json!(research::list_sweeps(self))),
             ("POST", "/research/sweeps") => robustness::create(self, body),
             ("POST", "/product/strategies/research/promote-to-paper") => {
-                ServiceResponse::ok(api_result(research::promote_to_paper(&body)))
+                ServiceResponse::ok(api_result(research::promote_to_paper(self, &body)))
             }
             ("POST", "/run") | ("POST", "/product/run-center/run-once") => {
                 orders::run_once_response(self, body)
@@ -2278,6 +2403,7 @@ impl TradeAssemblyService {
             },
             ("GET", "/journal/cursor") => journal_view::cursor(self),
             ("GET", "/journal/export") => journal_view::export(self),
+            ("GET", "/journal/export-page") => journal_view::export_page(self, body),
             ("POST", "/journal/replay") => replay::journal_replay(self),
             ("POST", "/journal/replay-report") => replay::journal_replay(self),
             ("POST", "/journal/replay-harness") => replay::journal_replay_harness(self, body),
@@ -2370,7 +2496,13 @@ impl TradeAssemblyService {
                 credentials::test(self, &provider_ref_from(&body), body),
             )),
             ("POST", "/product/strategies/research-workspace") => {
-                ServiceResponse::ok(self.research_workspace(&strategy_id_from(&body)))
+                ServiceResponse::ok(research::workspace_projection(
+                    self,
+                    &strategy_id_from(&body),
+                    body.get("includeJournal")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                ))
             }
             ("POST", "/product/research/rollup") => ServiceResponse::ok(research::rollup(self)),
             ("POST", "/product/alerts/center") => ServiceResponse::ok(json!({
@@ -2392,19 +2524,11 @@ impl TradeAssemblyService {
             ("POST", "/product/discover-workspace") => ServiceResponse::ok(
                 json!({"starters": demos::demo_descriptors().into_iter().map(|item| json!({"id": item.id, "title": item.title})).collect::<Vec<_>>(), "proofPackages": []}),
             ),
-            ("POST", "/product/strategies/share-workspace") => ServiceResponse::ok(
-                json!({"strategy": self.strategy_value(&strategy_id_from(&body)), "snapshots": [], "evidence": workspace_evidence(self)}),
-            ),
-            ("POST", "/product/strategies/share-snapshots/create") => {
-                ServiceResponse::error(501, "durable_share_snapshots_unavailable", false)
-            }
-            ("POST", "/product/strategies/share-snapshots/revoke") => {
-                ServiceResponse::error(404, "snapshot_unavailable", false)
-            }
+            ("POST", "/product/strategies/share-workspace") => sharing::workspace(self, body),
+            ("POST", "/product/strategies/share-snapshots/create") => sharing::create(self, body),
+            ("POST", "/product/strategies/share-snapshots/revoke") => sharing::revoke(self, body),
             ("POST", "/product/share-snapshots/view")
-            | ("POST", "/product/share-snapshots/export") => {
-                ServiceResponse::error(404, "snapshot_unavailable", false)
-            }
+            | ("POST", "/product/share-snapshots/export") => sharing::view(self, body),
             ("POST", "/product/reports/envelope") => {
                 let kind = body
                     .get("kind")
@@ -2488,6 +2612,37 @@ impl TradeAssemblyService {
     ) -> Value {
         let op = graphql_operation_name(&request);
         let request = self.enrich_graphql_request(&request, &op);
+        if op == "RevokeSightlineSelection" {
+            if let Some(code) = sightline::revoke_selection_refusal(self, &request["variables"]) {
+                return json!({"errors": [{"message": code}]});
+            }
+        }
+        if let Some(response) = graphql_control_route(&op).and_then(|path| {
+            order_plans::management::ownership::preflight(self, path, &request["variables"])
+        }) {
+            return json!({"errors": [{"message": graphql_error_code(&response.body)}]});
+        }
+        let entitlement_refusal = match op.as_str() {
+            "DenyEntitlementOverride" => providers::entitlement_preflight(
+                self,
+                "POST",
+                providers::SCOPED_DENY_PATH,
+                &request["variables"],
+            ),
+            "RevokeEntitlementOverride" => providers::entitlement_preflight(
+                self,
+                "DELETE",
+                &format!(
+                    "/entitlements/{}",
+                    request["variables"]["grantId"].as_str().unwrap_or_default()
+                ),
+                &request["variables"],
+            ),
+            _ => None,
+        };
+        if let Some(refusal) = entitlement_refusal {
+            return json!({"data": {graphql_field(&op): refusal}});
+        }
         if let Some(path) = graphql_object_authorization_route(&op) {
             let variables = request
                 .get("variables")
@@ -2500,6 +2655,17 @@ impl TradeAssemblyService {
                 path,
                 &authorization_body,
             ) {
+                if matches!(
+                    op.as_str(),
+                    "CreateBacktestBatch"
+                        | "BacktestBatches"
+                        | "BacktestBatch"
+                        | "ProcessBacktestBatch"
+                ) {
+                    let code = service_error_code(&response.body)
+                        .unwrap_or_else(|| "object_not_available".into());
+                    return json!({"errors":[{"message":code,"extensions":{"code":code}}]});
+                }
                 return response.body;
             }
         }
@@ -2528,6 +2694,24 @@ impl TradeAssemblyService {
         }
         let current_envelope = control_plane::graphql_envelope(&request)
             .map(|envelope| inherit_trusted_graphql_correlation(envelope, &request));
+        if let Some(
+            path @ (instrument_screens::CREATE_PATH
+            | instrument_screens::GET_PATH
+            | session_schedules::PREPARE_PATH
+            | session_schedules::GET_PATH),
+        ) = graphql_control_route(&op)
+        {
+            let Ok(envelope) = &current_envelope else {
+                return json!({"errors": [{"message": "command_envelope_invalid"}]});
+            };
+            let variables = with_control_plane_metadata(request["variables"].clone(), envelope);
+            // Both receipt families recheck currentness before replaying a cached response.
+            if let Some(response) = instrument_screens::preflight(self, path, &variables)
+                .or_else(|| session_schedules::preflight(self, path, &variables))
+            {
+                return json!({"errors": [{"message": graphql_error_code(&response.body)}]});
+            }
+        }
         if let Ok(envelope) = &current_envelope {
             match research::cached_metadata_projection(
                 self,
@@ -2558,6 +2742,7 @@ impl TradeAssemblyService {
                     // current durable state rather than replaying a previous snapshot.
                     Some(envelope)
                 }
+                Ok(record) if record.duplicate && op == "StartPluginOAuth" => Some(envelope),
                 Ok(record) if record.duplicate => {
                     return record
                         .response_status
@@ -2629,6 +2814,22 @@ impl TradeAssemblyService {
                 json!({"strategy": self.strategy_value(&strategy_id), "versions": [{"id": "ver_local", "version": 1, "spec": spec::btc_exit_demo_spec_payload()}]})
             }
             "StrategyBuilder" => self.builder_state(&strategy_id),
+            "InstrumentScreen" => {
+                self.dispatch_http("POST", instrument_screens::GET_PATH, variables)
+                    .body
+            }
+            "CreateInstrumentScreen" => {
+                self.dispatch_http("POST", instrument_screens::CREATE_PATH, variables)
+                    .body
+            }
+            "SessionSchedule" => {
+                self.dispatch_http("POST", session_schedules::GET_PATH, variables)
+                    .body
+            }
+            "PrepareSessionSchedule" => {
+                self.dispatch_http("POST", session_schedules::PREPARE_PATH, variables)
+                    .body
+            }
             "StrategyContractMetadata" => json!({
                 "stages": self.dispatch_http("GET", "/strategy/contracts/stages", json!({})).body,
                 "substeps": self.dispatch_http("GET", "/strategy/contracts/substeps", json!({})).body,
@@ -2883,6 +3084,10 @@ impl TradeAssemblyService {
                 )
                 .body
             }
+            "DenyEntitlementOverride" => {
+                self.dispatch_http("POST", providers::SCOPED_DENY_PATH, variables)
+                    .body
+            }
             "RevokeEntitlementOverride" => {
                 self.dispatch_http(
                     "DELETE",
@@ -2893,6 +3098,10 @@ impl TradeAssemblyService {
                     variables,
                 )
                 .body
+            }
+            "PreviewStrategyImport" => {
+                self.dispatch_http("POST", "/product/strategies/preview-import", variables)
+                    .body
             }
             "CreateStrategy" => {
                 self.dispatch_http("POST", "/product/strategies/create", variables)
@@ -2972,6 +3181,10 @@ impl TradeAssemblyService {
             }
             "SightlineGetContext" => {
                 self.dispatch_http("POST", "/product/sightline/context/get", variables)
+                    .body
+            }
+            "RevokeSightlineSelection" => {
+                self.dispatch_http("POST", sightline::REVOKE_SELECTION_PATH, variables)
                     .body
             }
             "ConnectSightlineAgent" => {
@@ -3057,6 +3270,17 @@ impl TradeAssemblyService {
                 )
                 .body
             }
+            "CreateBacktestBatch" => {
+                backtest_batches::create(self, nested_graphql_request(&variables)).body
+            }
+            "BacktestBatches" => backtest_batches::list(self, &variables).body,
+            "BacktestBatch" => {
+                backtest_batches::get(self, variables["batchId"].as_str().unwrap_or_default()).body
+            }
+            "ProcessBacktestBatch" => {
+                backtest_batches::process(self, variables["batchId"].as_str().unwrap_or_default())
+                    .body
+            }
             "BacktestRuns" => self.dispatch_http("GET", "/backtests", variables).body,
             "BacktestRun" => {
                 backtest_lifecycle::get(self, variables["runId"].as_str().unwrap_or_default()).body
@@ -3103,20 +3327,14 @@ impl TradeAssemblyService {
                 robustness::report(self, variables["runId"].as_str().unwrap_or_default()).body
             }
             "ProcessRobustnessRun" => {
-                let run_id = variables["runId"].as_str().unwrap_or_default().to_string();
-                if let Err(response) = self.require_object("robustness_run", &run_id) {
-                    response.body
-                } else {
-                    let mut worker_service = self.clone();
-                    worker_service.invocation_principal = None;
-                    let processed =
-                        worker_service.dispatch_http("POST", "/robustness-runs:process", variables);
-                    if processed.body["runId"].as_str() == Some(run_id.as_str()) {
-                        processed.body
-                    } else {
-                        robustness::get(self, &run_id).body
-                    }
-                }
+                robustness::process_request(
+                    self,
+                    variables["worker"]
+                        .as_str()
+                        .unwrap_or("studio-local-robustness-worker"),
+                    Some(variables["runId"].as_str().unwrap_or_default()),
+                )
+                .body
             }
             "CancelRobustnessRun" => {
                 let run_id = variables["runId"].as_str().unwrap_or_default().to_string();
@@ -3451,6 +3669,14 @@ impl TradeAssemblyService {
                 self.dispatch_http(
                     "POST",
                     "/product/strategy-execution-activations/activate",
+                    variables,
+                )
+                .body
+            }
+            "ControlManagedPosition" | "PreviewManagedPositionReassignment" => {
+                self.dispatch_http(
+                    "POST",
+                    graphql_control_route(&op).unwrap_or_default(),
                     variables,
                 )
                 .body
@@ -3800,7 +4026,11 @@ impl TradeAssemblyService {
             {
                 if matches!(
                     name,
-                    "tradeassembly.strategy.option_selection.create"
+                    "tradeassembly.backtest.batch.create"
+                        | "tradeassembly.backtest.batch.list"
+                        | "tradeassembly.backtest.batch.get"
+                        | "tradeassembly.backtest.batch.process"
+                        | "tradeassembly.strategy.option_selection.create"
                         | "tradeassembly.strategy.data_collection.create"
                         | "tradeassembly.strategy.order_plan.prepare"
                         | "tradeassembly.strategy.order_plan.reserve"
@@ -3926,6 +4156,21 @@ impl TradeAssemblyService {
         // a newly completed run instead of replaying a cached pre-completion error.
         // Explicit caller idempotency keys keep their existing replay semantics.
         let mut arguments = arguments;
+        if name == "tradeassembly.strategy.draft.select_node"
+            && arguments.get("idempotency_key").is_none()
+            && arguments.get("idempotencyKey").is_none()
+        {
+            let id = strategy_id_from(&arguments);
+            let draft = strategy::draft_value(self, &id);
+            let node = arguments
+                .get("node_ref")
+                .or_else(|| arguments.get("nodeRef"));
+            let binding = json!([id, draft["draftHash"], node]);
+            if let Ok(bytes) = serde_json_canonicalizer::to_vec(&binding) {
+                arguments["idempotency_key"] =
+                    json!(format!("strategy-selection:{:x}", Sha256::digest(bytes)));
+            }
+        }
         if name == "tradeassembly.backtest.export"
             && arguments.get("idempotency_key").is_none()
             && arguments.get("idempotencyKey").is_none()
@@ -3979,6 +4224,11 @@ impl TradeAssemblyService {
                     self.runtime.finance_authority.as_ref(),
                     envelope.clone(),
                 ) {
+                    Ok(record)
+                        if record.duplicate && name == "tradeassembly.plugin.oauth.start" =>
+                    {
+                        Some(envelope)
+                    }
                     Ok(record) if record.duplicate => {
                         return record
                             .response_status
@@ -4170,7 +4420,13 @@ impl TradeAssemblyService {
             "tradeassembly.strategy.draft.select_node" => {
                 self.select_strategy_semantic_node(arguments)
             }
-            "tradeassembly.strategy.draft.propose_patch" => self.propose_strategy_patch(arguments),
+            "tradeassembly.strategy.draft.propose_patch" => {
+                let mut args = arguments;
+                // Preserve the authenticated principal, but identify the actual
+                // proposing surface rather than presenting agent edits as human edits.
+                args["actor"]["kind"] = json!("agent");
+                self.propose_strategy_patch(args)
+            }
             "tradeassembly.strategy.draft.review_patch"
             | "tradeassembly.strategy.draft.apply_patch" => {
                 let mut args = arguments;
@@ -4439,6 +4695,48 @@ impl TradeAssemblyService {
                     payload,
                 );
             }
+            "tradeassembly.backtest.batch.create"
+            | "tradeassembly.backtest.batch.list"
+            | "tradeassembly.backtest.batch.get"
+            | "tradeassembly.backtest.batch.process" => {
+                let response = match name {
+                    "tradeassembly.backtest.batch.create" => backtest_batches::create(
+                        self,
+                        json!({"requests":arguments["requests"],"idempotencyKey":arguments["idempotency_key"]}),
+                    ),
+                    "tradeassembly.backtest.batch.list" => backtest_batches::list(
+                        self,
+                        &json!({"strategyId":arguments["strategy_id"]}),
+                    ),
+                    "tradeassembly.backtest.batch.get" => backtest_batches::get(
+                        self,
+                        arguments["batch_id"].as_str().unwrap_or_default(),
+                    ),
+                    _ => backtest_batches::process(
+                        self,
+                        arguments["batch_id"].as_str().unwrap_or_default(),
+                    ),
+                };
+                let payload = if response.status >= 400 {
+                    mcp::tool_error_with_retryability(
+                        name,
+                        service_error_code(&response.body)
+                            .as_deref()
+                            .unwrap_or("backtest_batch_refused"),
+                        "The research batch request could not be completed.",
+                        Some(json!({"httpStatus":response.status})),
+                        response.body["error"]["retryable"] == true,
+                    )
+                } else {
+                    mcp::call_tool_with_payload(name, response.body)
+                };
+                return self.complete_mcp_command_or_error(
+                    name,
+                    &command_envelope,
+                    response.status,
+                    payload,
+                );
+            }
             "tradeassembly.backtest.run" => {
                 backtest_lifecycle::create(self, nested_graphql_request(&arguments)).body
             }
@@ -4510,18 +4808,40 @@ impl TradeAssemblyService {
             }
 
             "tradeassembly.robustness.run" => {
-                robustness::create(self, nested_graphql_request(&arguments)).body
+                let response = robustness::create(self, nested_graphql_request(&arguments));
+                if response.status >= 400 {
+                    let payload = mcp::tool_error_with_retryability(
+                        name,
+                        service_error_code(&response.body)
+                            .as_deref()
+                            .unwrap_or("research_admission_refused"),
+                        "The research study request could not be completed.",
+                        Some(json!({"httpStatus":response.status})),
+                        response.body["error"]["retryable"] == true,
+                    );
+                    return self.complete_mcp_command_or_error(
+                        name,
+                        &command_envelope,
+                        response.status,
+                        payload,
+                    );
+                }
+                response.body
             }
             "tradeassembly.robustness.list" => robustness::list(self).body,
             "tradeassembly.robustness.get" => {
                 robustness::get(self, arguments["run_id"].as_str().unwrap_or_default()).body
             }
             "tradeassembly.robustness.process" => {
-                robustness::process(
+                robustness::process_request(
                     self,
                     arguments["worker"]
                         .as_str()
                         .unwrap_or("local-robustness-worker"),
+                    arguments
+                        .get("run_id")
+                        .or_else(|| arguments.get("runId"))
+                        .and_then(Value::as_str),
                 )
                 .body
             }
@@ -5281,11 +5601,14 @@ fn validate_mcp_publish_arguments(name: &str, arguments: &Value) -> Option<Value
 pub const GRAPHQL_OPERATIONS: &[&str] = &[
     "LocalWorkspace",
     "StrategyLibrary",
+    "PreviewStrategyImport",
     "StrategyHome",
     "StrategyDetail",
     "StrategyInstrumentContext",
     "StrategyVersionHistory",
     "StrategyBuilder",
+    "InstrumentScreen",
+    "SessionSchedule",
     "StrategyContractMetadata",
     "StrategyResearch",
     "StrategyResearchWorkspace",
@@ -5339,10 +5662,13 @@ pub const GRAPHQL_OPERATIONS: &[&str] = &[
     "DisconnectPluginOAuth",
     "RevokePluginCredentials",
     "RefreshPluginHealth",
+    "DenyEntitlementOverride",
     "RevokeEntitlementOverride",
     "CreateStrategy",
     "CreateStrategyAiDraft",
     "SaveBuilderDraft",
+    "CreateInstrumentScreen",
+    "PrepareSessionSchedule",
     "SelectStrategySemanticNode",
     "ProposeStrategyPatch",
     "ReviewStrategyPatch",
@@ -5354,6 +5680,7 @@ pub const GRAPHQL_OPERATIONS: &[&str] = &[
     "ShareSightlineSelection",
     "SightlineGetContext",
     "ConnectSightlineAgent",
+    "RevokeSightlineSelection",
     "SightlineUpdatePresence",
     "SightlineCreateProposal",
     "SightlineRequestApproval",
@@ -5405,6 +5732,8 @@ pub const GRAPHQL_OPERATIONS: &[&str] = &[
     "SaveExecutionConfig",
     "ActivationReadiness",
     "ActivateExecution",
+    "ControlManagedPosition",
+    "PreviewManagedPositionReassignment",
     "ControlStrategyExecution",
     "DeactivateStrategyExecution",
     "UpdateProviderInstance",
@@ -5414,6 +5743,10 @@ pub const GRAPHQL_OPERATIONS: &[&str] = &[
     "CreateStrategyShareSnapshot",
     "RevokeStrategyShareSnapshot",
     "RunBacktest",
+    "CreateBacktestBatch",
+    "BacktestBatches",
+    "BacktestBatch",
+    "ProcessBacktestBatch",
     "CreateRobustnessRun",
     "ProcessRobustnessRun",
     "CancelRobustnessRun",
@@ -5556,6 +5889,8 @@ type Query {
   strategyInstrumentContext(strategyId: String!): JSON!
   strategyVersionHistory(strategyId: String!): JSON!
   strategyBuilder(strategyId: String!): JSON!
+  instrumentScreen(selectionId: String!): JSON!
+  sessionSchedule(occurrenceId: String!): JSON!
   strategyContractMetadata: JSON!
   strategyResearchWorkspace(strategyId: String!): JSON!
   strategyExecutionWorkspace(strategyId: String!): JSON!
@@ -5565,6 +5900,8 @@ type Query {
   datasetIngestionGet(ingestionId: String!): JSON!
   datasetIngestionStatus(ingestionId: String!): JSON!
   verifyDatasetIngestion(ingestionId: String!): JSON!
+  backtestBatches(strategyId: String!): JSON!
+  backtestBatch(batchId: String!): JSON!
   backtestRuns: JSON!
   backtestRun(runId: String!): JSON!
   backtestReport(runId: String!): JSON!
@@ -5614,10 +5951,13 @@ type Mutation {
   disconnectPluginOAuth(instanceRef: String!, idempotencyKey: String): JSON!
   revokePluginCredentials(instanceRef: String!, idempotencyKey: String): JSON!
   refreshPluginHealth(instanceRef: String!, idempotencyKey: String): JSON!
+  denyEntitlementOverride(pluginInstanceRef: String!, capability: String!, expiresAt: String): JSON!
   revokeEntitlementOverride(grantId: String!): JSON!
   createStrategy(mode: String!, templateId: String, name: String): JSON!
   createStrategyAiDraft(strategyId: String, brief: String!, market: String, horizon: String): JSON!
   saveBuilderDraft(strategyId: String!, name: String!, spec: JSON, capabilityBindings: JSON): JSON!
+  createInstrumentScreen(screen: JSON!, idempotencyKey: String!): JSON!
+  prepareSessionSchedule(schedule: JSON!, idempotencyKey: String!): JSON!
   selectStrategySemanticNode(strategyId: String!, nodeRef: String!): JSON!
   proposeStrategyPatch(strategyId: String!, expectedDraftHash: String, selectionRef: String, specPatch: JSON, summary: String, actor: JSON, purpose: String, evidenceRefs: JSON): JSON!
   reviewStrategyPatch(strategyId: String!, proposalId: String!, decision: String!, actor: JSON): JSON!
@@ -5625,7 +5965,8 @@ type Mutation {
   publishSightlineStrategyEditorSurface(strategyId: String!, route: String): JSON!
   publishSightlineStudioSurface(route: String!): JSON!
   setSightlineSelection(strategyId: String, surfaceId: String, nodeId: String, nodeRef: String, shared: Boolean, actor: JSON): JSON!
-  shareSightlineSelection(strategyId: String!, selectionId: String, actor: JSON): JSON!
+  shareSightlineSelection(strategyId: String, selectionId: String, surfaceId: String, expectedRevocationId: String, idempotencyKey: String, actor: JSON): JSON!
+  revokeSightlineSelection(surfaceId: String!, selectionId: String!, idempotencyKey: String): JSON!
   connectSightlineAgent(strategyId: String, agentId: String, displayName: String, capabilities: JSON): JSON!
   sightlineUpdatePresence(strategyId: String, actor: JSON, state: String): JSON!
   sightlineCreateProposal(strategyId: String!, selectionId: String, summary: String, purpose: String, patch: JSON!, actor: JSON, sightlineRefs: JSON): JSON!
@@ -5677,6 +6018,8 @@ type Mutation {
   observeStudioSetup(instanceRef: String!, mode: String!, idempotencyKey: String!): JSON!
   cancelBacktest(runId: String!, idempotencyKey: String): JSON!
   retryBacktest(runId: String!, idempotencyKey: String): JSON!
+  createBacktestBatch(request: JSON!): JSON!
+  processBacktestBatch(batchId: String!): JSON!
   processBacktest(runId: String!, worker: String): JSON!
   replayBacktest(runId: String!): JSON!
   backtestReportExport(backtestId: String!, exportKind: String): JSON!
@@ -5684,8 +6027,10 @@ type Mutation {
   activationReadiness(configId: String!): JSON!
   activateExecution(configId: String, strategyId: String, acknowledgementIds: [String!]): JSON!
   controlStrategyExecution(activationId: String!, action: String!, idempotencyKey: String): JSON!
+  controlManagedPosition(control: JSON!, idempotencyKey: String!): JSON!
+  previewManagedPositionReassignment(control: JSON!, idempotencyKey: String!): JSON!
   deactivateStrategyExecution(activationId: String!): JSON!
-  schedulerRun(activationId: String, intervalSeconds: Int, maxCycles: Int): JSON!
+  schedulerRun(activationId: String, intervalSeconds: Int, maxCycles: Int, sessionDispatch: JSON, accountMode: String, idempotencyKey: String): JSON!
 }
 "#
 }
@@ -5781,6 +6126,12 @@ fn control_plane_needs_execution_context(path: &str) -> bool {
 
 fn graphql_control_route(operation: &str) -> Option<&'static str> {
     match operation {
+        "ControlManagedPosition" => Some(order_plans::management::ownership::CONTROL),
+        "PreviewManagedPositionReassignment" => Some(order_plans::management::ownership::PREVIEW),
+        "InstrumentScreen" => Some(instrument_screens::GET_PATH),
+        "CreateInstrumentScreen" => Some(instrument_screens::CREATE_PATH),
+        "SessionSchedule" => Some(session_schedules::GET_PATH),
+        "PrepareSessionSchedule" => Some(session_schedules::PREPARE_PATH),
         "CreateDatasetIngestion" => Some("/dataset-ingestions"),
         "CancelDatasetIngestion" => Some("/dataset-ingestions/{ingestion_id}/cancel"),
         "InstallPluginManifest" => Some("/plugins/manifests"),
@@ -5798,7 +6149,8 @@ fn graphql_control_route(operation: &str) -> Option<&'static str> {
         "DisconnectPluginOAuth" => Some("/plugins/oauth/disconnect"),
         "RevokePluginCredentials" => Some("/plugins/instances/{instance_ref}/credentials"),
         "RefreshPluginHealth" => Some("/plugins/instances/{instance_ref}/health:refresh"),
-        "RevokeEntitlementOverride" => Some("/entitlements/{grant_id}"),
+        "DenyEntitlementOverride" => Some(providers::SCOPED_DENY_PATH),
+        "RevokeEntitlementOverride" => Some(providers::REVOKE_OVERRIDE_ROUTE),
         "PublishStrategy" => Some("/product/strategies/publish"),
         "SightlineSessionState" => Some("/product/sightline/session-state"),
         "PublishSightlineStrategyEditorSurface" => {
@@ -5809,6 +6161,7 @@ fn graphql_control_route(operation: &str) -> Option<&'static str> {
         "ShareSightlineSelection" => Some("/product/sightline/selections/share"),
         "SightlineGetContext" => Some("/product/sightline/context/get"),
         "ConnectSightlineAgent" => Some("/product/sightline/agents/connect"),
+        "RevokeSightlineSelection" => Some(sightline::REVOKE_SELECTION_PATH),
         "SightlineUpdatePresence" => Some("/product/sightline/presence/update"),
         "SightlineCreateProposal" => Some("/product/sightline/proposals/create"),
         "SightlineRequestApproval" => Some("/product/sightline/approvals/request"),
@@ -5940,6 +6293,12 @@ fn mcp_object_authorization_route(name: &str) -> Option<&'static str> {
         "tradeassembly.dataset_ingestion.cancel" => {
             Some("/dataset-ingestions/{ingestion_id}/cancel")
         }
+        "tradeassembly.backtest.batch.create" | "tradeassembly.backtest.batch.list" => {
+            Some("/backtest-batches")
+        }
+        "tradeassembly.backtest.batch.get" | "tradeassembly.backtest.batch.process" => {
+            Some("/backtest-batches/{batch_id}")
+        }
         "tradeassembly.backtest.run" => Some("/backtests"),
         "tradeassembly.backtest.get"
         | "tradeassembly.backtest.report"
@@ -6022,6 +6381,8 @@ fn graphql_object_authorization_route(operation: &str) -> Option<&'static str> {
         | "DatasetIngestionStatus"
         | "CancelDatasetIngestion"
         | "VerifyDatasetIngestion" => Some("/dataset-ingestions/{ingestion_id}"),
+        "CreateBacktestBatch" | "BacktestBatches" => Some("/backtest-batches"),
+        "BacktestBatch" | "ProcessBacktestBatch" => Some("/backtest-batches/{batch_id}"),
         "RunBacktest" => Some("/backtests"),
         "CreateResearchComparison" => Some("/research-comparisons"),
         "CreateRobustnessRun" | "CreateDerivativesAnalysis" => Some("/backtests/{source_run_id}"),
@@ -6424,11 +6785,16 @@ fn graphql_field(operation: &str) -> &'static str {
     match operation {
         "LocalWorkspace" => "localWorkspace",
         "StrategyLibrary" => "strategyLibrary",
+        "PreviewStrategyImport" => "previewStrategyImport",
         "StrategyHome" => "strategyHome",
         "StrategyDetail" => "strategyDetail",
         "StrategyInstrumentContext" => "strategyInstrumentContext",
         "StrategyVersionHistory" => "strategyVersionHistory",
         "StrategyBuilder" => "strategyBuilder",
+        "InstrumentScreen" => "instrumentScreen",
+        "CreateInstrumentScreen" => "createInstrumentScreen",
+        "SessionSchedule" => "sessionSchedule",
+        "PrepareSessionSchedule" => "prepareSessionSchedule",
         "StrategyContractMetadata" => "strategyContractMetadata",
         "StrategyResearch" | "StrategyResearchWorkspace" => "strategyResearchWorkspace",
         "StrategyExecution" | "StrategyExecutionWorkspace" => "strategyExecutionWorkspace",
@@ -6479,6 +6845,7 @@ fn graphql_field(operation: &str) -> &'static str {
         "DisconnectPluginOAuth" => "disconnectPluginOAuth",
         "RevokePluginCredentials" => "revokePluginCredentials",
         "RefreshPluginHealth" => "refreshPluginHealth",
+        "DenyEntitlementOverride" => "denyEntitlementOverride",
         "RevokeEntitlementOverride" => "revokeEntitlementOverride",
         "CreateStrategy" => "createStrategy",
         "CreateStrategyAiDraft" => "createStrategyAiDraft",
@@ -6494,6 +6861,7 @@ fn graphql_field(operation: &str) -> &'static str {
         "ShareSightlineSelection" => "shareSightlineSelection",
         "SightlineGetContext" => "sightlineGetContext",
         "ConnectSightlineAgent" => "connectSightlineAgent",
+        "RevokeSightlineSelection" => "revokeSightlineSelection",
         "SightlineUpdatePresence" => "sightlineUpdatePresence",
         "SightlineCreateProposal" => "sightlineCreateProposal",
         "SightlineRequestApproval" => "sightlineRequestApproval",
@@ -6545,6 +6913,8 @@ fn graphql_field(operation: &str) -> &'static str {
         "SaveExecutionConfig" => "saveExecutionConfig",
         "ActivationReadiness" => "activationReadiness",
         "ActivateExecution" => "activateExecution",
+        "ControlManagedPosition" => "controlManagedPosition",
+        "PreviewManagedPositionReassignment" => "previewManagedPositionReassignment",
         "ControlStrategyExecution" => "controlStrategyExecution",
         "DeactivateStrategyExecution" => "deactivateStrategyExecution",
         "UpdateProviderInstance" => "updateProviderInstance",
@@ -6553,6 +6923,10 @@ fn graphql_field(operation: &str) -> &'static str {
         "AcknowledgeAlert" => "acknowledgeAlert",
         "CreateStrategyShareSnapshot" => "createStrategyShareSnapshot",
         "RevokeStrategyShareSnapshot" => "revokeStrategyShareSnapshot",
+        "CreateBacktestBatch" => "createBacktestBatch",
+        "BacktestBatches" => "backtestBatches",
+        "BacktestBatch" => "backtestBatch",
+        "ProcessBacktestBatch" => "processBacktestBatch",
         "RunBacktest" => "runBacktest",
         "CreateRobustnessRun" => "createRobustnessRun",
         "ProcessRobustnessRun" => "processRobustnessRun",
@@ -7180,10 +7554,14 @@ fn performance_summary() -> Value {
 }
 
 pub(crate) fn execution_body(service: &TradeAssemblyService) -> Value {
+    execution_body_with_journal(journal_events(service))
+}
+
+pub(crate) fn execution_body_with_journal(events: Value) -> Value {
     json!({
         "activation": {"status": "idle"},
         "activationHistory": [],
-        "journal": {"rows": journal_events(service), "totals": {}},
+        "journal": {"rows": events, "totals": {}},
         "positions": {"items": [sample_position()], "summary": {"openPositions": 1}},
         "positionLifecycle": {"summary": {"status": "open"}, "timeline": []},
         "accountImpact": {"openPositions": 1, "grossExposure": 8.6, "netExposure": 8.6},
@@ -7475,5 +7853,91 @@ mod snapshot_identity_tests {
                 assert!(response.body.get("factsheet").is_none());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod studio_identity_projection_tests {
+    use super::*;
+    use crate::adapters::local::system::LocalOidcIdentity;
+    use crate::ports::{IdentityPort, TrustedStudioSession};
+
+    #[test]
+    fn verified_studio_identity_survives_restart_refresh_and_rejects_invalid_assertions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("studio.db");
+        let db = db.to_str().unwrap();
+        let base = TradeAssemblyService::test_local(db);
+        let token = "synthetic-studio-projection-token-with-32-bytes";
+        let issuer = "https://studio-projection.example.test";
+        let audience = "studio-projection";
+        let identity = || {
+            LocalOidcIdentity::with_trusted_studio_credential(
+                db,
+                issuer,
+                audience,
+                Some(token.into()),
+            )
+            .unwrap()
+        };
+        let mut runtime = (*base.runtime()).clone();
+        runtime.identity = Arc::new(identity());
+        let service = TradeAssemblyService::from_runtime(db, runtime);
+        let now = service.runtime().clock.now_ms();
+        let actor = crate::adapters::studio_identity::stable_actor(issuer, "alice");
+        let mut assertion = TrustedStudioSession {
+            issuer: issuer.into(),
+            subject: "alice".into(),
+            actor: actor.clone(),
+            audience: vec![audience.into()],
+            display_name: "Synthetic Alice".into(),
+            email: None,
+            expires_at_ms: now + 60_000,
+        };
+        assert!(identity().resolve(&actor, now).is_err());
+        let (signed_in, _) = service
+            .authenticated_studio_invocation(Some(token), Some(assertion.clone()))
+            .unwrap();
+        assert_eq!(
+            signed_in.responsible_human_identity(),
+            Some((issuer, actor.as_str()))
+        );
+        let original = identity().resolve(&actor, now).unwrap();
+        assert_eq!(original.expires_at_ms, assertion.expires_at_ms);
+        assert_eq!(original.subject, actor);
+        assert!(identity().resolve(&actor, assertion.expires_at_ms).is_err());
+        // Reload the owning adapter and refresh only through verified transport.
+        assertion.expires_at_ms += 60_000;
+        service
+            .authenticated_studio_invocation(Some(token), Some(assertion.clone()))
+            .unwrap();
+        let refreshed = identity().resolve(&actor, now).unwrap();
+        assert_eq!(refreshed.expires_at_ms, assertion.expires_at_ms);
+        for case in 0..5 {
+            let mut bad = assertion.clone();
+            let mut credential = token;
+            match case {
+                0 => credential = "wrong-synthetic-transport",
+                1 => bad.expires_at_ms = now - 1,
+                2 => bad.actor = "forged-actor".into(),
+                3 => bad.issuer = "https://foreign.example.test".into(),
+                _ => bad.audience = vec!["foreign-audience".into()],
+            }
+            assert!(service
+                .authenticated_studio_invocation(Some(credential), Some(bad))
+                .is_err());
+            assert_eq!(identity().resolve(&actor, now).unwrap(), refreshed);
+        }
+        let mut bob = assertion;
+        bob.subject = "bob".into();
+        bob.actor = crate::adapters::studio_identity::stable_actor(issuer, "bob");
+        service
+            .authenticated_studio_invocation(Some(token), Some(bob.clone()))
+            .unwrap();
+        assert_eq!(
+            identity().resolve(&bob.actor, now).unwrap().subject,
+            bob.actor
+        );
+        assert_eq!(identity().resolve(&actor, now).unwrap(), refreshed);
     }
 }

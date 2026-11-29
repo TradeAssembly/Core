@@ -85,6 +85,7 @@ pub mod robustness_contracts;
 pub use tradeassembly_simulation::robustness_engine;
 pub mod robustness_projection;
 pub mod runtime_config;
+pub mod schedule_observation;
 pub mod scheduler;
 pub mod seed;
 pub mod selector;
@@ -101,4 +102,5 @@ pub mod warden_launchd;
 #[cfg(windows)]
 #[path = "../../platform/windows_private.rs"]
 pub mod windows_private;
+pub mod worker_observation;
 pub mod workos_identity;

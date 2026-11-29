@@ -10,6 +10,22 @@ pub(super) fn authorize_private_request(
     path: &str,
     body: &Value,
 ) -> Option<ServiceResponse> {
+    let sharing_route = matches!(
+        super::normalize_path(path).as_str(),
+        "/product/strategies/share-workspace"
+            | "/product/strategies/share-snapshots/create"
+            | "/product/strategies/share-snapshots/revoke"
+            | "/product/share-snapshots/view"
+            | "/product/share-snapshots/export"
+    );
+    if sharing_route {
+        if service.invocation_owner().is_none() {
+            return Some(ServiceResponse::error(404, "snapshot_unavailable", false));
+        }
+        if service.invocation_actor_kind != "user" {
+            return Some(ServiceResponse::forbidden("snapshot_owner_user_required"));
+        }
+    }
     service.invocation_owner()?;
     let body = body
         .get("request")
@@ -17,6 +33,42 @@ pub(super) fn authorize_private_request(
         .unwrap_or(body);
     let method = method.to_ascii_uppercase();
     let path = super::normalize_path(path);
+
+    // Refuse foreign batch inputs before preparing a command/idempotency
+    // record. A denied caller must not occupy another owner's batch key.
+    if method == "POST" && path == "/backtest-batches" {
+        if let Some(requests) = body.get("requests").and_then(Value::as_array) {
+            for request in requests {
+                let strategy = request
+                    .pointer("/configuration/strategy/strategyId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| string_field(request, &["strategyId", "strategy_id"]));
+                let dataset = request
+                    .pointer("/configuration/dataset/datasetId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| string_field(request, &["datasetId", "dataset_id"]));
+                for (kind, id) in [("strategy", strategy), ("dataset_snapshot", dataset)] {
+                    let Some(id) = id else {
+                        return Some(ServiceResponse::object_unavailable());
+                    };
+                    if let Err(response) = service.require_object(kind, &id) {
+                        return Some(response);
+                    }
+                }
+            }
+        }
+    }
+
+    if path == "/product/strategies/share-snapshots/revoke" {
+        let Some(id) = string_field(body, &["snapshotId"]) else {
+            return Some(ServiceResponse::object_unavailable());
+        };
+        if let Err(response) = service.require_object("share_snapshot", &id) {
+            return Some(response);
+        }
+    }
 
     let nested_strategy_id = body
         .get("scope")
@@ -53,6 +105,7 @@ pub(super) fn authorize_private_request(
                     path.as_str(),
                     "/dataset-ingestions"
                         | "/backtests"
+                        | "/backtest-batches"
                         | "/robustness-runs"
                         | "/derivatives-analyses"
                         | "/research-comparisons"
@@ -107,6 +160,11 @@ pub(super) fn authorize_private_request(
 
     for (prefix, object_type, fields) in [
         (
+            "/backtest-batches/",
+            "backtest_batch",
+            &["batchId", "batch_id"][..],
+        ),
+        (
             "/backtests/",
             "backtest_run",
             &[
@@ -141,7 +199,18 @@ pub(super) fn authorize_private_request(
         ("/exports/", "export", &["exportId", "export_id"][..]),
     ] {
         if path.starts_with(prefix) {
-            let object_id = path_id(&path, prefix).or_else(|| string_field(body, fields));
+            // Backtest IDs can contain colons (durable batch child IDs).
+            // These routes use slash-delimited actions, not colon suffixes.
+            let object_id = if object_type == "backtest_run" {
+                path.strip_prefix(prefix)
+                    .and_then(|suffix| suffix.split('/').next())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty() && !value.contains(['{', '}']))
+                    .map(str::to_string)
+            } else {
+                path_id(&path, prefix)
+            }
+            .or_else(|| string_field(body, fields));
             if let Some(response) = guard(service, object_type, object_id) {
                 return Some(response);
             }

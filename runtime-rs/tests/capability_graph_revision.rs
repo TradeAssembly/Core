@@ -1285,25 +1285,15 @@ fn execution_rejects_wrong_context_revision_and_copies_valid_snapshot_into_run()
     assert_eq!(stopped.status, 200, "{:#}", stopped.body);
     assert_eq!(stopped.body["body"]["state"], "stopped");
 
+    // The control submission has changed the desired state. The run still
+    // owns its plugin until its execution worker acknowledges terminal Stop.
     let disabled = service.handle_http("POST", "/plugins/instances/sim:disable", json!({}));
-    assert_eq!(disabled.status, 200, "{:#}", disabled.body);
-    let stale_activation = service.handle_http(
-        "POST",
-        "/product/strategy-execution-activations/activate",
-        json!({
-            "activationId": "activation-stale-capability-graph",
-            "configId": item["configId"],
-            "strategyId": strategy_id,
-            "idempotencyKey": "capability-graph-stale-activation",
-            "acknowledgementIds": ["user_logic", "user_risk", "no_advice"]
-        }),
+    assert_eq!(disabled.status, 409, "{:#}", disabled.body);
+    assert_eq!(disabled.body["error"]["code"], "plugin_instance_in_use");
+    assert_eq!(
+        disabled.body["error"]["details"]["dependencies"][0]["activationId"],
+        activated.body["body"]["activationId"]
     );
-    assert_eq!(stale_activation.status, 400, "{:#}", stale_activation.body);
-    assert!(stale_activation.body["error"]["details"]["blockedReasons"]
-        .as_array()
-        .expect("blocked reasons")
-        .iter()
-        .any(|reason| reason == "resolution_stale"));
 }
 
 #[test]

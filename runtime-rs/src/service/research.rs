@@ -173,6 +173,14 @@ pub(crate) fn list_universes(service: &TradeAssemblyService) -> Vec<Value> {
 }
 
 pub(crate) fn workspace(service: &TradeAssemblyService, strategy_id: &str) -> Value {
+    workspace_projection(service, strategy_id, true)
+}
+
+pub(crate) fn workspace_projection(
+    service: &TradeAssemblyService,
+    strategy_id: &str,
+    include_journal: bool,
+) -> Value {
     if service.require_object("strategy", strategy_id).is_err() {
         return unavailable();
     }
@@ -231,7 +239,7 @@ pub(crate) fn workspace(service: &TradeAssemblyService, strategy_id: &str) -> Va
         "http://127.0.0.1:3001",
         service.db(),
     );
-    json!({
+    let mut workspace = json!({
         "workspaceKind": "backtesting",
         "strategy": service.strategy_value(strategy_id),
         "strategyVersions": strategy::strategy_versions(service, strategy_id),
@@ -281,8 +289,16 @@ pub(crate) fn workspace(service: &TradeAssemblyService, strategy_id: &str) -> Va
         "comparisons": [],
         "promotionReadiness": {"ready": false, "movedTo": "execution_workspace"},
         "rollup": {},
-        "journal": journal_events(service),
-    })
+    });
+    if include_journal {
+        workspace["journal"] = journal_events(service);
+    } else {
+        workspace["journalProjection"] = json!({
+            "completeness": "not_loaded",
+            "reason": "available_via_owner_journal"
+        });
+    }
+    workspace
 }
 
 pub(crate) fn rollup(service: &TradeAssemblyService) -> Value {
@@ -311,14 +327,162 @@ pub(crate) fn rollup(service: &TradeAssemblyService) -> Value {
     })
 }
 
-pub(crate) fn promote_to_paper(body: &Value) -> Value {
-    json!({
-        "strategy_id": strategy_id_from(body),
-        "ready": false,
-        "status": "blocked",
-        "readiness": {"ready": false, "blockedReasons": ["execution_workspace_required"]},
-        "noAdvice": super::LEGAL_BOUNDARY,
-    })
+/// Resolve only. Execution still requires reviewed account/schedule, readiness,
+/// explicit activation and Warden authority; this endpoint never starts a run.
+pub(crate) fn promote_to_paper(service: &TradeAssemblyService, body: &Value) -> Value {
+    match paper_selection(service, body) {
+        Ok(selection) => json!({
+            "strategy_id": selection["strategyId"],
+            "ready": false,
+            "status": "prepared",
+            "researchSelection": selection,
+            "nextAction": "review_paper_execution_configuration",
+            "executionAuthorityGranted": false,
+            "noAdvice": super::LEGAL_BOUNDARY,
+        }),
+        Err(code) => json!({
+            "ready": false, "status": "blocked", "error": {"code": code},
+            "readiness": {"ready": false, "blockedReasons": [code]},
+            "nextAction": "rerun_or_select_verified_research",
+            "executionAuthorityGranted": false,
+            "noAdvice": super::LEGAL_BOUNDARY,
+        }),
+    }
+}
+
+pub(super) fn paper_selection(
+    service: &TradeAssemblyService,
+    body: &Value,
+) -> Result<Value, String> {
+    use crate::research_comparison::durable::ComparisonService;
+    let required = |field: &str| {
+        body[field]
+            .as_str()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| "research_selection_required".to_string())
+    };
+    let strategy_id = required("strategyId")?;
+    let comparison_id = required("comparisonId")?;
+    let source_run_id = required("sourceRunId")?;
+    service
+        .require_object("strategy", strategy_id)
+        .map_err(|_| "object_not_available".to_string())?;
+    service
+        .require_object("research_comparison", comparison_id)
+        .map_err(|_| "object_not_available".to_string())?;
+    let runtime = service.runtime();
+    let comparisons = ComparisonService::new(
+        runtime.storage.as_ref(),
+        runtime.backtests.as_ref(),
+        runtime.dataset_snapshots.as_ref(),
+    );
+    let record = comparisons
+        .get(comparison_id)?
+        .ok_or("research_comparison_not_found")?;
+    let manifest = comparisons
+        .get_manifest(comparison_id)?
+        .ok_or("research_provenance_unverified")?;
+    let artifact = comparisons
+        .get_artifact(comparison_id)?
+        .ok_or("research_provenance_unverified")?;
+    if record.manifest_hash != manifest.manifest_hash
+        || record.artifact_hash != artifact.artifact_hash
+        || artifact.manifest_hash != manifest.manifest_hash
+        || manifest.content.scope.strategy_id != strategy_id
+        || artifact.artifact.blocked
+    {
+        return Err("research_provenance_unverified".into());
+    }
+    if body
+        .get("manifestHash")
+        .is_some_and(|expected| expected.as_str() != Some(&manifest.manifest_hash))
+    {
+        return Err("research_selection_stale".into());
+    }
+    let source = manifest
+        .content
+        .sources
+        .iter()
+        .find(|source| source.source_run_id == source_run_id && source.strategy_id == strategy_id)
+        .ok_or("research_source_not_in_comparison")?;
+    let source_type = match source.kind {
+        crate::research_comparison::durable::ComparisonSourceKind::Backtest => "backtest_run",
+        crate::research_comparison::durable::ComparisonSourceKind::Robustness => "robustness_run",
+    };
+    service
+        .require_object(source_type, source_run_id)
+        .map_err(|_| "object_not_available")?;
+    let version = service
+        .strategy_versions(strategy_id)
+        .into_iter()
+        .find(|version| version["id"].as_str() == Some(&source.strategy_version_id))
+        .ok_or("research_revision_unavailable")?;
+    if !version["spec"].is_object() || version["immutable"] != true {
+        return Err("research_provenance_unverified".into());
+    }
+    if !matches!(
+        source.kind,
+        crate::research_comparison::durable::ComparisonSourceKind::Backtest
+    ) {
+        return Err("research_aggregate_requires_candidate_run".into());
+    }
+    let run_manifest = runtime
+        .backtests
+        .get_manifest(source_run_id)?
+        .ok_or("research_provenance_unverified")?;
+    run_manifest.verify()?;
+    let binding = &run_manifest.content.configuration.strategy;
+    let spec_hash = crate::backtest_contracts::canonical_hash(
+        &version["spec"],
+        "research_revision_hash_failed",
+    )?;
+    if run_manifest.manifest_hash != source.manifest_hash
+        || binding.strategy_id != strategy_id
+        || binding.strategy_version_id != source.strategy_version_id
+        || binding.strategy_spec_hash != spec_hash
+    {
+        return Err("research_revision_mismatch".into());
+    }
+    // StrategySpec 3.0 includes both compiled price rules and typed pipelines.
+    // Select the setup from verified source behavior, never the schema label.
+    let paper_setup_kind = if run_manifest
+        .content
+        .configuration
+        .typed_evaluation
+        .is_some()
+    {
+        "typed_pipeline"
+    } else if matches!(
+        crate::strategy_kernel::portfolio_program::ResearchProgram::compile_json(&version["spec"]),
+        Ok(crate::strategy_kernel::portfolio_program::ResearchProgram::Price(..))
+    ) {
+        "compiled_price"
+    } else {
+        "unsupported"
+    };
+    let mut selection = json!({
+        "schemaVersion": "tradeassembly.research-paper-selection.v1",
+        "paperSetupKind": paper_setup_kind,
+        "strategySpecVersion": version["spec"]["spec_version"],
+        "datasetInstruments": run_manifest.content.configuration.dataset.instruments,
+        "datasetGranularity": run_manifest.content.configuration.dataset.granularity,
+        "strategyId": strategy_id, "strategyVersionId": source.strategy_version_id,
+        "comparisonId": comparison_id, "sourceRunId": source_run_id,
+        "manifestHash": manifest.manifest_hash, "artifactHash": artifact.artifact_hash,
+        "source": source,
+    });
+    if run_manifest
+        .content
+        .configuration
+        .typed_evaluation
+        .as_ref()
+        .and_then(|binding| binding.calendar_evidence.as_ref())
+        .is_some_and(|calendar| calendar.acknowledge_each_bar_instead_of_session_triggers)
+    {
+        selection["researchSchedulingAssumption"] =
+            json!("each_completed_bar_not_session_triggers");
+    }
+    Ok(selection)
 }
 
 fn visible_stored(

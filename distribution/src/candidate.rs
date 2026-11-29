@@ -216,6 +216,7 @@ mod tests {
             )))
             .unwrap(),
             alpaca_manifest_sha256: "d".repeat(64),
+            local_policy_preparation: None,
         };
         atomic_json(
             &root.join("plugins/alpaca.json"),

@@ -1,8 +1,8 @@
 {
-  "version": "0.1.24-dev.9",
+  "version": "0.1.24-dev.9.f2.2",
   "target": "aarch64-apple-darwin",
-  "packageFile": "tradeassembly-plugin-alpaca-0.1.24-dev.9.tar.gz",
-  "packageSha256": "b5dffc8437d661f51538297a9167cd66caad526452ba37373f4c5377484f38f5",
-  "manifestSha256": "7235c19cc4a569df120757623926b8ffdebc0c06d4e535ff02332bcfdc15ea80",
-  "sourceRevision": "2ac930c80915fac59e06ddb63e9964945dead7ec"
+  "packageFile": "tradeassembly-plugin-alpaca-0.1.24-dev.9.f2.2.tar.gz",
+  "packageSha256": "0d1139963b9be2b0ba75fed5df31c27f8cf7b679883eff88ba1fed8fedcff4d5",
+  "manifestSha256": "8c7eab6ed3129a7b189c39a702bba123ac71de62f25e6a072753a16e7aeb2207",
+  "sourceRevision": "f890cf9162dff8227ff53e9e478beef529d19d2e"
 }

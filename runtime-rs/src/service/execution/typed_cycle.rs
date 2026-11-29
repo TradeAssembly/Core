@@ -212,7 +212,17 @@ pub(crate) fn prepared_plan_for_health(
     Ok(Some(plan))
 }
 fn summary(id: &str, state: &State, next: Option<i64>) -> Value {
-    json!({"cycleId":id,"status":state.status,"phase":state.phase,"planId":state.plan_id,"error":state.error,"nextAttemptAtMs":next,"executionAuthorityGranted":false})
+    let reason = state
+        .error
+        .as_deref()
+        .unwrap_or(match state.status.as_str() {
+            "skipped" => "entry_condition_not_met",
+            "complete" => "evaluation_completed",
+            "running" => "evaluation_in_progress",
+            "uncertain" => "effect_requires_reconciliation",
+            _ => "evaluation_blocked",
+        });
+    json!({"cycleId":id,"status":state.status,"phase":state.phase,"planId":state.plan_id,"error":state.error,"reason":reason,"stateSha256":state.state_sha256,"signalReceiptSha256":state.command.signal_receipt_sha256,"strategyVersionId":state.command.scope.strategy_version_id,"nextAttemptAtMs":next,"executionAuthorityGranted":false})
 }
 fn persist(
     s: &TradeAssemblyService,
@@ -302,6 +312,24 @@ pub(crate) fn advance(s: &TradeAssemblyService, c: Command) -> Result<Value, Str
                     != plan.content.plan.request.capability_graph_revision
             {
                 return Err("typed_cycle_binding_mismatch".into());
+            }
+            // Scheduling a fixed program retains a selection-plan provenance
+            // record, but does not turn that program into a dynamic selection.
+            // Only exact fixed-program adapters may omit the selection-head step.
+            if config["selectionPolicy"] == "published_static" {
+                if let Some(source) = &plan.content.selection_source {
+                    let published = super::super::data_strategy::program(s, &c.scope)?;
+                    // indexed_receipt/current already rebuilds and verifies
+                    // selection_sha256, including the published static selector
+                    // digest. That map is not a set of dynamic selection receipts.
+                    if published.as_ref() != Some(&source.resolved_program)
+                        || !source.command.selection_receipts.is_empty()
+                        || source.managed_position_id.is_some()
+                        || source.managed_position_sha256.is_some()
+                    {
+                        return Err("typed_cycle_static_program_mismatch".into());
+                    }
+                }
             }
             if let Some(management) = &automatic.management {
                 order_plans::measured("cycle.reversal", || {
@@ -433,7 +461,7 @@ pub(crate) fn advance(s: &TradeAssemblyService, c: Command) -> Result<Value, Str
         }
         let phase = state.phase;
         let (path, mut body) = match phase {
-            0 if plan.content.selection_source.is_some() => (
+            0 if config["selectionPolicy"] == "selected_receipt_head" => (
                 order_plans::SELECT,
                 json!({"scope":c.scope,"selection":{"activationId":c.activation_id,"planRevisionId":c.plan_revision_id}}),
             ),
@@ -695,6 +723,25 @@ mod tests {
             state_sha256: String::new(),
         };
         seal(&mut state).unwrap();
+        let projected = summary(&id, &state, None);
+        assert_eq!(projected["reason"], "evaluation_in_progress");
+        assert_eq!(projected["stateSha256"], state.state_sha256);
+        assert_eq!(projected["signalReceiptSha256"], "r");
+        assert_eq!(projected["strategyVersionId"], "v");
+        let mut skipped = state.clone();
+        skipped.status = "skipped".into();
+        seal(&mut skipped).unwrap();
+        assert_eq!(
+            summary(&id, &skipped, None)["reason"],
+            "entry_condition_not_met"
+        );
+        skipped.status = "uncertain".into();
+        skipped.error = Some("provider_response_unknown".into());
+        seal(&mut skipped).unwrap();
+        assert_eq!(
+            summary(&id, &skipped, None)["reason"],
+            "provider_response_unknown"
+        );
         let context = SideEffectContext::new(
             AuthorityContext::local_cli(),
             IdempotencyKey::new("prepared-hint-test").unwrap(),

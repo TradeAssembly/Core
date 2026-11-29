@@ -449,15 +449,16 @@ fn read_binding_round(
         return Err("automatic_health_saved_graph_changed".into());
     }
     let policy = order_plans::published_policy(s, &command.scope)?;
+    let unbound_id = typed::config_id(
+        s,
+        &command,
+        &config["canonicalAccount"],
+        text(&config, "brokerAccountBindingSha256")?,
+        &policy,
+        Some(&pins),
+    )?;
     if hash(&policy)? != config["orderPlanPolicySha256"]
-        || typed::config_id(
-            s,
-            &command,
-            &config["canonicalAccount"],
-            text(&config, "brokerAccountBindingSha256")?,
-            &policy,
-            Some(&pins),
-        )? != text(&config, "configId")?
+        || typed::verify_saved_identity(s, &config, &unbound_id).is_err()
     {
         return Err("automatic_health_config_changed".into());
     }
@@ -1470,6 +1471,20 @@ mod tests {
             typed::config_id(&s, &b.command, &account, "binding", &policy, Some(&b.pins)).unwrap(),
             first
         );
+    }
+    #[test]
+    fn saved_identity_keeps_legacy_ids_and_refuses_unverified_research_links() {
+        let s = service(":memory:").for_authenticated_invocation("fixture", "owned", None, None);
+        let original = json!({"configId":"cfg_typed_expected"});
+        assert!(typed::verify_saved_identity(&s, &original, "cfg_typed_expected").is_ok());
+        assert!(typed::verify_saved_identity(&s, &original, "cfg_typed_changed").is_err());
+        // A supplied research link cannot bypass the original identity check,
+        // even when the unbound ID matches: owning evidence must verify first.
+        let mut linked = original.clone();
+        linked["researchSelection"] = json!({"sourceRunId":"missing-research"});
+        assert!(typed::verify_saved_identity(&s, &linked, "cfg_typed_expected").is_err());
+        linked["configId"] = json!("cfg_research_forged");
+        assert!(typed::verify_saved_identity(&s, &linked, "cfg_typed_expected").is_err());
     }
     #[test]
     fn activation_lease_excludes_an_independent_concurrent_read_attempt() {

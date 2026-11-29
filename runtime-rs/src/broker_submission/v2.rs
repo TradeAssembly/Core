@@ -157,6 +157,7 @@ fn validate_in_round(
         return Err("broker_v2_paper_context_required".into());
     }
     let _timing = order_plans::financial_timing("broker.v2.validate_body");
+    deps.owner.verify_current(deps.clock.trusted_now_ms()?)?;
     let owner = source
         .service()
         .invocation_owner()
@@ -395,7 +396,8 @@ pub(crate) fn profile_validation_round(
         leases: runtime.leases.clone(),
         owner: crate::local_owner_identity::LocalOwnerIdentity::existing_for_database(
             std::fs::canonicalize(s.db()).map_err(|_| "c5_profile_database_path_invalid")?,
-        )?,
+        )?
+        .into(),
     };
     let state = load_management_state(&deps, request, context)?;
     let prepared = BrokerPreparedBinding {
@@ -615,6 +617,7 @@ pub(crate) fn prepare_recovery(
     source: &OrderPlanSource,
     context: &SideEffectContext,
 ) -> Result<RecoveryPlan, String> {
+    deps.owner.verify_current(deps.clock.trusted_now_ms()?)?;
     let owner = source
         .service()
         .invocation_owner()

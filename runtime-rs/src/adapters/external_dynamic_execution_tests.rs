@@ -192,7 +192,13 @@ fn exercise_native_managed_close(s:&crate::service::TradeAssemblyService,scope:&
 fn native_automatic_entry_owned_exit_final_proceeds_and_journal(){crate::build_identity::install("1111111111111111111111111111111111111111").unwrap();native_execution_plan_fixture(Some("financial_screen_auto_managed"));}
 fn exercise_native_background_management(s:&crate::service::TradeAssemblyService,scope:&data_plans::PlanScope,id:&str,root:&std::path::Path){
  use crate::service::{session_dispatch as dispatch,order_plans as plans};
- let start=s.handle_http("POST","/scheduler/run",json!({"sessionDispatch":{"kind":"start_worker","jobId":id},"idempotencyKey":"managed-background-start"}));assert_eq!(start.status,200,"{}",start.body);assert_eq!(start.body["ok"],true,"{}",start.body);
+ let observation=dispatch::observe_activation(s,"fixture-v2-activation").unwrap();
+ let observed=observation["jobs"].as_array().unwrap().iter().find(|entry|entry["job"]["jobId"]==id).unwrap();
+ let occurrence=observed["job"]["request"]["occurrenceId"].as_str().unwrap();
+ let schedule=crate::service::session_schedules::current(s,occurrence).unwrap();
+ assert_eq!(observed["scheduledDueAtMs"],json!(schedule.occurrence.due_at_ms));
+ assert!(observed["scheduledDueAtMs"].as_i64().is_some());
+ let start=s.execute_graphql(json!({"operationName":"SchedulerRun","query":"mutation SchedulerRun { SchedulerRun }","variables":{"accountMode":"paper","sessionDispatch":{"kind":"start_worker","jobId":id},"idempotencyKey":"managed-background-start"}}));assert_eq!(start["data"]["schedulerRun"]["ok"],true,"{start}");assert_eq!(start["data"]["schedulerRun"]["body"]["job"]["jobId"],id,"{start}");
  let deadline=std::time::Instant::now()+std::time::Duration::from_secs(180);let mut restarted=false;
  let final_position=loop{
   assert!(std::time::Instant::now()<deadline,"autonomous management deadline: {:?}",s.runtime().storage.list_json("execution_management_automation_v1"));
@@ -209,10 +215,18 @@ fn exercise_native_background_management(s:&crate::service::TradeAssemblyService
   let inspected=dispatch::worker_status_for_test(s,id);if inspected["running"]==false{let error=&inspected["lastError"];assert!(error.is_null(),"background worker stopped: {} state {:?}",inspected,s.runtime().storage.list_json("execution_management_automation_v1"));}
   std::thread::sleep(std::time::Duration::from_millis(25));
  };
- let stop=s.handle_http("POST","/scheduler/run",json!({"sessionDispatch":{"kind":"stop_worker","jobId":id},"idempotencyKey":"background-stop-owned-worker"}));assert_eq!(stop.status,200,"{}",stop.body);assert!(restarted);
+ let stop_body=json!({"activationId":"fixture-v2-activation","action":"stop","accountMode":"paper","idempotencyKey":"background-stop-activation"});
+ let stop=s.handle_http("POST","/product/strategy-execution-activations/control",stop_body.clone());assert_eq!(stop.status,200,"{}",stop.body);assert_eq!(stop.body["body"]["outcome"]["status"],"completed","{}",stop.body);assert!(restarted);
+ let repeat=s.handle_http("POST","/product/strategy-execution-activations/control",stop_body);assert_eq!(repeat.body["body"]["outcome"],stop.body["body"]["outcome"],"lost-response retry must recover the same acknowledgement");
+ let restored=crate::service::TradeAssemblyService::from_runtime(s.db(),(*s.runtime()).clone()).for_authenticated_invocation(&s.invocation_owner().unwrap().issuer,&s.invocation_owner().unwrap().subject,None,None);
+ assert_eq!(restored.runtime().storage.get_json("execution_runs","run_fixture-v2-activation").unwrap().unwrap()["state"],"stopped");
+ assert_eq!(restored.runtime().storage.get_json("session_dispatch_worker_intents_v1",id).unwrap().unwrap()["enabled"],false);
+ assert_eq!(restored.runtime().storage.get_json("execution_control_outcomes",stop.body["body"]["outcome"]["commandId"].as_str().unwrap()).unwrap().unwrap()["status"],"completed");
+ let resume=restored.handle_http("POST","/scheduler/run",json!({"sessionDispatch":{"kind":"resume_workers"},"idempotencyKey":"background-resume-after-stop"}));assert_eq!(resume.body["body"]["workersResumed"],0,"{}",resume.body);
+ let denied=restored.handle_http("POST","/scheduler/run",json!({"sessionDispatch":{"kind":"start_worker","jobId":id},"idempotencyKey":"background-start-after-stop"}));assert_eq!(denied.body["ok"],false,"{}",denied.body);
  let calls=fs::read_to_string(root.join("synthetic-broker/calls.log")).unwrap();assert_eq!(calls.lines().filter(|v|*v=="submit").count(),2);assert_eq!(calls.lines().filter(|v|*v=="lookup").count(),2);assert!(final_position["journal"].as_array().unwrap().len()>=3);
  let job=s.handle_http("POST","/scheduler/run",json!({"sessionDispatch":{"kind":"inspect","jobId":id},"idempotencyKey":"background-final-inspect"}));assert_eq!(job.body["body"]["job"]["status"],"complete");
- write_screen_interface_evidence("automatic_management","background-entry-close-settlement.json",&json!({"scope":scope,"job":job.body,"position":final_position,"manager":s.runtime().storage.list_json("execution_management_automation_v1").unwrap(),"syntheticSubmits":2,"syntheticLookups":2,"manualPhaseAdvances":0,"workerStoppedAndResumedAfterPositionRegistered":true,"actualProcessRestartQualified":false,"oldV4V5RemoteCloseQualified":false,"realBrokerCalls":0,"qualification":"actual background worker+Core HTTP/C5 with synthetic native provider/mock Warden/traced sandbox; same occurrence, stop-loss; no next-day/MA-TSI/whole-process/SRT qualification inferred"}));
+ write_screen_interface_evidence("automatic_management","background-entry-close-settlement.json",&json!({"scope":scope,"job":job.body,"position":final_position,"manager":s.runtime().storage.list_json("execution_management_automation_v1").unwrap(),"syntheticSubmits":2,"syntheticLookups":2,"manualPhaseAdvances":0,"activationStop":stop.body,"stopSurvivedServiceRecreation":true,"workerIntentDisabled":true,"workersResumedAfterStop":0,"workerStoppedAndResumedAfterPositionRegistered":true,"actualProcessRestartQualified":false,"oldV4V5RemoteCloseQualified":false,"realBrokerCalls":0,"qualification":"actual background worker+Core HTTP/C5 with synthetic native provider/mock Warden/traced sandbox; same occurrence, stop-loss; no next-day/MA-TSI/whole-process/SRT qualification inferred"}));
  let _ = plans::management::REGISTER;
 }
 #[test]

@@ -1,8 +1,11 @@
 // Copyright (c) 2026 OptionLab LLC. All rights reserved.
 
 pub mod credentials;
+pub mod execution_capacity;
 pub mod journal;
 pub mod operations;
+pub mod research_capacity;
+mod schedule_observation;
 pub mod schema;
 pub mod sqlite;
 pub mod system;
@@ -89,6 +92,18 @@ pub fn runtime_from_config_with_authority(
         crate::adapters::plugin_registry::StoragePluginRegistry::new(Arc::clone(&storage), "local"),
     );
     let clock: Arc<dyn crate::ports::ClockPort> = Arc::new(system::SystemClock);
+    let identity: Arc<dyn crate::ports::IdentityPort> = if config.oidc_profile == "local_owner" {
+        Arc::new(system::LocalOwnerIdentityPort::new(&db_path)?)
+    } else if config.oidc_profile == "workos" && config.oidc_client_id.is_empty() {
+        Arc::new(system::UnconfiguredIdentity)
+    } else {
+        Arc::new(system::LocalOidcIdentity::with_trusted_studio_credential(
+            &db_path,
+            &config.oidc_issuer,
+            config.identity_client_binding(),
+            studio_core_token,
+        )?)
+    };
     let plugin_sandbox: Arc<dyn crate::ports::PluginProcessSandboxPort> = Arc::new(
         crate::adapters::plugin_sandbox::SandboxRuntimePluginSandbox::new(
             crate::adapters::plugin_sandbox::resolve_sandbox_command(
@@ -137,7 +152,23 @@ pub fn runtime_from_config_with_authority(
                     capability_resolver: capability_resolver.clone(),
                     clock: clock.clone(),
                     leases: operations.clone(),
-                    owner,
+                    owner: owner.into(),
+                },
+                finance_authority.clone(),
+            ),
+        ));
+    } else if config.oidc_profile != "local_owner" {
+        plugin_operations = plugin_operations.with_broker_boundary(Arc::new(
+            crate::broker_submission::AuthenticatedPaperBrokerSubmissionBoundary::new(
+                crate::broker_submission::AuthenticatedPaperPorts {
+                    storage: storage.clone(),
+                    plugins: plugins.clone(),
+                    plugin_packages: plugin_packages.clone(),
+                    credentials: credentials.clone(),
+                    capability_resolver: capability_resolver.clone(),
+                    clock: clock.clone(),
+                    leases: operations.clone(),
+                    identity: identity.clone(),
                 },
                 finance_authority.clone(),
             ),
@@ -155,6 +186,23 @@ pub fn runtime_from_config_with_authority(
         )?,
     );
     Ok(ServiceRuntime {
+        research_capacity: config
+            .research_capacity
+            .as_ref()
+            .map(|policy| {
+                research_capacity::HostResearchCapacity::new(policy)
+                    .map(|adapter| Arc::new(adapter) as Arc<dyn crate::ports::ResearchCapacityPort>)
+            })
+            .transpose()?,
+        execution_capacity: config
+            .execution_capacity
+            .as_ref()
+            .map(|policy| {
+                execution_capacity::HostExecutionCapacity::new(policy).map(|adapter| {
+                    Arc::new(adapter) as Arc<dyn crate::ports::ExecutionCapacityPort>
+                })
+            })
+            .transpose()?,
         storage: Arc::clone(&storage),
         object_authorization: Arc::new(
             crate::adapters::object_authorization::StorageObjectAuthorization::new(Arc::clone(
@@ -186,18 +234,7 @@ pub fn runtime_from_config_with_authority(
         outbox: operations.clone(),
         inbox: operations.clone(),
         leases: operations.clone(),
-        identity: if config.oidc_profile == "local_owner" {
-            Arc::new(system::LocalOwnerIdentityPort::new(&db_path)?)
-        } else if config.oidc_profile == "workos" && config.oidc_client_id.is_empty() {
-            Arc::new(system::UnconfiguredIdentity)
-        } else {
-            Arc::new(system::LocalOidcIdentity::with_trusted_studio_credential(
-                &db_path,
-                &config.oidc_issuer,
-                config.identity_client_binding(),
-                studio_core_token,
-            )?)
-        },
+        identity,
         policy: Arc::new(system::LocalPolicy),
         evidence: operations.clone(),
         plugins,

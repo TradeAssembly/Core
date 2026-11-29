@@ -161,3 +161,122 @@ fn typed_research_warmup_does_not_convert_unavailable_signal_to_false_or_an_orde
     assert!(result.fills.is_empty());
     assert_eq!(result.decisions.len(), 4);
 }
+
+#[test]
+fn typed_policy_sizing_sees_cash_after_prior_fills_and_fees() {
+    let mut observations = bars();
+    observations.extend([100, 105].into_iter().enumerate().map(|(index, price)| {
+        MarketObservation {
+            bar_index: index + 4,
+            symbol: "SYNTHETIC".into(),
+            open: price * 1_000_000,
+            close: price * 1_000_000,
+            volume: 100_000_000,
+        }
+    }));
+    let signals = (0..6)
+        .map(|index| BooleanSignal {
+            entry: Some(matches!(index, 0 | 1 | 4)),
+            exit: Some(index == 2),
+        })
+        .collect::<Vec<_>>();
+    let mut calls = Vec::new();
+    let result =
+        run_with_signal_sizing_after_warmup(&observations, &signals, config(), 0, |bar, cash| {
+            calls.push((bar.bar_index, cash));
+            Ok(if bar.bar_index == 0 {
+                1_000_000
+            } else {
+                2_000_000
+            })
+        })
+        .unwrap();
+    assert_eq!(result.fills.len(), 3);
+    assert_eq!(calls, vec![(0, 1_000_000_000), (4, 984_365_000)]);
+    assert_eq!(
+        result
+            .fills
+            .iter()
+            .map(|fill| fill.quantity)
+            .collect::<Vec<_>>(),
+        vec![1_000_000, 1_000_000, 2_000_000]
+    );
+    assert_eq!(result.fills[2].order.execution_bar_index, 5);
+    assert_eq!(result.fills[2].price_micros, 105_315_000);
+    assert_eq!(result.ending_cash_micros, 773_725_000);
+}
+
+#[test]
+fn typed_policy_sizing_never_runs_for_warmup_missing_signal_or_exit() {
+    let signals = [
+        BooleanSignal {
+            entry: Some(true),
+            exit: Some(false),
+        },
+        BooleanSignal {
+            entry: None,
+            exit: Some(false),
+        },
+        BooleanSignal {
+            entry: Some(false),
+            exit: Some(true),
+        },
+        BooleanSignal {
+            entry: Some(false),
+            exit: Some(false),
+        },
+    ];
+    let result = run_with_signal_sizing_after_warmup(&bars(), &signals, config(), 1, |_, _| {
+        panic!("no eligible entry")
+    })
+    .unwrap();
+    assert!(result.fills.is_empty());
+    assert_eq!(result.ending_cash_micros, config().starting_cash_micros);
+}
+
+#[test]
+fn typed_policy_sizing_cannot_bypass_risk_or_hide_calculation_failure() {
+    let signals = [
+        BooleanSignal {
+            entry: Some(true),
+            exit: Some(false),
+        },
+        BooleanSignal {
+            entry: Some(false),
+            exit: Some(false),
+        },
+        BooleanSignal {
+            entry: Some(false),
+            exit: Some(false),
+        },
+        BooleanSignal {
+            entry: Some(false),
+            exit: Some(false),
+        },
+    ];
+    let rejected =
+        run_with_signal_sizing_after_warmup(&bars(), &signals, config(), 0, |_, _| Ok(11_000_000))
+            .unwrap();
+    assert!(rejected.fills.is_empty());
+    assert_eq!(
+        rejected.rejects,
+        vec![Reject::InsufficientCapital {
+            decision_bar_index: 0
+        }]
+    );
+    for quantity in [0, -1] {
+        assert!(
+            run_with_signal_sizing_after_warmup(&bars(), &signals, config(), 0, |_, _| Ok(
+                quantity
+            ))
+            .is_err()
+        );
+    }
+    let error = KernelError::UnsupportedSemantics("calculator refused input");
+    assert_eq!(
+        run_with_signal_sizing_after_warmup(&bars(), &signals, config(), 0, |_, _| Err(
+            error.clone()
+        )),
+        Err(error)
+    );
+}

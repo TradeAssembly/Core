@@ -136,6 +136,8 @@ fn install_typed_research_package(
         .unwrap();
     let mut operations = Vec::new();
     for (id, cap, pure, schemas) in [
+        ("research_calendar", "test.typed_research.calendar@1", false,
+            vec![tradeassembly_plugin_sdk::session_calendar::SESSION_CALENDAR_SCHEMA]),
         (
             "research_acquire",
             "test.typed_research.acquire@1",
@@ -196,6 +198,7 @@ fn install_typed_research_package(
         ("schema://test/series@1", series),
         ("schema://fixture-typed-research/state@1", state_schema),
         (EVALUATION_RESPONSE_SCHEMA, json!({"type":"object"})),
+        (tradeassembly_plugin_sdk::session_calendar::SESSION_CALENDAR_SCHEMA, tradeassembly_plugin_sdk::session_calendar::schema()),
         (
             "schema://fixture-typed-research/acquisition@1",
             json!({"type":"object"}),
@@ -207,6 +210,7 @@ fn install_typed_research_package(
         if matches!(
             name,
             EVALUATION_RESPONSE_SCHEMA | "schema://fixture-typed-research/acquisition@1"
+                | tradeassembly_plugin_sdk::session_calendar::SESSION_CALENDAR_SCHEMA
         ) {
             descriptor["package"]["responseSchemas"]
                 .as_array_mut()
@@ -246,6 +250,7 @@ fn typed_research_scope(
     s: &crate::service::TradeAssemblyService,
     p: &InstalledPluginPackage,
     asset: TypedResearchAsset,
+    paper: Option<&typed_research_wire::PaperInputs>,
 ) -> (data_plans::PlanScope, Value) {
     let context = DataContext {
         instruments: vec![InstrumentContext {
@@ -372,6 +377,35 @@ fn typed_research_scope(
         bindings[node] = json!({"pluginInstanceRef":p.plugin_ref,"pluginRef":p.plugin_ref,"operationId":operation});
         s.runtime().storage.put_json("entitlement_grants",capability,json!({"grantId":capability,"profile":"local_full","source":"test","capability":capability,"effect":"allow","state":"active","scope":"global","sourceType":"test","sourceRef":null,"precedence":10,"limits":{},"issuedAt":null,"expiresAt":null,"revokedAt":null,"reason":null}),&ctx("typed-research-entitlement")).unwrap();
     }
+    if let Some(paper) = paper {
+        paper.bind(s, &mut spec, &mut bindings);
+        let calendar = json!({"capability_requirement_ref":"research_calendar",
+            "calendar_ref":"fixture.research","timezone":"Etc/UTC",
+            "session_scope":"fixture_primary","max_age_ms":3600000});
+        spec["stages"]["market_clock"]["policy"]["session_triggers"] = json!([{
+            "version":"tradeassembly.session_trigger.v1","trigger_id":"research_paper",
+            "calendar":calendar,"anchor":"open","offset_ms":0,
+            "missed_run":{"policy":"catch_up","max_lateness_ms":3600000},
+            "retry":{"max_attempts":3,"backoff_ms":1000},
+            "execution_window":{"calendar":calendar,"open_offset_ms":0,"close_offset_ms":0},
+            "selections":[{"signal_requirement_ref":"signal_primary","selector_ref":"primary_symbol"}]}]);
+        let mut req = spec["capability_requirements"]["required"][0].clone();
+        req["requirement_id"] = json!("research_calendar");
+        req["capability"] = json!("test.typed_research.calendar@1");
+        req["required_for"] = json!(["paper"]);
+        req["stage_refs"] = json!(["market_clock"]);
+        req["substep_refs"] = json!([]);
+        req["dependency_refs"] = json!([]);
+        req["constraints"] = json!({"schema_refs":[tradeassembly_plugin_sdk::session_calendar::SESSION_CALENDAR_SCHEMA],
+            "data_shapes":[],"fields":[],"input_paths":[],"operations":[],"deterministic":false,"replayable":false});
+        spec["capability_requirements"]["required"].as_array_mut().unwrap().push(req);
+        bindings["research_calendar"] = json!({"pluginInstanceRef":p.plugin_ref,"pluginRef":p.plugin_ref,"operationId":"research_calendar"});
+        s.runtime().storage.put_json("entitlement_grants","test.typed_research.calendar@1",
+            json!({"grantId":"test.typed_research.calendar@1","profile":"local_full","source":"test",
+                "capability":"test.typed_research.calendar@1","effect":"allow","state":"active","scope":"global",
+                "sourceType":"test","sourceRef":null,"precedence":10,"limits":{},"issuedAt":null,"expiresAt":null,"revokedAt":null,"reason":null}),
+            &ctx("research-calendar-grant")).unwrap();
+    }
     let created=s.handle_http("POST","/product/strategies/create",json!({"id":spec["strategy_id"],"name":"Synthetic typed research","spec":spec,"idempotencyKey":"typed-research-create"}));
     assert_eq!(created.status, 201, "{}", created.body);
     let strategy = created.body["body"]["strategy"]["id"].as_str().unwrap();
@@ -409,8 +443,27 @@ fn typed_research_capture_plan(
     data_plans::StoredDataPlan,
     crate::service::data_captures::CaptureReceipt,
 ) {
+    typed_research_capture_plan_at(s, scope, bindings, mode, start, end, asset, s.runtime().clock.trusted_now_ms().unwrap())
+}
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Fixture arguments name each data and clock override at the call site."
+)]
+fn typed_research_capture_plan_at(
+    s: &crate::service::TradeAssemblyService,
+    scope: &data_plans::PlanScope,
+    bindings: &Value,
+    mode: &str,
+    start: i64,
+    end: i64,
+    asset: TypedResearchAsset,
+    cutoff: i64,
+) -> (
+    data_plans::StoredDataPlan,
+    crate::service::data_captures::CaptureReceipt,
+) {
     let response=s.handle_http("POST","/capability-graph-revisions",
-        json!({"strategyId":scope.strategy_id,"strategyVersionId":scope.strategy_version_id,"strategySpecHash":scope.strategy_spec_hash,"mode":mode,"bindings":bindings,"idempotencyKey":format!("typed-graph-{mode}")}),
+        json!({"strategyId":scope.strategy_id,"strategyVersionId":scope.strategy_version_id,"strategySpecHash":scope.strategy_spec_hash,"mode":mode,"bindings":bindings,"idempotencyKey":format!("typed-graph-{mode}-{}", scope.strategy_version_id)}),
     );
     assert_eq!(response.status, 200, "{}", response.body);
     let graph = response.body;
@@ -437,7 +490,7 @@ fn typed_research_capture_plan(
         "normal graph ID must match the published typed program"
     );
     assert_eq!(resolved_node("research_counter"), "research_counter");
-    let captured=s.handle_http("POST","/product/strategies/data-captures/create",json!({"capture":{"receiptVersion":"tradeassembly.data_capture_receipt.v2","policy":{"scope":scope,"capabilityGraphRevision":revision,"mode":mode,"acquisitionNode":acquisition_node,"replayNode":source_node,"parameterExtracts":{"snapshot":"/snapshot","digest":"/digest"},"context":{"instruments":[{"instrumentId":asset.instrument(),"assetClass":asset.asset_class(),"instrumentFamily":asset.family()}],"intervalMs":1000},"eventStartMs":start,"eventEndMs":end,"gapPolicy":"strict_fixed_interval"},"input":{"instrument":asset.instrument(),"start":start,"end":end,"origin":start,"cutoff":s.runtime().clock.trusted_now_ms().unwrap(),"interval":1000,"feed":asset.feed()}},"accountMode":"paper","idempotencyKey":format!("typed-capture-{mode}")}));
+    let captured=s.handle_http("POST","/product/strategies/data-captures/create",json!({"capture":{"receiptVersion":"tradeassembly.data_capture_receipt.v2","policy":{"scope":scope,"capabilityGraphRevision":revision,"mode":mode,"acquisitionNode":acquisition_node,"replayNode":source_node,"parameterExtracts":{"snapshot":"/snapshot","digest":"/digest"},"context":{"instruments":[{"instrumentId":asset.instrument(),"assetClass":asset.asset_class(),"instrumentFamily":asset.family()}],"intervalMs":1000},"eventStartMs":start,"eventEndMs":end,"gapPolicy":"strict_fixed_interval"},"input":{"instrument":asset.instrument(),"start":start,"end":end,"origin":start,"cutoff":cutoff,"interval":1000,"feed":asset.feed()}},"accountMode":"paper","idempotencyKey":format!("typed-capture-{mode}-{start}-{end}-{}", scope.strategy_version_id)}));
     assert_eq!(captured.status, 200, "{}", captured.body);
     let capture = crate::service::data_captures::current(
         s,
@@ -446,7 +499,7 @@ fn typed_research_capture_plan(
     .unwrap();
     assert!(capture.input_witness.is_some());
     assert_eq!(capture.replay_response.outputs["value"].points.len(), 6);
-    let prepared=s.handle_http("POST","/product/strategies/data-plans/prepare",json!({"scope":scope,"capabilityGraphRevisionId":revision,"mode":mode,"sourceCaptures":{(source_node):capture.capture_id},"idempotencyKey":format!("typed-prepare-{mode}")}));
+    let prepared=s.handle_http("POST","/product/strategies/data-plans/prepare",json!({"scope":scope,"capabilityGraphRevisionId":revision,"mode":mode,"sourceCaptures":{(source_node):capture.capture_id},"idempotencyKey":format!("typed-prepare-{mode}-{start}-{end}-{}", scope.strategy_version_id)}));
     assert_eq!(prepared.status, 200, "{}", prepared.body);
     (
         serde_json::from_value(prepared.body["plan"].clone()).unwrap(),
@@ -461,13 +514,27 @@ fn typed_research_fill_series(
     end: i64,
     asset: TypedResearchAsset,
 ) -> crate::historical_data::DatasetSnapshot {
+    typed_research_fill_series_with_prices(
+        s, scope, plan, start, end, asset, [100., 110., 90., 95., 95., 96.],
+    )
+}
+
+fn typed_research_fill_series_with_prices(
+    s: &crate::service::TradeAssemblyService,
+    scope: &data_plans::PlanScope,
+    plan: &data_plans::StoredDataPlan,
+    start: i64,
+    end: i64,
+    asset: TypedResearchAsset,
+    prices: [f64; 6],
+) -> crate::historical_data::DatasetSnapshot {
     use crate::historical_data::*;
     let stamp = |time| {
         chrono::DateTime::from_timestamp_millis(time)
             .unwrap()
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
     };
-    let observations = [100., 110., 90., 95., 95., 96.]
+    let observations = prices
         .into_iter()
         .enumerate()
         .map(|(index, price)| HistoricalObservation {
@@ -518,7 +585,7 @@ fn typed_research_fill_series(
             .unwrap(),
         capability_graph_revision_id: plan.content.plan.request.capability_graph_revision.clone(),
         capability_graph_fingerprint: plan.content.plan.capability_graph_fingerprint.clone(),
-        source_request_hash: canonical_sha256(&json!({"start":start,"end":end,"fixture":true}))
+        source_request_hash: canonical_sha256(&json!({"start":start,"end":end,"prices":prices,"fixture":true}))
             .unwrap(),
         upstream_refs: BTreeMap::new(),
     };
@@ -599,9 +666,18 @@ fn native_typed_crypto_spot_backtest_uses_exact_base_units_and_explicit_calendar
 }
 fn exercise_native_typed_research(asset: TypedResearchAsset) {
     crate::build_identity::install("1111111111111111111111111111111111111111").unwrap();
+    if let Some(settings) = typed_research_wire::Settings::from_env() {
+        if settings.resume {
+            settings.resume_server();
+        } else {
+            exercise_native_typed_order_policy(Some(&settings), false);
+        }
+        return;
+    }
     let operations = Arc::new(ForwardNative::default());
     let (dir, base, _, _) = data_plans::tests::fixture_service(Some(operations.clone()));
-    let service = base.for_authenticated_invocation("fixture", "typed-research-owner", None, None);
+    let (issuer, subject) = (String::from("fixture"), String::from("typed-research-owner"));
+    let service = base.for_authenticated_invocation(&issuer, &subject, None, None);
     let package = install_typed_research_package(&service, dir.path(), asset);
     for instance in service.runtime().plugins.list_instances().unwrap() {
         service
@@ -618,7 +694,7 @@ fn exercise_native_typed_research(asset: TypedResearchAsset) {
             Arc::new(TracedFixtureSandbox),
         ),
     );
-    let (scope, bindings) = typed_research_scope(&service, &package, asset);
+    let (scope, bindings) = typed_research_scope(&service, &package, asset, None);
     let end = service.runtime().clock.trusted_now_ms().unwrap();
     let start = end - 6000;
     let (plan, capture) =
@@ -693,7 +769,7 @@ fn exercise_native_typed_research(asset: TypedResearchAsset) {
         service.db(),
         (*service.runtime()).clone(),
     )
-    .for_authenticated_invocation("fixture", "typed-research-owner", None, None);
+    .for_authenticated_invocation(&issuer, &subject, None, None);
     assert_eq!(
         restored
             .runtime()
@@ -723,6 +799,9 @@ fn exercise_native_typed_research(asset: TypedResearchAsset) {
         .get_result(id)
         .unwrap()
         .unwrap();
+    if asset == TypedResearchAsset::Equity {
+        qualify_limit_result_projection(&restored, id, &snapshot, &result);
+    }
     let evidence = result.content.typed_evaluation.as_ref().unwrap();
     assert_eq!(evidence.frames_processed, 6);
     assert_eq!(evidence.warming_frames, 1);
@@ -900,8 +979,6 @@ fn exercise_native_typed_research(asset: TypedResearchAsset) {
         typed_research_consumers(
             &restored,
             &scope,
-            &plan,
-            &capture,
             &snapshot,
             id,
             &report.body["report"],
@@ -918,6 +995,7 @@ fn exercise_native_typed_research(asset: TypedResearchAsset) {
         "canonical-native-parity.json",
         &json!({"configuration":config,"backtest":completed,"report":report.body,"replay":replay,"paperSignals":paper_signals,"consumers":consumers,"qualification":"actual native synthetic pure plugin subprocesses and canonical typed research queue/state/replay with service recreation in the same Core process; diagnostic sandbox/test identity; no Core OS-process restart, SRT, normal local-owner bootstrap, live provider/history entitlement, full sizing/risk/stop/screen parity or actual pack formula qualification"}),
     );
+
 }
 
 // This extension creates both backtests with ordinary typed processing. Only
@@ -926,20 +1004,13 @@ fn exercise_native_typed_research(asset: TypedResearchAsset) {
 fn typed_research_consumers(
     s: &crate::service::TradeAssemblyService,
     scope: &data_plans::PlanScope,
-    plan: &data_plans::StoredDataPlan,
-    capture: &crate::service::data_captures::CaptureReceipt,
     snapshot: &crate::historical_data::DatasetSnapshot,
     primary_id: &str,
     primary_report: &Value,
 ) -> Value {
-    let mut config = typed_research_configuration(
-        s,
-        scope,
-        plan,
-        capture,
-        snapshot,
-        TypedResearchAsset::Equity,
-    );
+    // Compare the same retained assumptions, including V3 policy/calculator
+    // identity. Only the explicit cost scenario changes.
+    let mut config = s.runtime().backtests.get_manifest(primary_id).unwrap().unwrap().content.configuration;
     config.costs.notional_fee_bps = 10;
     let created = s.handle_http(
         "POST",
@@ -949,7 +1020,7 @@ fn typed_research_consumers(
     assert_eq!(created.status, 202, "{}", created.body);
     let second_id = created.body["runId"].as_str().unwrap().to_string();
     let mut done = Value::Null;
-    for index in 0..5 {
+    for index in 0..16 {
         std::thread::sleep(std::time::Duration::from_millis(5));
         let step = s.handle_http("POST", "/backtests:process", json!({"runId":second_id,"worker":"typed-owner-cost-case","idempotencyKey":format!("typed-cost-{index}")}));
         assert!(matches!(step.status, 200 | 202), "{}", step.body);
@@ -1007,6 +1078,30 @@ fn typed_research_consumers(
     };
     let comparison = s.handle_http("POST","/research-comparisons",json!({"sourceRunIds":[primary_id,second_id],"scope":{"strategyId":scope.strategy_id,"allowCrossVersion":false,"compatibleStrategyIds":[]},"policy":policy,"idempotencyKey":"typed-real-cost-comparison"}));
     assert_eq!(comparison.status, 201, "{}", comparison.body);
+    // Exercise the same persisted comparison preparation used by Studio; do
+    // not synthesize provenance or silently choose a later strategy draft.
+    let paper_preparation = s.handle_http(
+        "POST",
+        "/product/strategies/research/promote-to-paper",
+        json!({"strategyId":scope.strategy_id,
+            "comparisonId":comparison.body["record"]["comparisonId"],
+            "sourceRunId":primary_id,
+            "manifestHash":comparison.body["manifest"]["manifestHash"]}),
+    );
+    assert_eq!(paper_preparation.body["body"]["status"], "prepared", "{}", paper_preparation.body);
+    let selection = &paper_preparation.body["body"]["researchSelection"];
+    assert_eq!(selection["strategyVersionId"], scope.strategy_version_id);
+    assert_eq!(selection["paperSetupKind"], "typed_pipeline");
+    assert_eq!(selection["sourceRunId"], primary_id);
+    assert_eq!(selection["manifestHash"], comparison.body["manifest"]["manifestHash"]);
+    assert_eq!(selection["artifactHash"], comparison.body["artifact"]["artifactHash"]);
+    let scheduled_assumption = config.typed_evaluation.as_ref()
+        .and_then(|binding| binding.calendar_evidence.as_ref())
+        .is_some_and(|calendar| calendar.acknowledge_each_bar_instead_of_session_triggers);
+    assert_eq!(selection["researchSchedulingAssumption"], if scheduled_assumption {
+        json!("each_completed_bar_not_session_triggers")
+    } else { Value::Null });
+    assert_eq!(paper_preparation.body["body"]["executionAuthorityGranted"], false);
     let artifact = &comparison.body["artifact"]["artifact"];
     assert_eq!(artifact["blocked"], false, "{artifact}");
     for field in ["absoluteEquity", "normalizedEquityBps", "drawdown"] {
@@ -1168,7 +1263,13 @@ fn typed_research_consumers(
             "{row}"
         );
     }
-    json!({"secondBacktest":done,"comparison":comparison.body,"robustness":robust_report.body,"workerBoundary":"existing bare system worker consumed verified admitted immutable reports only; no typed/plugin calls, no stored-owner impersonation; owner-scoped/delegated processing is not qualified"})
+    json!({"secondBacktest":done,"comparison":comparison.body,"paperPreparation":paper_preparation.body,"robustness":robust_report.body,"workerBoundary":"existing bare system worker consumed verified admitted immutable reports only; no typed/plugin calls, no stored-owner impersonation; owner-scoped/delegated processing is not qualified"})
 }
 
 include!("typed_recompute_fixture.rs");
+
+mod typed_research_wire { include!("typed_research_studio_fixture.rs"); }
+
+include!("typed_research_limit_result_fixture.rs");
+
+include!("typed_research_order_policy_fixture.rs");

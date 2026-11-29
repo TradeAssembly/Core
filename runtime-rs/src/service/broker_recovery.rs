@@ -63,7 +63,7 @@ pub(super) fn recover(service: &TradeAssemblyService, body: Value) -> ServiceRes
         capability_resolver: runtime.capability_resolver.clone(),
         clock: runtime.clock.clone(),
         leases: runtime.leases.clone(),
-        owner,
+        owner: owner.into(),
     };
     let plan = match prepare_recovery_plan(deps, &request.original_idempotency_key, observer) {
         Ok(plan) => plan,

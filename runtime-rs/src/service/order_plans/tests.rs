@@ -1144,3 +1144,45 @@ fn v2_source_pure_round_never_wraps_dispatch_or_survives_next_boundary() {
         .unwrap();
     assert!(source.state().unwrap().is_none());
 }
+
+#[test]
+fn modeled_proposal_uses_the_same_cash_price_and_gross_limits_without_reservations() {
+    let (_dir, s, f, p) = fixture();
+    let order = plan(&s, &f, &p, "modeled-risk").order;
+    let inputs = ProposalRiskInputs {
+        account: &f.account,
+        metadata: &f.metadata,
+        quote: &f.quote,
+        unreserved_cash: number("100"),
+        gross_floor: Decimal::ZERO,
+    };
+    assert_eq!(
+        validate_proposal_risk(&p, &inputs, &order, number("100")).unwrap(),
+        number("61")
+    );
+    assert_eq!(
+        validate_proposal_risk(&p, &inputs, &order, number("60")).unwrap_err(),
+        "order_plan_risk_limit_exceeded"
+    );
+    let expensive = BrokerOrderV2 {
+        pricing: PriceInstruction::Limit {
+            limit_price: number("100.01"),
+        },
+        ..order.clone()
+    };
+    assert_eq!(
+        validate_proposal_risk(&p, &inputs, &expensive, number("100")).unwrap_err(),
+        "order_plan_risk_limit_exceeded"
+    );
+    let mut occupied = inputs;
+    occupied.gross_floor = number("150");
+    assert_eq!(
+        validate_proposal_risk(&p, &occupied, &order, number("100")).unwrap_err(),
+        "order_plan_risk_limit_exceeded"
+    );
+    // Pure validation never creates a reservation or consumes simulated/live cash.
+    let (stored, ledger, available) = cash(&s, &f).unwrap();
+    assert!(stored.is_none());
+    assert!(ledger.reservations.is_empty());
+    assert_eq!(available, number("100"));
+}

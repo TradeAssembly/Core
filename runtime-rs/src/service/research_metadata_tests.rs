@@ -559,3 +559,22 @@ fn real_dataset_ingestion_and_uncompleted_commands_keep_their_existing_c3_path()
     .unwrap()
     .is_none());
 }
+
+#[test]
+fn paper_preparation_requires_owned_verified_comparison_and_never_activates() {
+    let (_dir, owner, foreign) = fixture();
+    let missing = promote_to_paper(&owner, &json!({"strategyId":"metadata-strategy"}));
+    assert_eq!(missing["status"], "blocked");
+    assert_eq!(missing["error"]["code"], "research_selection_required");
+    for service in [&owner, &foreign] {
+        let result = promote_to_paper(
+            service,
+            &json!({
+                "strategyId":"metadata-strategy", "comparisonId":"unowned-comparison", "sourceRunId":"unowned-run"
+            }),
+        );
+        assert_eq!(result["error"]["code"], "object_not_available");
+        assert_eq!(result["executionAuthorityGranted"], false);
+        assert!(result.get("researchSelection").is_none());
+    }
+}

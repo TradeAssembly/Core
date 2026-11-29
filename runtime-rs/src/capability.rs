@@ -907,6 +907,14 @@ fn entitlement_decision_for_candidate(
         .iter()
         .filter(|grant| grant.capability == requirement.capability)
         .filter(|grant| {
+            !grant
+                .grant_id
+                .starts_with(EntitlementGrant::LOCAL_INSTANCE_DENY_PREFIX)
+                || candidate.is_some_and(|(plugin, _)| {
+                    grant.local_deny_instance() == Some(plugin.instance_ref.as_str())
+                })
+        })
+        .filter(|grant| {
             grant.source_type != crate::default_free_plugin_policy::SOURCE_TYPE
                 || candidate.is_some_and(|(plugin, operation)| {
                     crate::default_free_plugin_policy::grant_matches_candidate(
@@ -966,7 +974,7 @@ fn entitlement_decision_for_candidate(
     }
 }
 
-fn grant_is_expired(grant: &EntitlementGrant, evaluation_epoch: Option<&str>) -> bool {
+pub(crate) fn grant_is_expired(grant: &EntitlementGrant, evaluation_epoch: Option<&str>) -> bool {
     if matches!(grant.state.as_str(), "expired" | "revoked") {
         return true;
     }
@@ -1601,7 +1609,9 @@ fn fingerprint(parts: &[&str]) -> String {
     format!("sha256:{hex}")
 }
 
-fn parse_entitlement_instant(value: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+pub(crate) fn parse_entitlement_instant(
+    value: &str,
+) -> Option<chrono::DateTime<chrono::FixedOffset>> {
     chrono::DateTime::parse_from_rfc3339(value.trim()).ok()
 }
 

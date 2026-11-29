@@ -25,8 +25,17 @@ async fn unauthenticated_rest_cannot_read_strategy_workspace() {
 
 #[tokio::test]
 async fn shell_http_requires_authority_and_isolates_owner_strategies() {
+    assert_workspace_projection_isolation("shell").await;
+}
+
+#[tokio::test]
+async fn operational_http_requires_authority_and_isolates_owner_strategies() {
+    assert_workspace_projection_isolation("operational").await;
+}
+
+async fn assert_workspace_projection_isolation(projection: &str) {
     let (base, owner) = spawn_authenticated_api().await;
-    let route = format!("{base}/workspace/shell");
+    let route = format!("{base}/workspace/{projection}");
     assert_eq!(reqwest::get(&route).await.unwrap().status().as_u16(), 401);
     assert_eq!(
         owner
@@ -59,7 +68,12 @@ async fn shell_http_requires_authority_and_isolates_owner_strategies() {
         .unwrap()
         .iter()
         .any(|s| s["id"] == "private-shell-fixture"));
-    assert!(shell.get("journalEvents").is_none());
+    if projection == "shell" {
+        assert!(shell.get("journalEvents").is_none());
+    } else {
+        assert_eq!(shell["journalProjection"]["completeness"], "not_loaded");
+        assert_eq!(shell["journalEvents"], json!([]));
+    }
     let other: Value = owner
         .get(&route)
         .header(
@@ -195,6 +209,30 @@ async fn loopback_and_claimed_local_owner_do_not_authorize_studio_graphql() {
 }
 
 #[tokio::test]
+async fn data_collection_routes_require_authenticated_studio_transport() {
+    let (base, owner) = spawn_authenticated_api().await;
+    let anonymous = reqwest::Client::new();
+    for (action, expected_error) in [
+        ("create", "data_collection_command_invalid"),
+        ("get", "data_collection_id_required"),
+    ] {
+        let url = format!("{base}/product/strategies/data-collections/{action}");
+        let denied = anonymous.post(&url).json(&json!({})).send().await.unwrap();
+        assert_eq!(denied.status().as_u16(), 401);
+        let denied: Value = denied.json().await.unwrap();
+        assert_eq!(
+            denied["error"]["code"],
+            "studio_transport_authentication_required"
+        );
+
+        let invalid = owner.post(&url).json(&json!({})).send().await.unwrap();
+        assert_eq!(invalid.status().as_u16(), 400);
+        let invalid: Value = invalid.json().await.unwrap();
+        assert_eq!(invalid["error"]["code"], expected_error);
+    }
+}
+
+#[tokio::test]
 async fn documented_http_routes_are_served_by_rust_axum_api() {
     let (base_url, client) = spawn_authenticated_api().await;
 
@@ -217,12 +255,15 @@ async fn documented_http_routes_are_served_by_rust_axum_api() {
             "{route} fell through route_not_found: {body:#}"
         );
         let expected_domain_not_found = status.as_u16() == 404;
-        let expected_authority_gate = status.as_u16() == 403
-            && matches!(
-                route,
-                "POST /product/sightline/selections/set"
-                    | "POST /product/sightline/selections/share"
-            );
+        let expected_authority_error = match route {
+            "POST /product/sightline/selections/set"
+            | "POST /product/sightline/selections/share" => {
+                Some("sightline_user_authority_required")
+            }
+            "POST /product/sightline/selections/revoke" => Some("sightline_surface_required"),
+            _ => None,
+        }
+        .filter(|_| status.as_u16() == 403);
         if route == "POST /graphql" {
             assert_eq!(
                 status.as_u16(),
@@ -250,8 +291,11 @@ async fn documented_http_routes_are_served_by_rust_axum_api() {
             continue;
         }
         if route == "POST /product/strategies/share-snapshots/create" {
-            assert_eq!(status.as_u16(), 501);
-            assert_eq!(body["error"]["code"], "durable_share_snapshots_unavailable");
+            assert_eq!(status.as_u16(), 400, "{route}: {body:#}");
+            assert_eq!(
+                body["error"]["code"], "snapshot_idempotency_key_required",
+                "{route}: {body:#}"
+            );
             assert_eq!(body["error"]["retryable"], false);
             assert!(body.get("snapshot").is_none());
             continue;
@@ -299,12 +343,12 @@ async fn documented_http_routes_are_served_by_rust_axum_api() {
             status.is_success()
                 || status.as_u16() == 400
                 || expected_domain_not_found
-                || expected_authority_gate,
+                || expected_authority_error.is_some(),
             "{route} returned unexpected status {status}: {body:#}"
         );
-        if expected_authority_gate {
+        if let Some(expected_error) = expected_authority_error {
             assert_eq!(
-                body["error"]["code"], "sightline_user_authority_required",
+                body["error"]["code"], expected_error,
                 "{route} must fail closed with the explicit trusted-principal error"
             );
         }

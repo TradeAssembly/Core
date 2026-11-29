@@ -230,6 +230,29 @@ pub struct EntitlementGrant {
     pub reason: Option<String>,
 }
 
+impl EntitlementGrant {
+    pub(crate) const LOCAL_INSTANCE_DENY_PREFIX: &str = "grant:local_instance_override:deny:";
+
+    pub(crate) fn is_local_deny(&self) -> bool {
+        self.source == "local_override"
+            && self.source_type == "local_override"
+            && self.profile == crate::capability::LOCAL_FULL_PROFILE
+            && self.effect == "deny"
+            && self.source_ref.as_deref() == Some("tradeassembly.local_admin")
+    }
+
+    pub(crate) fn local_deny_instance(&self) -> Option<&str> {
+        if self.is_local_deny()
+            && self.grant_id.starts_with(Self::LOCAL_INSTANCE_DENY_PREFIX)
+            && self.scope == "plugin_instance"
+        {
+            self.limits.get("targetPluginInstanceRef")?.as_str()
+        } else {
+            None
+        }
+    }
+}
+
 fn default_entitlement_scope() -> String {
     "global".to_string()
 }

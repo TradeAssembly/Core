@@ -3,6 +3,9 @@
 //! This module deliberately does not supervise a process. It prepares private
 //! state and returns the exact command the caller may execute in the foreground.
 
+mod compatibility;
+mod update;
+
 use crate::finance_authority::{
     REQUIRED_WARDEN_SERVICE_VERSION, TRADEASSEMBLY_PEP_MANIFEST, TRADEASSEMBLY_POLICY_BUNDLE,
 };
@@ -28,8 +31,24 @@ const KEY_ID: &str = "tradeassembly-local-key";
 const SCHEMA: &str = "tradeassembly.local-installation.v1";
 const SETUP_SCHEMA: &str = "tradeassembly.local-setup.v1";
 const TIMEOUT: Duration = Duration::from_secs(30);
+// Approved pre-versioned Studio and Core candidate pairs. Match the complete
+// pair so a partial or edited installation cannot enter the migration lane.
+const LEGACY_POLICY_PAIRS: [(&str, &str); 3] = [
+    (
+        "ac599c47b59424fb547b4377c1bf6ac80f9d405739d1931c1f8faba7718b7f27",
+        "2acf8cbf90ef7540f5aa4210322dcfd66bc36e91341864f8342e3f56c2be9cc5",
+    ),
+    (
+        "10c3440ed6211bd9543daf73191b9f685c530b2d4d9f4cfbd13ddab0dde70be9",
+        "a8035e1480cf4008e5cd71d136efedb0e6c140a59e3c3340c42a88a11ae86dd8",
+    ),
+    (
+        "e0232bc01e6d19757f4ffaed9294a26ac46de4650e7d021e9e92d8287b53a863",
+        "a8035e1480cf4008e5cd71d136efedb0e6c140a59e3c3340c42a88a11ae86dd8",
+    ),
+];
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Installation {
     schema_version: String,
@@ -57,12 +76,11 @@ pub fn prepare(state_dir: &Path, warden_binary: &Path, port: u16) -> Result<Valu
         if saved.schema_version != SCHEMA
             || saved.service_version != REQUIRED_WARDEN_SERVICE_VERSION
             || saved.executable != binary.display().to_string()
-            || saved.sha256 != digest
             || saved.port != port
         {
             return Err("local_installation_integrity_failed".into());
         }
-        verify_version(&binary)?;
+        update::verify(&state, &saved, &binary, &digest)?;
         saved
     } else {
         for entry in fs::read_dir(&state).map_err(|_| "local_install_state_unavailable")? {
@@ -106,13 +124,10 @@ pub fn prepare(state_dir: &Path, warden_binary: &Path, port: u16) -> Result<Valu
     let warden_database = state.join("warden.sqlite");
     let key = state.join("signing.seed");
     let token = state.join("warden.token");
-    let policy = state.join("policy-bundle.json");
-    let peps = state.join("peps.json");
     let runtime = state.join("runtime.json");
+    let (policy, peps) = policy_files(&state, true)?;
     private_bytes(&key, 32)?;
     private_token(&token)?;
-    publish_or_verify_text(&policy, TRADEASSEMBLY_POLICY_BUNDLE)?;
-    publish_or_verify_text(&peps, TRADEASSEMBLY_PEP_MANIFEST)?;
 
     let mut bootstrap = base_command(&binary, &warden_database, &key, &peps);
     if warden_database.is_file() {
@@ -120,15 +135,7 @@ pub fn prepare(state_dir: &Path, warden_binary: &Path, port: u16) -> Result<Valu
     } else {
         run_bounded(&mut bootstrap, &[OsString::from("bootstrap")])?;
     }
-    let mut policy_command = base_command(&binary, &warden_database, &key, &peps);
-    run_bounded(
-        &mut policy_command,
-        &[
-            OsString::from("install-policy"),
-            OsString::from("--bundle"),
-            policy.clone().into_os_string(),
-        ],
-    )?;
+    install_policy(&binary, &warden_database, &key, &policy, &peps)?;
 
     let owner = LocalOwnerIdentity::for_database(&database)?;
     let config = RuntimeConfigLayer {
@@ -223,9 +230,26 @@ fn bundled_sandbox_command() -> Option<String> {
     Some(launcher.display().to_string())
 }
 
-/// Build the foreground Warden command after validating the persisted install.
-pub fn policy_command(state_dir: &Path) -> Result<Command, String> {
-    let state = validate_state_root(state_dir)?;
+fn install_policy(
+    binary: &Path,
+    database: &Path,
+    key: &Path,
+    policy: &Path,
+    peps: &Path,
+) -> Result<(), String> {
+    let mut command = base_command(binary, database, key, peps);
+    run_bounded(
+        &mut command,
+        &[
+            OsString::from("install-policy"),
+            OsString::from("--bundle"),
+            policy.as_os_str().to_owned(),
+        ],
+    )?;
+    Ok(())
+}
+
+fn verified_policy_installation(state: &Path) -> Result<Installation, String> {
     let installation = read_installation(&state.join("installation.json"))?;
     if installation.schema_version != SCHEMA
         || installation.service_version != REQUIRED_WARDEN_SERVICE_VERSION
@@ -234,25 +258,73 @@ pub fn policy_command(state_dir: &Path) -> Result<Command, String> {
         return Err("local_installation_record_invalid".into());
     }
     let binary = PathBuf::from(&installation.executable);
-    if !binary.is_absolute() || sha256_file(&binary)? != installation.sha256 {
+    if !binary.is_absolute() {
         return Err("local_installation_integrity_failed".into());
     }
-    verify_version(&binary)?;
+    update::verify(state, &installation, &binary, &sha256_file(&binary)?)?;
     let database = state.join("warden.sqlite");
     reject_symlinks(&database)?;
     let key = state.join("signing.seed");
-    let peps = state.join("peps.json");
-    if !key.is_file() || !state.join("warden.token").is_file() || !peps.is_file() {
+    if !key.is_file() || !state.join("warden.token").is_file() {
         return Err("local_installation_incomplete".into());
     }
     validate_private_file(&key, 32)?;
     validate_private_file(&state.join("warden.token"), 64)?;
-    publish_or_verify_text(&peps, TRADEASSEMBLY_PEP_MANIFEST)?;
-    publish_or_verify_text(
-        &state.join("policy-bundle.json"),
-        TRADEASSEMBLY_POLICY_BUNDLE,
+    Ok(installation)
+}
+
+/// Admit an authenticated compatible replacement without changing enrollment.
+/// The caller owns artifact authentication and stopping the existing service.
+pub fn authorize_update(
+    state_dir: &Path,
+    binary: &Path,
+    port: u16,
+    enrolled: &str,
+    candidate: &str,
+) -> Result<(), String> {
+    update::admit(state_dir, binary, port, enrolled, candidate)
+}
+
+/// Stage this runtime's policy without rewriting runtime configuration.
+pub fn prepare_existing_policy(state_dir: &Path) -> Result<Value, String> {
+    let state = validate_state_root(state_dir)?;
+    let installation = verified_policy_installation(&state)?;
+    let _reservation = std::net::TcpListener::bind(("127.0.0.1", installation.port))
+        .map_err(|_| "local_policy_port_in_use")?;
+    let database = state.join("warden.sqlite");
+    if !database.is_file() {
+        return Err("local_installation_incomplete".into());
+    }
+    let (policy, peps) = policy_files(&state, true)?;
+    let key = state.join("signing.seed");
+    install_policy(
+        Path::new(&installation.executable),
+        &database,
+        &key,
+        &policy,
+        &peps,
     )?;
-    let mut command = base_command(&binary, &database, &key, &peps);
+    let relative_peps = peps
+        .strip_prefix(&state)
+        .map_err(|_| "local_install_state_invalid")?;
+    Ok(json!({
+        "ok": true,
+        "schemaVersion": "tradeassembly.local-policy-prepare.v1",
+        "pepsPath": relative_peps.to_str().ok_or("local_install_state_invalid")?.replace('\\', "/"),
+    }))
+}
+
+/// Build the foreground Warden command after validating the persisted install.
+pub fn policy_command(state_dir: &Path) -> Result<Command, String> {
+    let state = validate_state_root(state_dir)?;
+    let installation = verified_policy_installation(&state)?;
+    let (_, peps) = policy_files(&state, false)?;
+    let mut command = base_command(
+        Path::new(&installation.executable),
+        &state.join("warden.sqlite"),
+        &state.join("signing.seed"),
+        &peps,
+    );
     command
         .arg("serve")
         .arg("--bind")
@@ -260,6 +332,90 @@ pub fn policy_command(state_dir: &Path) -> Result<Command, String> {
         .arg("--token-file")
         .arg(absolute(&state.join("warden.token"))?);
     Ok(command)
+}
+
+fn policy_files(state: &Path, prepare: bool) -> Result<(PathBuf, PathBuf), String> {
+    let legacy_policy = state.join("policy-bundle.json");
+    let legacy_peps = state.join("peps.json");
+    let current_policy = hex_encode(&Sha256::digest(TRADEASSEMBLY_POLICY_BUNDLE));
+    let current_peps = hex_encode(&Sha256::digest(TRADEASSEMBLY_PEP_MANIFEST));
+    let saved_policy = policy_file_hash(&legacy_policy)?;
+    let saved_peps = policy_file_hash(&legacy_peps)?;
+    let (policy, peps) = if saved_policy
+        .as_ref()
+        .is_none_or(|hash| hash == &current_policy)
+        && saved_peps.as_ref().is_none_or(|hash| hash == &current_peps)
+    {
+        (legacy_policy, legacy_peps)
+    } else if saved_policy
+        .as_deref()
+        .zip(saved_peps.as_deref())
+        .is_some_and(|pair| LEGACY_POLICY_PAIRS.contains(&pair))
+    {
+        // Keep the old entry points usable by the previous app. No runtime
+        // uses the preserved policy files with the newly compiled policy.
+        let legal = state.join("legal");
+        let versions = legal.join("warden-policies");
+        let selected = versions.join(format!("{current_policy}-{current_peps}"));
+        for directory in [&legal, &versions, &selected] {
+            reject_symlinks(directory)?;
+            if prepare {
+                create_private_directory(directory)?;
+            }
+            validate_state_root(directory)?;
+        }
+        (
+            selected.join("policy-bundle.json"),
+            selected.join("peps.json"),
+        )
+    } else {
+        return Err("local_install_policy_integrity_failed".into());
+    };
+    for (path, text, hash) in [
+        (&policy, TRADEASSEMBLY_POLICY_BUNDLE, &current_policy),
+        (&peps, TRADEASSEMBLY_PEP_MANIFEST, &current_peps),
+    ] {
+        if prepare {
+            publish_or_verify_text(path, text)?;
+        } else if policy_file_hash(path)?.as_deref() != Some(hash.as_str()) {
+            return Err("local_install_policy_integrity_failed".into());
+        }
+    }
+    Ok((policy, peps))
+}
+
+fn policy_file_hash(path: &Path) -> Result<Option<String>, String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("local_install_policy_integrity_failed".into()),
+    };
+    if metadata.len() > 1024 * 1024 {
+        return Err("local_install_policy_integrity_failed".into());
+    }
+    validate_private_file(path, metadata.len())?;
+    let bytes = read_private_bytes(path).map_err(|_| "local_install_policy_integrity_failed")?;
+    Ok(Some(hex_encode(&Sha256::digest(bytes))))
+}
+
+fn create_private_directory(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    crate::windows_private::ensure_directory(path).map_err(|_| "local_install_state_insecure")?;
+    #[cfg(not(windows))]
+    {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(_) => return Err("local_install_state_unavailable".into()),
+        }
+    }
+    Ok(())
 }
 
 fn base_command(binary: &Path, database: &Path, key: &Path, peps: &Path) -> Command {
@@ -397,6 +553,18 @@ fn prepare_state_root(path: &Path) -> Result<PathBuf, String> {
         {
             return Err("local_install_state_symlink".into());
         }
+        if name == "credentials" || name == "auth" {
+            // Existing provider custody and installation-scoped agent sign-in
+            // stay in place through setup. Their owners validate the contents.
+            validate_state_root(&entry.path())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if symlink_metadata(&entry.path())?.uid() != unsafe { libc::geteuid() } {
+                    return Err("local_install_state_insecure".into());
+                }
+            }
+        }
         if !recognized(name.to_string_lossy().as_ref()) {
             return Err("local_install_state_unrecognized".into());
         }
@@ -456,6 +624,8 @@ fn recognized(name: &str) -> bool {
             | "warden.sqlite.integrity-pending"
             | "runtime.db-shm"
             | "runtime.db-wal"
+            | "runtime.db.oauth.lock"
+            | "runtime.db.onboarding.lock"
             | "signing.seed"
             | "warden.token"
             | "policy-bundle.json"
@@ -465,6 +635,8 @@ fn recognized(name: &str) -> bool {
             | "agent-runner.out.log"
             | "agent-runner.err.log"
             | "artifacts"
+            | "credentials"
+            | "auth"
             | "legal"
             | ".local-owner"
             | "runtime.db.local-owner"
@@ -766,6 +938,49 @@ mod tests {
     }
 
     #[test]
+    fn local_install_preserves_broker_locks_without_adopting_unmarked_state() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let state = prepare_state_root(&root.join("state")).unwrap();
+        for name in ["runtime.db.oauth.lock", "runtime.db.onboarding.lock"] {
+            publish_bytes(&state.join(name), b"").unwrap();
+        }
+        assert_eq!(prepare_state_root(&state).unwrap(), state);
+        for name in ["runtime.db.oauth.lock", "runtime.db.onboarding.lock"] {
+            assert!(state.join(name).is_file());
+        }
+        let binary = root.join("warden");
+        fs::write(&binary, b"not executed").unwrap();
+        assert_eq!(
+            prepare(&state, &binary, 8181).unwrap_err(),
+            "local_install_state_unrecognized"
+        );
+        publish_bytes(&state.join("runtime.db.unknown.lock"), b"").unwrap();
+        assert_eq!(
+            prepare_state_root(&state).unwrap_err(),
+            "local_install_state_unrecognized"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_install_rejects_symlinked_broker_locks() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let target = root.join("lock-target");
+        publish_bytes(&target, b"").unwrap();
+        for name in ["runtime.db.oauth.lock", "runtime.db.onboarding.lock"] {
+            let state = prepare_state_root(&root.join(name)).unwrap();
+            symlink(&target, state.join(name)).unwrap();
+            assert_eq!(
+                prepare_state_root(&state).unwrap_err(),
+                "local_install_state_symlink"
+            );
+        }
+    }
+
+    #[test]
     fn local_install_preserves_known_warden_recovery_marker_for_authority_validation() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path().canonicalize().unwrap();
@@ -784,6 +999,50 @@ mod tests {
         assert_eq!(
             prepare(&state, &binary, 8181).unwrap_err(),
             "local_install_state_unrecognized"
+        );
+    }
+
+    #[test]
+    fn local_install_preserves_private_agent_auth_without_adopting_unmarked_state() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let state = prepare_state_root(&root.join("state")).unwrap();
+        let auth = prepare_state_root(&state.join("auth")).unwrap();
+        let session = auth.join("cli-session.bin");
+        publish_bytes(&session, b"opaque test session owned by identity layer").unwrap();
+        assert_eq!(prepare_state_root(&state).unwrap(), state);
+        assert_eq!(
+            read_private_bytes(&session).unwrap(),
+            b"opaque test session owned by identity layer"
+        );
+        let binary = root.join("warden");
+        fs::write(&binary, b"not executed").unwrap();
+        assert_eq!(
+            prepare(&state, &binary, 8181).unwrap_err(),
+            "local_install_state_unrecognized"
+        );
+        assert!(!state.join("installation.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_install_rejects_insecure_or_symlinked_agent_auth() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let state = prepare_state_root(&root.join("state")).unwrap();
+        let auth = prepare_state_root(&state.join("auth")).unwrap();
+        fs::set_permissions(&auth, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            prepare_state_root(&state).unwrap_err(),
+            "local_install_state_insecure"
+        );
+        fs::set_permissions(&auth, fs::Permissions::from_mode(0o700)).unwrap();
+        let other = prepare_state_root(&root.join("other-state")).unwrap();
+        symlink(&auth, other.join("auth")).unwrap();
+        assert_eq!(
+            prepare_state_root(&other).unwrap_err(),
+            "local_install_state_symlink"
         );
     }
 

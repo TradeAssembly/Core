@@ -11,6 +11,7 @@ use crate::spec::{OrderType, StrategySpec};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+pub mod limit_orders;
 pub mod portfolio_capacity;
 pub mod portfolio_program;
 pub mod portfolio_vwap;
@@ -162,6 +163,22 @@ pub enum KernelError {
 }
 
 impl CompiledStrategy {
+    /// Numeric inputs actually consumed by this compiled price evaluator.
+    /// Declared StrategySpec variables are not executable parameter bindings.
+    pub fn research_parameters(&self) -> BTreeMap<String, i64> {
+        let mut parameters = BTreeMap::from([
+            (
+                "price.entry.threshold_micros".into(),
+                self.entry.threshold_micros,
+            ),
+            ("price.quantity_micros".into(), self.quantity),
+        ]);
+        if let Some(exit) = self.exit {
+            parameters.insert("price.exit.threshold_micros".into(), exit.threshold_micros);
+        }
+        parameters
+    }
+
     pub fn compile_json(payload: &Value) -> Result<Self, KernelError> {
         let spec = StrategySpec::model_validate(payload.clone())
             .map_err(|_| KernelError::InvalidStrategySpec)?;
@@ -333,8 +350,13 @@ pub fn run(
     config: SimulationConfig,
 ) -> Result<KernelResult, KernelError> {
     validate_config(strategy, config)?;
-    simulate_decisions(observations, config, |observation, position| {
-        evaluate_observation(strategy, observation, position, config.timing)
+    simulate_decisions(observations, config, |observation, position, _cash| {
+        Ok(evaluate_observation(
+            strategy,
+            observation,
+            position,
+            config.timing,
+        ))
     })
 }
 
@@ -364,6 +386,34 @@ pub fn run_with_signals_after_warmup(
     config: SimulationConfig,
     warmup_observations: u64,
 ) -> Result<KernelResult, KernelError> {
+    if quantity <= 0 {
+        return Err(KernelError::UnsupportedSemantics(
+            "typed signals require explicit next-bar-open cash simulation",
+        ));
+    }
+    run_with_signal_sizing_after_warmup(
+        observations,
+        signals,
+        config,
+        warmup_observations,
+        |_bar, _cash| Ok(quantity),
+    )
+}
+
+/// Research sizing consumes only the current completed observation and the
+/// simulated cash remaining after prior fills and fees. It cannot inspect a
+/// future execution bar through this interface. The existing simulator retains
+/// authority over fills, capital, liquidity and quantity limits.
+///
+/// This entry point does not admit a published policy or imply limit-order
+/// support. The owning research service must verify that policy separately.
+pub fn run_with_signal_sizing_after_warmup(
+    observations: &[MarketObservation],
+    signals: &[BooleanSignal],
+    config: SimulationConfig,
+    warmup_observations: u64,
+    mut size_entry: impl FnMut(&MarketObservation, MoneyMicros) -> Result<Quantity, KernelError>,
+) -> Result<KernelResult, KernelError> {
     validate_simulation_config(config)?;
     if warmup_observations > 255
         || (warmup_observations > 0 && warmup_observations >= observations.len() as u64)
@@ -372,33 +422,38 @@ pub fn run_with_signals_after_warmup(
             .iter()
             .enumerate()
             .any(|(index, bar)| bar.bar_index != index)
-        || quantity <= 0
         || config.timing != ExecutionTiming::NextBarOpen
     {
         return Err(KernelError::UnsupportedSemantics(
             "typed signals require explicit next-bar-open cash simulation",
         ));
     }
-    simulate_decisions(observations, config, |bar, position| {
+    simulate_decisions(observations, config, |bar, position, cash| {
         if (bar.bar_index as u64) < warmup_observations {
-            return Decision::NoSignal {
+            return Ok(Decision::NoSignal {
                 bar_index: bar.bar_index,
-            };
+            });
         }
         let signal = signals[bar.bar_index];
         if signal.entry.is_none() || signal.exit.is_none() {
-            return Decision::NoSignal {
+            return Ok(Decision::NoSignal {
                 bar_index: bar.bar_index,
-            };
+            });
         }
         let side = if position > 0 && signal.exit == Some(true) {
             Some((OrderSide::Sell, position))
         } else if position == 0 && signal.entry == Some(true) {
+            let quantity = size_entry(bar, cash)?;
+            if quantity <= 0 {
+                return Err(KernelError::UnsupportedSemantics(
+                    "typed sizing must return a positive quantity",
+                ));
+            }
             Some((OrderSide::Buy, quantity))
         } else {
             None
         };
-        match side {
+        Ok(match side {
             Some((side, quantity)) => Decision::OrderIntent(OrderIntent {
                 decision_bar_index: bar.bar_index,
                 symbol: bar.symbol.clone(),
@@ -410,13 +465,13 @@ pub fn run_with_signals_after_warmup(
             None => Decision::NoSignal {
                 bar_index: bar.bar_index,
             },
-        }
+        })
     })
 }
 fn simulate_decisions(
     observations: &[MarketObservation],
     config: SimulationConfig,
-    mut decide: impl FnMut(&MarketObservation, Quantity) -> Decision,
+    mut decide: impl FnMut(&MarketObservation, Quantity, MoneyMicros) -> Result<Decision, KernelError>,
 ) -> Result<KernelResult, KernelError> {
     let mut result = KernelResult {
         decisions: Vec::new(),
@@ -428,7 +483,9 @@ fn simulate_decisions(
     let mut positions = BTreeMap::<String, Quantity>::new();
     for observation in observations {
         let position = positions.get(&observation.symbol).copied().unwrap_or(0);
-        let Decision::OrderIntent(intent) = decide(observation, position) else {
+        let Decision::OrderIntent(intent) =
+            decide(observation, position, result.ending_cash_micros)?
+        else {
             result.decisions.push(Decision::NoSignal {
                 bar_index: observation.bar_index,
             });

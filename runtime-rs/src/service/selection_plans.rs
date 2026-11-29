@@ -57,6 +57,21 @@ pub(super) fn template(
     service: &TradeAssemblyService,
     scope: &data_plans::PlanScope,
 ) -> Result<Option<(StrategySpec, SelectionStrategy)>, String> {
+    template_inner(service, scope, false)
+}
+/// Explicit selection/scheduler preparation may adapt a fixed program. Ordinary
+/// data plans must keep their original wire and never acquire a selection requirement.
+pub(super) fn schedulable_template(
+    service: &TradeAssemblyService,
+    scope: &data_plans::PlanScope,
+) -> Result<Option<(StrategySpec, SelectionStrategy)>, String> {
+    template_inner(service, scope, true)
+}
+fn template_inner(
+    service: &TradeAssemblyService,
+    scope: &data_plans::PlanScope,
+    allow_fixed: bool,
+) -> Result<Option<(StrategySpec, SelectionStrategy)>, String> {
     service
         .require_object("strategy", &scope.strategy_id)
         .map_err(|_| "selection_plan_not_available")?;
@@ -69,9 +84,17 @@ pub(super) fn template(
         .as_array()
         .ok_or("selection_plan_stage_invalid")?;
     let mut values = steps.iter().filter_map(|s| s["config"].get(CONFIG_KEY));
-    let Some(value) = values.next() else {
-        return Ok(None);
+    let value = values.next();
+    let fixed = if allow_fixed && value.is_none() {
+        steps
+            .first()
+            .and_then(|step| step["config"].get(crate::data_strategy::CONFIG_KEY))
+    } else {
+        None
     };
+    if value.is_none() && fixed.is_none() {
+        return Ok(None);
+    }
     if crate::spec::canonical_hash(&version["spec"])? != scope.strategy_spec_hash {
         return Err("selection_plan_spec_hash_invalid".into());
     }
@@ -90,8 +113,41 @@ pub(super) fn template(
     if !tradeassembly_strategy::spec::validate(&version["spec"]).valid {
         return Err("selection_plan_spec_invalid".into());
     }
-    let template: SelectionStrategy =
-        serde_json::from_value(value.clone()).map_err(|_| "selection_plan_template_invalid")?;
+    let template: SelectionStrategy = if let Some(value) = value {
+        serde_json::from_value(value.clone()).map_err(|_| "selection_plan_template_invalid")?
+    } else {
+        let program: DataStrategy = serde_json::from_value(fixed.unwrap().clone())
+            .map_err(|_| "selection_plan_fixed_program_invalid")?;
+        if program.trade_instruments.len() != 1 {
+            return Ok(None);
+        }
+        let instrument = &program.trade_instruments[0];
+        let matches = spec
+            .signal_market_requirements
+            .iter()
+            .flat_map(|market| {
+                market
+                    .selectors
+                    .iter()
+                    .filter(move |selector| {
+                        selector.selector_type == SelectorType::NormalizedInstrument
+                            && selector.normalized_id.as_deref()
+                                == Some(instrument.instrument_id.as_str())
+                            && json!(market.asset_class) == json!(instrument.asset_class)
+                            && json!(market.instrument_family)
+                                == json!(instrument.instrument_family)
+                    })
+                    .map(move |selector| SelectorRef {
+                        market_requirement_ref: market.requirement_id.clone(),
+                        selector_ref: selector.selector_id.clone(),
+                    })
+            })
+            .collect::<Vec<_>>();
+        if matches.len() != 1 {
+            return Err("selection_plan_fixed_selector_ambiguous".into());
+        }
+        fixed_program(&program, matches[0].clone())?
+    };
     if template.schema_version != "tradeassembly.selection_strategy.v1" {
         return Err("selection_plan_template_version_unsupported".into());
     }
@@ -174,9 +230,10 @@ fn resolve_bound_with_subject(
     {
         return Err("selection_plan_command_invalid".into());
     }
-    let (spec, template) =
-        super::order_plans::measured("selected_plan.template", || template(service, &c.scope))?
-            .ok_or("selection_plan_template_missing")?;
+    let (spec, template) = super::order_plans::measured("selected_plan.template", || {
+        schedulable_template(service, &c.scope)
+    })?
+    .ok_or("selection_plan_template_missing")?;
     if c.selection_receipts
         .keys()
         .any(|k| !template.selections.contains_key(k))

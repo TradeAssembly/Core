@@ -175,5 +175,9 @@
   "tradeassembly.strategy.order_plan.select",
   "tradeassembly.strategy.order_plan.settle",
   "tradeassembly.strategy.order_plan.status",
-  "tradeassembly.strategy.order_plan.submit"
+  "tradeassembly.strategy.order_plan.submit",
+  "tradeassembly.backtest.batch.create",
+  "tradeassembly.backtest.batch.get",
+  "tradeassembly.backtest.batch.list",
+  "tradeassembly.backtest.batch.process"
 ]

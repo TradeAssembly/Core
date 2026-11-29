@@ -19,6 +19,7 @@ use crate::strategy_kernel::{
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+pub(crate) mod order_policy;
 const UNIT: i64 = 1_000_000;
 
 pub fn execute(
@@ -33,6 +34,9 @@ pub fn execute(
         return Err("typed_backtest_owned_evaluator_required".into());
     }
     let configuration = &manifest.content.configuration;
+    if configuration.execution.order_type != crate::backtest_contracts::BacktestOrderType::Market {
+        return Err("backtest_limit_policy_adapter_required".into());
+    }
     verify_strategy_version(strategy_version, manifest)?;
     verify_dataset(snapshot, manifest)?;
     if configuration.capital.account_model != AccountModel::Cash
@@ -163,6 +167,23 @@ pub(crate) fn execute_typed(
 }
 
 pub(crate) fn validate_typed_model(
+    c: &crate::backtest_contracts::BacktestConfiguration,
+) -> Result<(), String> {
+    // Never route a declared order-policy model into fixed-quantity market
+    // simulation. Admission opens only when the owning limit/replay adapter exists.
+    if c.typed_evaluation
+        .as_ref()
+        .is_some_and(|b| b.order_policy_model.is_some())
+    {
+        return Err("typed_backtest_order_policy_adapter_required".into());
+    }
+    if c.execution.order_type != crate::backtest_contracts::BacktestOrderType::Market {
+        return Err("typed_backtest_order_policy_model_required".into());
+    }
+    validate_typed_cash_model(c)
+}
+
+fn validate_typed_cash_model(
     c: &crate::backtest_contracts::BacktestConfiguration,
 ) -> Result<(), String> {
     if c.capital.account_model != AccountModel::Cash

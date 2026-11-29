@@ -28,7 +28,17 @@ fn main() {
     assert!(request["ephemeralCredentialGrant"].is_null());
     let payload = &request["payload"]["payload"];
     let operation = request["metadata"]["operationId"].as_str().unwrap();
-    let (result, schema) = if operation == "research_acquire" {
+    let (result, schema) = if operation == "research_calendar" {
+        let observed = now();
+        let date = payload["sessionDate"].as_str().unwrap();
+        assert_eq!(date.len(), 10);
+        (json!({"schemaVersion":"tradeassembly.session_calendar.v1",
+            "calendarRef":"fixture.research","timeZone":"Etc/UTC","sessionScope":"fixture_primary",
+            "revision":"fixture.research.v1","rangeStart":date,"rangeEnd":date,"knownAtMs":observed,
+            "days":[{"sessionDate":date,"session":{"status":"open","openAtMs":observed-1000,
+                "closeAtMs":observed+3600000,"earlyClose":false}}]}),
+            tradeassembly_plugin_sdk::session_calendar::SESSION_CALENDAR_SCHEMA)
+    } else if operation == "research_acquire" {
         let feed = payload["feed"].as_str().unwrap();
         assert!(matches!(
             feed,
@@ -50,12 +60,14 @@ fn main() {
             ("SPY" | "B", "synthetic_typed_research_v1")
                 | ("BTC/USD", "synthetic_typed_crypto_spot_v1")
         ));
-        // Actual host acquisition time stays separate from historical event time.
+        // These authored historical observations are available at the requested
+        // cutoff. Reacquiring that same snapshot must preserve its bytes.
+        // The host independently records actual acquisition time in its receipt.
         let values = (0..((end - start) / 1000))
             .map(|index| 100 + (start - origin) / 1000 + index)
             .collect::<Vec<_>>();
         let snapshot = json!({"instrument":instrument,"start":start,"origin":origin,"interval":1000,
-            "observedAtMs":now(),"values":values,"feed":feed});
+            "observedAtMs":cutoff,"values":values,"feed":feed});
         (
             json!({"snapshot":snapshot,"digest":hash(&snapshot)}),
             "schema://fixture-typed-research/acquisition@1",

@@ -16,8 +16,8 @@ use tradeassembly_plugin_sdk::{
 use tradeassembly_strategy::spec::{InstrumentScreen, ScreenQuery, SelectorType, StrategySpec};
 const RECEIPTS: &str = "instrument_screen_receipts_v1";
 const KEYS: &str = "instrument_screen_keys_v1";
-const CREATE_PATH: &str = "/product/strategies/instrument-screens/create";
-const GET_PATH: &str = "/product/strategies/instrument-screens/get";
+pub(crate) const CREATE_PATH: &str = "/product/strategies/instrument-screens/create";
+pub(crate) const GET_PATH: &str = "/product/strategies/instrument-screens/get";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ScreenCommand {

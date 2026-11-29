@@ -403,7 +403,7 @@ fn bounded_journal_pages_project_authenticated_rows_and_hold_horizon() {
     }
     assert_eq!(seen.len(), 94);
     assert!(seen.windows(2).all(|pair| pair[0] < pair[1]));
-    assert!(!seen.iter().any(|index| *index == -1));
+    assert!(!seen.contains(&-1));
     alice
         .record_side_effect(
             "journal.observation",

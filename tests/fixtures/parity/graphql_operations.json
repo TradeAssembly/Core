@@ -165,5 +165,9 @@
   "PreviewManagedPositionReassignment",
   "PreviewStrategyImport",
   "RevokeSightlineSelection",
-  "SessionSchedule"
+  "SessionSchedule",
+  "BacktestBatch",
+  "BacktestBatches",
+  "CreateBacktestBatch",
+  "ProcessBacktestBatch"
 ]

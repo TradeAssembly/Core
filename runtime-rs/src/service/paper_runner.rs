@@ -386,16 +386,21 @@ impl DurableCorePaperRunner {
             result_sha256: format!("sha256:{:x}", Sha256::digest(canonical)),
             snapshot,
         };
-        self.bind_immutable(
+        let value = serde_json::to_value(&stored)
+            .map_err(|_| adapter_error("paper runner result could not be serialized"))?;
+        // Concurrent readers can observe different snapshots of the same
+        // command. Use the first durable result after checking its command hash.
+        match self.service.runtime().storage.put_json_if_absent(
             RESULTS_NS,
             &command_key(&command.workspace_id, &command.command_id),
-            serde_json::to_value(&stored)
-                .map_err(|_| adapter_error("paper runner result could not be serialized"))?,
+            value,
             &command_context(command)?,
-            "result",
-        )?;
-        self.load_result(command)?
-            .ok_or_else(|| adapter_error("paper runner result disappeared"))
+        ) {
+            Ok(ImmutablePutOutcome::Created) => Ok(stored.snapshot),
+            Ok(ImmutablePutOutcome::AlreadyPresent) | Err(_) => self
+                .load_result(command)?
+                .ok_or_else(|| adapter_error("paper runner result could not be stored")),
+        }
     }
 
     fn verify_activation_preflight(&self, command: &PaperRunnerCommand) -> Result<(), String> {
@@ -441,26 +446,34 @@ impl DurableCorePaperRunner {
         };
         let key = activation_key(activation_id);
         let storage = &self.service.runtime().storage;
+        let expected =
+            serde_json::to_value(binding).map_err(|_| "activation_binding_invalid".to_string())?;
         if let Some(existing) = storage
             .get_json(ACTIVATIONS_NS, &key)
             .map_err(|_| "activation_binding_unavailable".to_string())?
         {
-            return if existing
-                == serde_json::to_value(&binding)
-                    .map_err(|_| "activation_binding_invalid".to_string())?
-            {
+            return if existing == expected {
                 Ok(())
             } else {
                 Err("activation_ownership_conflict".to_string())
             };
         }
         if execution::paper_runner_activation_snapshot(&self.service, activation_id).is_some() {
-            return Err("activation_not_owned_by_runner".to_string());
+            // An identical concurrent command may have bound and started this
+            // activation since the first read. An unbound activation stays refused.
+            let existing = storage
+                .get_json(ACTIVATIONS_NS, &key)
+                .map_err(|_| "activation_binding_unavailable".to_string())?;
+            return if existing.as_ref() == Some(&expected) {
+                Ok(())
+            } else {
+                Err("activation_not_owned_by_runner".to_string())
+            };
         }
         self.bind_immutable(
             ACTIVATIONS_NS,
             &key,
-            serde_json::to_value(binding).map_err(|_| "activation_binding_invalid".to_string())?,
+            expected,
             &command_context(command).map_err(|_| "activation_binding_invalid".to_string())?,
             "activation binding",
         )

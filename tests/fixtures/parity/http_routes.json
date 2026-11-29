@@ -276,5 +276,7 @@
   "POST /strategy/contracts/validate",
   "PUT /plugins/instances/{ref}/configuration",
   "PUT /providers/policy",
-  "PUT /risk/account"
+  "PUT /risk/account",
+  "GET /journal/export-page",
+  "GET /workspace/operational"
 ]

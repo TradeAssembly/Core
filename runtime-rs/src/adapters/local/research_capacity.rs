@@ -1,4 +1,4 @@
-//! Optional loopback host research authority; no product or billing provider in Core.
+//! Optional loopback host authority for local research capacity.
 use super::execution_capacity::{HostCapacityConfig, HostExecutionCapacity};
 use crate::ports::{ObjectOwner, ResearchAdmissionKind, ResearchCapacityPort};
 use serde::{Deserialize, Serialize};

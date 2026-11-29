@@ -1,4 +1,4 @@
-//! Optional local host capacity authority. Core knows no product or billing provider.
+//! Optional loopback host authority for local execution capacity.
 use crate::ports::{ExecutionCapacityPort, ObjectOwner};
 use crate::runtime_config::{EnvSecretResolver, SecretResolver};
 use reqwest::blocking::Client;

@@ -3544,7 +3544,7 @@ pub(crate) fn workspace(service: &TradeAssemblyService, strategy_id: &str, query
         "events": execution["activity"],
         "execution": execution,
         "typedScheduler": if typed::is_typed(&selected) && !selected_activation_id.is_empty() {
-            super::session_dispatch::observe_activation(service, &selected_activation_id)
+            super::session_dispatch::observe_activation(service, selected_activation_id)
                 .unwrap_or_else(|code| json!({"status":"unavailable","error":{"code":code}}))
         } else { Value::Null },
         "activeRun": selected,

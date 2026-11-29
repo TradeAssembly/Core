@@ -230,6 +230,10 @@ fn projection(
 }
 /// With a lease, persist at most one missing calculation and defer. Without a
 /// lease, consume retained receipts only; final replay must remain pure.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep replay inputs and the optional write lease explicit at the policy boundary."
+)]
 pub(super) fn execute(
     s: &TradeAssemblyService,
     m: &BacktestRunManifest,

@@ -192,14 +192,8 @@ pub(super) fn prepare_configuration(
     if let Err(code) = resolve_capability_graph(service, body, &mut configuration) {
         return Err(ServiceResponse::bad_request(&code));
     }
-    if let Err(response) = service.require_object("strategy", &configuration.strategy.strategy_id) {
-        return Err(response);
-    }
-    if let Err(response) =
-        service.require_object("dataset_snapshot", &configuration.dataset.dataset_id)
-    {
-        return Err(response);
-    }
+    service.require_object("strategy", &configuration.strategy.strategy_id)?;
+    service.require_object("dataset_snapshot", &configuration.dataset.dataset_id)?;
     let validation = configuration.validate();
     if !validation.ready {
         return Err(ServiceResponse::bad_request_with_details(

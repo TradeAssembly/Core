@@ -983,6 +983,10 @@ pub(super) fn finish_recompute(
     compare_recomputed(expected, recomputed)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep immutable run inputs separate from the lease and recomputation key."
+)]
 pub(super) fn advance_policy_recompute(
     s: &TradeAssemblyService,
     m: &BacktestRunManifest,

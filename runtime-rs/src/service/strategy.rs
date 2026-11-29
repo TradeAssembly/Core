@@ -1752,6 +1752,91 @@ fn set_json_path(target: &mut Value, path: &str, value: Value) {
     set(target, &parts, value);
 }
 
+fn payload_hash(value: &Value) -> String {
+    let bytes = serde_json::to_vec(value).unwrap_or_else(|_| value.to_string().into_bytes());
+    spec::raw_hash(&bytes)
+}
+
+fn short_hash(hash: &str) -> String {
+    hash.chars()
+        .filter(|ch| ch.is_ascii_hexdigit())
+        .take(12)
+        .collect::<String>()
+}
+
+fn version_id(strategy_id: &str, version: u64) -> String {
+    format!("version_{}_v{version}", slug(strategy_id))
+}
+
+fn default_strategies() -> Vec<Value> {
+    vec![
+        default_strategy("strat_local_btc_demo"),
+        strategy_record(
+            "strat_local_crypto_replay",
+            "Crypto Replay Draft",
+            "ETH/USD",
+            "local-data",
+            "draft",
+            1,
+            spec::strategy_template_spec_payload("blank"),
+        ),
+    ]
+}
+
+fn default_strategy(id: &str) -> Value {
+    if id == "strat_local_crypto_replay" {
+        return strategy_record(
+            "strat_local_crypto_replay",
+            "Crypto Replay Draft",
+            "ETH/USD",
+            "local-data",
+            "draft",
+            1,
+            spec::strategy_template_spec_payload("blank"),
+        );
+    }
+    strategy_record(
+        id,
+        if id == "strat_local_btc_demo" {
+            "BTC fast exit demo"
+        } else {
+            "Local Strategy"
+        },
+        "BTC/USD",
+        "sim",
+        "published",
+        1,
+        spec::btc_exit_demo_spec_payload(),
+    )
+}
+
+fn template_id(body: &Value) -> &str {
+    body.get("templateId")
+        .or_else(|| body.get("template_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("blank")
+}
+
+fn slug(value: &str) -> String {
+    let slug = value
+        .chars()
+        .filter_map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                Some(ch.to_ascii_lowercase())
+            } else {
+                None
+            }
+        })
+        .collect::<String>()
+        .trim_matches('_')
+        .to_string();
+    if slug.is_empty() {
+        "strategy".to_string()
+    } else {
+        slug
+    }
+}
+
 #[cfg(test)]
 mod proposal_patch_tests {
     use super::*;
@@ -1879,90 +1964,5 @@ mod proposal_patch_tests {
             ),
             json!({"a/b":{"~key":[2]}})
         );
-    }
-}
-
-fn payload_hash(value: &Value) -> String {
-    let bytes = serde_json::to_vec(value).unwrap_or_else(|_| value.to_string().into_bytes());
-    spec::raw_hash(&bytes)
-}
-
-fn short_hash(hash: &str) -> String {
-    hash.chars()
-        .filter(|ch| ch.is_ascii_hexdigit())
-        .take(12)
-        .collect::<String>()
-}
-
-fn version_id(strategy_id: &str, version: u64) -> String {
-    format!("version_{}_v{version}", slug(strategy_id))
-}
-
-fn default_strategies() -> Vec<Value> {
-    vec![
-        default_strategy("strat_local_btc_demo"),
-        strategy_record(
-            "strat_local_crypto_replay",
-            "Crypto Replay Draft",
-            "ETH/USD",
-            "local-data",
-            "draft",
-            1,
-            spec::strategy_template_spec_payload("blank"),
-        ),
-    ]
-}
-
-fn default_strategy(id: &str) -> Value {
-    if id == "strat_local_crypto_replay" {
-        return strategy_record(
-            "strat_local_crypto_replay",
-            "Crypto Replay Draft",
-            "ETH/USD",
-            "local-data",
-            "draft",
-            1,
-            spec::strategy_template_spec_payload("blank"),
-        );
-    }
-    strategy_record(
-        id,
-        if id == "strat_local_btc_demo" {
-            "BTC fast exit demo"
-        } else {
-            "Local Strategy"
-        },
-        "BTC/USD",
-        "sim",
-        "published",
-        1,
-        spec::btc_exit_demo_spec_payload(),
-    )
-}
-
-fn template_id(body: &Value) -> &str {
-    body.get("templateId")
-        .or_else(|| body.get("template_id"))
-        .and_then(Value::as_str)
-        .unwrap_or("blank")
-}
-
-fn slug(value: &str) -> String {
-    let slug = value
-        .chars()
-        .filter_map(|ch| {
-            if ch.is_ascii_alphanumeric() {
-                Some(ch.to_ascii_lowercase())
-            } else {
-                None
-            }
-        })
-        .collect::<String>()
-        .trim_matches('_')
-        .to_string();
-    if slug.is_empty() {
-        "strategy".to_string()
-    } else {
-        slug
     }
 }

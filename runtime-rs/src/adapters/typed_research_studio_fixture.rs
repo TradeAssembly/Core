@@ -11,15 +11,6 @@ pub(super) struct PaperInputs {
 }
 
 impl PaperInputs {
-    pub(super) fn install(s: &TradeAssemblyService, root: &std::path::Path) -> Self {
-        Self {
-            facts: super::install_execution_package(s, root, false),
-            sizing: super::install_execution_package(s, root, true),
-            broker: super::install_v2_broker_fixture(s, root, "reject"),
-            research: false,
-        }
-    }
-
     pub(super) fn install_research(s: &TradeAssemblyService, root: &std::path::Path) -> Self {
         Self {
             facts: super::install_execution_package_with_health(s, root, false, true),
@@ -278,30 +269,28 @@ impl Settings {
             axum::serve(listener, crate::http::build_router(service))
                 .with_graceful_shutdown(async move {
                     while !stop.exists() {
-                        if agent.is_some() {
-                            if agent_request.exists() {
-                                let bytes = fs::read(&agent_request).unwrap();
-                                assert!(bytes.len() <= 8192);
-                                let request: Value = serde_json::from_slice(&bytes).unwrap();
-                                let sequence = request["sequence"].as_u64().unwrap();
-                                assert!((1..=3).contains(&sequence));
-                                fs::remove_file(&agent_request).unwrap();
-                                let mut invoke = agent.take().unwrap();
-                                let (invoke, result) = tokio::task::spawn_blocking(move || {
-                                    let result = invoke(request);
-                                    (invoke, result)
-                                })
-                                .await
-                                .unwrap();
-                                agent = Some(invoke);
-                                let pending = agent_stage.join("agent-result.pending");
-                                fs::write(&pending, serde_json::to_vec(&result).unwrap()).unwrap();
-                                fs::rename(
-                                    pending,
-                                    agent_stage.join(format!("agent-result-{sequence}.json")),
-                                )
-                                .unwrap();
-                            }
+                        if agent.is_some() && agent_request.exists() {
+                            let bytes = fs::read(&agent_request).unwrap();
+                            assert!(bytes.len() <= 8192);
+                            let request: Value = serde_json::from_slice(&bytes).unwrap();
+                            let sequence = request["sequence"].as_u64().unwrap();
+                            assert!((1..=3).contains(&sequence));
+                            fs::remove_file(&agent_request).unwrap();
+                            let mut invoke = agent.take().unwrap();
+                            let (invoke, result) = tokio::task::spawn_blocking(move || {
+                                let result = invoke(request);
+                                (invoke, result)
+                            })
+                            .await
+                            .unwrap();
+                            agent = Some(invoke);
+                            let pending = agent_stage.join("agent-result.pending");
+                            fs::write(&pending, serde_json::to_vec(&result).unwrap()).unwrap();
+                            fs::rename(
+                                pending,
+                                agent_stage.join(format!("agent-result-{sequence}.json")),
+                            )
+                            .unwrap();
                         }
                         assert!(
                             tokio::time::Instant::now() < deadline,

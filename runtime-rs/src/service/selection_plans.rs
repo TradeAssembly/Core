@@ -126,17 +126,21 @@ fn template_inner(
             .signal_market_requirements
             .iter()
             .flat_map(|market| {
-                market.selectors.iter().filter_map(move |selector| {
-                    (selector.selector_type == SelectorType::NormalizedInstrument
-                        && selector.normalized_id.as_deref()
-                            == Some(instrument.instrument_id.as_str())
-                        && json!(market.asset_class) == json!(instrument.asset_class)
-                        && json!(market.instrument_family) == json!(instrument.instrument_family))
-                    .then(|| SelectorRef {
+                market
+                    .selectors
+                    .iter()
+                    .filter(move |selector| {
+                        selector.selector_type == SelectorType::NormalizedInstrument
+                            && selector.normalized_id.as_deref()
+                                == Some(instrument.instrument_id.as_str())
+                            && json!(market.asset_class) == json!(instrument.asset_class)
+                            && json!(market.instrument_family)
+                                == json!(instrument.instrument_family)
+                    })
+                    .map(move |selector| SelectorRef {
                         market_requirement_ref: market.requirement_id.clone(),
                         selector_ref: selector.selector_id.clone(),
                     })
-                })
             })
             .collect::<Vec<_>>();
         if matches.len() != 1 {

@@ -535,6 +535,10 @@ fn start(s: &TradeAssemblyService, c: &Command, sub: &Subject) -> Result<Service
     }
     Ok(ServiceResponse { status: 202, body })
 }
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the owner, work record and durable lease explicit at the scheduling boundary."
+)]
 fn advance_calculations(
     s: &TradeAssemblyService,
     c: &Command,

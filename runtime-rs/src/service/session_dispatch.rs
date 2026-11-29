@@ -1091,10 +1091,9 @@ pub(crate) fn stop_activation_workers(
     for (id, record) in s.runtime().storage.list_json(JOBS)? {
         if record["ownerSha256"] == who
             && record["request"]["executionActivationId"] == activation_id
+            && worker::enabled(s, &id)?
         {
-            if worker::enabled(s, &id)? {
-                worker::stop(s, &id)?;
-            }
+            worker::stop(s, &id)?;
         }
     }
     Ok(())

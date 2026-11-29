@@ -445,6 +445,10 @@ fn typed_research_capture_plan(
 ) {
     typed_research_capture_plan_at(s, scope, bindings, mode, start, end, asset, s.runtime().clock.trusted_now_ms().unwrap())
 }
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Fixture arguments name each data and clock override at the call site."
+)]
 fn typed_research_capture_plan_at(
     s: &crate::service::TradeAssemblyService,
     scope: &data_plans::PlanScope,

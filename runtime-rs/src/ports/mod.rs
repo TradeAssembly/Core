@@ -82,7 +82,10 @@ pub use paper_runner_bridge::{
     CORE_PAPER_RUNNER_SCHEMA, CORE_PAPER_RUNNER_VERSION,
 };
 pub use plugin_operation::{PluginOperationPort, PluginOperationRequest, PluginOperationResponse};
-pub use plugin_package::{InstalledPluginPackage, PluginPackageInstallRequest, PluginPackagePort};
+pub use plugin_package::{
+    InstalledPluginPackage, OperationDataSnapshot, PluginPackageInstallRequest, PluginPackagePort,
+    VerifiedPackageMetadataSnapshot,
+};
 pub use plugin_sandbox::{PluginProcessSandboxPort, PluginSandboxRequest, SandboxedPluginProcess};
 pub use provider::{ProviderCapability, ProviderPort};
 pub use reach::{
@@ -135,8 +138,33 @@ impl SideEffectContext {
     }
 }
 
+/// Optional host policy. Standalone runtimes have no product capacity limit.
+/// Implementations must derive allowances from verified authority, not requests.
+pub trait ExecutionCapacityPort: Send + Sync {
+    fn maximum_active_paper(&self, owner: &ObjectOwner) -> Result<Option<u64>, String>;
+}
+
+/// Optional host admission for durable advanced research. Core owns no plan or price.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResearchAdmissionKind {
+    VariantBatch,
+    RobustnessStudy,
+}
+
+pub trait ResearchCapacityPort: Send + Sync {
+    /// Maximum durable starts for this owner and kind; None means unlimited.
+    fn maximum_starts(
+        &self,
+        owner: &ObjectOwner,
+        kind: ResearchAdmissionKind,
+    ) -> Result<Option<u64>, String>;
+}
+
 #[derive(Clone)]
 pub struct ServiceRuntime {
+    pub execution_capacity: Option<Arc<dyn ExecutionCapacityPort>>,
+    pub research_capacity: Option<Arc<dyn ResearchCapacityPort>>,
     pub storage: Arc<dyn StoragePort>,
     pub object_authorization: Arc<dyn ObjectAuthorizationPort>,
     pub finance_authority: Arc<dyn FinanceAuthorityPort>,

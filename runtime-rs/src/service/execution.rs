@@ -1,3 +1,7 @@
+pub(crate) mod automatic_health;
+mod capacity;
+pub(crate) mod typed;
+pub(crate) mod typed_cycle;
 use super::{
     api_result, capability_graph, orders, positions, risk, workspace, ServiceResponse,
     TradeAssemblyService, LEGAL_BOUNDARY,
@@ -16,6 +20,7 @@ use crate::strategy_kernel::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -33,6 +38,10 @@ const CONTROLS_NS: &str = "execution_controls";
 const CONTROL_OUTCOMES_NS: &str = "execution_control_outcomes";
 const HEALTH_NS: &str = "execution_health";
 const STATE_NS: &str = "scheduler_state";
+const WORKER_OBSERVATIONS_NS: &str = "execution_worker_observations_v1";
+const WORKER_LATEST_NS: &str = "execution_worker_latest_v1";
+const SCHEDULER_HANDOFF_NS: &str = "execution_scheduler_handoff_v1";
+const SCHEDULER_HANDOFF_SCHEMA: &str = "tradeassembly.core.scheduler-observation/v1";
 const EXECUTION_TICK_QUEUE: &str = "execution-ticks";
 const EXECUTION_TICK_STREAM: &str = "execution-scheduler";
 const PLUGIN_OPERATION_RECEIPTS_NS: &str = "plugin_operation_receipts";
@@ -52,12 +61,24 @@ pub(crate) const RESET_NAMESPACES: &[&str] = &[
     CONTROL_OUTCOMES_NS,
     HEALTH_NS,
     STATE_NS,
+    "execution_pending_original_cycles",
+    "execution_original_cycle_recoveries",
+    "execution_original_cycle_recovery_commands",
 ];
 
 pub(crate) fn evaluate_tick_response(
     service: &TradeAssemblyService,
     path: &str,
     body: Value,
+) -> ServiceResponse {
+    evaluate_tick(service, path, body, None)
+}
+
+fn evaluate_tick(
+    service: &TradeAssemblyService,
+    path: &str,
+    mut body: Value,
+    scheduled_lease: Option<&LeaseClaim>,
 ) -> ServiceResponse {
     let Some(activation_id) = evaluation_activation_id(path) else {
         return ServiceResponse::bad_request_with_details(
@@ -77,6 +98,15 @@ pub(crate) fn evaluate_tick_response(
             json!({"activationId": activation_id, "failClosed": true}),
         );
     };
+    if typed::is_typed(&run) || typed::is_typed(&activation) {
+        return ServiceResponse::conflict("typed_pipeline_dispatch_required");
+    }
+    if external_agent(&run) || external_agent(&activation) {
+        return ServiceResponse::conflict_with_details(
+            "external_agent_evaluation_required",
+            json!({"activationId":activation_id,"failClosed":true}),
+        );
+    }
     if activation["state"].as_str() != Some("active")
         || activation["mode"] != run["mode"]
         || (run["mode"] == "live" && activation["localLiveAuthority"] != run["localLiveAuthority"])
@@ -134,6 +164,27 @@ pub(crate) fn evaluate_tick_response(
     }
     if body["strategyVersionId"] != run["strategyVersionId"] {
         return invalid_plugin_evidence("strategy_version_mismatch");
+    }
+    let explicit_lease = if scheduled_lease.is_none() {
+        if let Some(fields) = body.as_object_mut() {
+            for field in ["attemptId", "attempt_id", "fencingToken"] {
+                fields.remove(field);
+            }
+        }
+        match ExplicitEvaluationLease::acquire(service, activation_id, sequence) {
+            Ok(lease) => Some(lease),
+            Err(response) => return response,
+        }
+    } else {
+        None
+    };
+    let lease = scheduled_lease
+        .or_else(|| explicit_lease.as_ref().map(|guard| &guard.claim))
+        .expect("evaluation has an owning lease");
+    if !evaluation_lease_current(service, lease)
+        || get(service, RUNS_NS, &run_id_for_activation(activation_id)).as_ref() != Some(&run)
+    {
+        return ServiceResponse::conflict("execution_occurrence_changed");
     }
     if let Some(currentness) = capability_revision_blocker(service, &run) {
         pause_for_runtime_uncertainty(
@@ -340,8 +391,17 @@ pub(crate) fn evaluate_tick_response(
             else {
                 return invalid_plugin_evidence("broker_plugin_binding_missing");
             };
-            let client_order_id = format!("{activation_id}:{tick_id}:{side}");
-            let plugin_request = PluginOperationRequest {
+            let external_broker = broker_binding["pluginRef"] != "tradeassembly.simbroker";
+            let original_order_identity = format!("{activation_id}:{tick_id}:{side}");
+            let client_order_id = if external_broker {
+                format!(
+                    "ta-{}",
+                    &format!("{:x}", Sha256::digest(original_order_identity.as_bytes()))[..48]
+                )
+            } else {
+                original_order_identity
+            };
+            let mut plugin_request = PluginOperationRequest {
                 correlation_id: correlation_id_for_run(&run),
                 plugin_instance_ref: broker_binding["pluginInstanceRef"]
                     .as_str()
@@ -400,6 +460,70 @@ pub(crate) fn evaluate_tick_response(
                 }),
                 evidence_refs: observation.evidence_refs.clone(),
             };
+            if external_broker {
+                // Provider admission consumes a fresh, bound quote. A strategy
+                // bar is not interchangeable with risk-price evidence.
+                let Some(quote_binding) =
+                    selected_binding(&run, "marketdata.quote", "marketdata.quote.read")
+                else {
+                    return invalid_plugin_evidence("broker_risk_quote_binding_missing");
+                };
+                let mut quote_request = plugin_request.clone();
+                quote_request.plugin_instance_ref = quote_binding["pluginInstanceRef"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .into();
+                quote_request.plugin_ref = quote_binding["pluginRef"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .into();
+                quote_request.manifest_fingerprint = quote_binding["manifestFingerprint"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .into();
+                quote_request.operation_id = "marketdata.quote.read".into();
+                quote_request.capability = "marketdata.quote".into();
+                quote_request.account_ref =
+                    quote_binding["accountRef"].as_str().map(str::to_string);
+                quote_request.input =
+                    json!({"symbol":intent.symbol,"assetClass":run["assetClass"]});
+                quote_request.evidence_refs.clear();
+                let quote_context = SideEffectContext::new(
+                    AuthorityContext {
+                        actor: "local-user".into(),
+                        surface: "scheduler".into(),
+                        account_mode: mode.clone(),
+                    },
+                    IdempotencyKey::new(format!(
+                        "execution:{activation_id}:tick:{tick_id}:risk-quote"
+                    ))
+                    .expect("valid quote key"),
+                );
+                let quote = match service
+                    .runtime()
+                    .plugin_operations
+                    .invoke(&quote_request, &quote_context)
+                {
+                    Ok(quote) => quote,
+                    Err(_) => return ServiceResponse::bad_gateway("broker_risk_quote_unavailable"),
+                };
+                plugin_request.evidence_refs = quote.evidence_refs;
+                plugin_request.input = json!({"symbol":intent.symbol,"side":side,"quantityMicros":intent.quantity,
+                    "orderType":"market","timeInForce":if run["assetClass"] == "crypto" {"gtc"} else {"day"},
+                    "clientOrderId":client_order_id});
+                let canonical = match crate::broker_order_intent::CanonicalBrokerOrder::from_input(
+                    &plugin_request.input,
+                ) {
+                    Ok(canonical) => canonical,
+                    Err(_) => return invalid_plugin_evidence("broker_order_input_invalid"),
+                };
+                plugin_request
+                    .input
+                    .as_object_mut()
+                    .expect("order input")
+                    .remove("quantityMicros");
+                plugin_request.input["quantity"] = json!(canonical.canonical_quantity());
+            }
             order_intent = json!({
                 "clientOrderId": client_order_id,
                 "symbol": intent.symbol,
@@ -466,6 +590,43 @@ pub(crate) fn evaluate_tick_response(
                 "sourceObservationId": source_event_id,
                 "pluginOperationRequest": plugin_request,
             });
+            let pending_context = SideEffectContext::new(
+                AuthorityContext::local_cli(),
+                IdempotencyKey::new(format!("pending-original:{order_idempotency}"))
+                    .expect("valid pending key"),
+            );
+            let pending = json!({
+                "schemaVersion":"tradeassembly.pending_original_cycle.v1",
+                "originalIdempotencyKey":order_idempotency,
+                "run":run, "activation":activation, "body":body,
+                "decision":decision, "orderIntent":order_intent, "orderRequest":order_request,
+                "sourceObservationId":source_event_id, "observedAtMs":observation.observed_at_ms,
+                "attempt":get(service, ATTEMPTS_NS, &plugin_request.attempt_id),
+                "scheduler":get(service, STATE_NS, "current")
+            });
+            match service.runtime().storage.put_json_if_absent(
+                "execution_pending_original_cycles",
+                &order_idempotency,
+                pending.clone(),
+                &pending_context,
+            ) {
+                Ok(ImmutablePutOutcome::Created) => {}
+                Ok(ImmutablePutOutcome::AlreadyPresent)
+                    if get(
+                        service,
+                        "execution_pending_original_cycles",
+                        &order_idempotency,
+                    ) == Some(pending) => {}
+                _ => {
+                    return ServiceResponse::conflict_with_details(
+                        "original_cycle_persistence_failed",
+                        json!({"failClosed":true}),
+                    )
+                }
+            }
+            if !evaluation_lease_current(service, lease) {
+                return ServiceResponse::conflict("execution_lease_lost");
+            }
             order_result = orders::run_once(service, order_request.clone());
             if order_result["status"].as_str() == Some("failed") {
                 let ambiguity = json!({
@@ -496,6 +657,9 @@ pub(crate) fn evaluate_tick_response(
                 });
             }
         }
+    }
+    if !evaluation_lease_current(service, lease) {
+        return ServiceResponse::conflict("execution_lease_lost");
     }
     let decision_event_id = append_event(
         service,
@@ -910,6 +1074,58 @@ fn invalid_plugin_evidence(reason: &str) -> ServiceResponse {
     )
 }
 
+struct ExplicitEvaluationLease<'a> {
+    service: &'a TradeAssemblyService,
+    claim: LeaseClaim,
+}
+
+impl<'a> ExplicitEvaluationLease<'a> {
+    fn acquire(
+        service: &'a TradeAssemblyService,
+        activation_id: &str,
+        sequence: u64,
+    ) -> Result<Self, ServiceResponse> {
+        static INVOCATION: AtomicU64 = AtomicU64::new(0);
+        let owner = format!(
+            "direct-evaluation:{}:{}",
+            super::broker_onboarding::process_boot_id(),
+            INVOCATION.fetch_add(1, Ordering::Relaxed),
+        );
+        let now_ms = service.runtime().clock.now_ms();
+        let resource = execution_lease_resource(activation_id, sequence);
+        match service
+            .runtime()
+            .leases
+            .acquire(&resource, &owner, now_ms, 30_000)
+        {
+            Ok(Some(claim)) => Ok(Self { service, claim }),
+            Ok(None) => Err(ServiceResponse::error(
+                503,
+                "execution_occurrence_contended",
+                true,
+            )),
+            Err(_) => Err(ServiceResponse::bad_gateway("execution_lease_unavailable")),
+        }
+    }
+}
+
+impl Drop for ExplicitEvaluationLease<'_> {
+    fn drop(&mut self) {
+        let _ = self.service.runtime().leases.release(&self.claim);
+    }
+}
+
+fn evaluation_lease_current(service: &TradeAssemblyService, claim: &LeaseClaim) -> bool {
+    service
+        .runtime()
+        .leases
+        .current(&claim.resource)
+        .is_ok_and(|current| {
+            current.as_ref() == Some(claim)
+                && claim.expires_at_ms > service.runtime().clock.now_ms()
+        })
+}
+
 fn evaluation_activation_id(path: &str) -> Option<&str> {
     let rest = path.strip_prefix("/product/strategy-execution-activations/")?;
     let activation_id = rest.strip_suffix("/ticks/evaluate")?;
@@ -938,12 +1154,37 @@ fn quantity_value(quantity_micros: i64) -> f64 {
 }
 
 pub(crate) fn save_config(service: &TradeAssemblyService, body: Value) -> Value {
+    if body.get("typedExecution").is_some() {
+        return typed::save(service, &body);
+    }
+    if body
+        .get("orchestrator")
+        .is_some_and(|value| !matches!(value.as_str(), Some("deterministic" | "external_agent")))
+    {
+        return json!({"status":"blocked","error":{"code":"execution_orchestrator_invalid"}});
+    }
+    let mut universe_request = body.clone();
+    if let Some(symbols) = body.get("allowed_symbols") {
+        if body
+            .get("allowedSymbols")
+            .is_some_and(|other| other != symbols)
+        {
+            return json!({"status":"blocked","error":{"code":"execution_universe_alias_conflict"}});
+        }
+        universe_request["allowedSymbols"] = symbols.clone();
+    }
+    if let Err(code) = crate::broker_submission::validate_execution_universe(&universe_request) {
+        return json!({"status":"blocked","error":{"code":code}});
+    }
     let requested_strategy_id = string_field(&body, &["strategyId", "strategy_id"])
         .unwrap_or_else(|| "strat_local_btc_demo".to_string());
     if let Err(response) = service.require_object("strategy", &requested_strategy_id) {
         return object_unavailable(response);
     }
-    let mut config = build_config(service, &body, true);
+    let mut config = match build_config(service, &body, true) {
+        Ok(config) => config,
+        Err(code) => return json!({"status":"blocked","error":{"code":code}}),
+    };
     config["savedAtMs"] = json!(service.runtime().clock.now_ms());
     let strategy_id = config["strategyId"].as_str().unwrap_or_default();
     if let Err(response) = service.require_object("strategy", strategy_id) {
@@ -959,13 +1200,27 @@ pub(crate) fn save_config(service: &TradeAssemblyService, body: Value) -> Value 
     {
         return object_scope_unavailable();
     }
-    persist(
-        service,
-        CONFIGS_NS,
-        &config_id,
-        config.clone(),
-        "execution.config.saved",
-    );
+    if config.get("researchSelection").is_some() {
+        config = match persist_research_config(service, &body, config) {
+            Ok(config) => config,
+            Err(code) => return json!({"status":"blocked","error":{"code":code}}),
+        };
+    } else {
+        // Research configuration identities cannot be repurposed by a legacy
+        // caller that omits the provenance field.
+        if get(service, CONFIGS_NS, &config_id)
+            .is_some_and(|stored| stored.get("researchSelection").is_some())
+        {
+            return json!({"status":"blocked","error":{"code":"research_config_conflict"}});
+        }
+        persist(
+            service,
+            CONFIGS_NS,
+            &config_id,
+            config.clone(),
+            "execution.config.saved",
+        );
+    }
     json!({
         "configId": config_id,
         "id": config_id,
@@ -974,7 +1229,151 @@ pub(crate) fn save_config(service: &TradeAssemblyService, body: Value) -> Value 
     })
 }
 
-fn build_config(service: &TradeAssemblyService, body: &Value, persist_revision: bool) -> Value {
+fn persist_research_config(
+    service: &TradeAssemblyService,
+    body: &Value,
+    config: Value,
+) -> Result<Value, String> {
+    let id = config["configId"]
+        .as_str()
+        .ok_or("execution_config_id_missing")?;
+    let context = control_side_effect_context(body, "research-config");
+    match service
+        .runtime()
+        .storage
+        .put_json_if_absent(CONFIGS_NS, id, config.clone(), &context)?
+    {
+        ImmutablePutOutcome::Created => {
+            let _ = service.runtime().record_side_effect(
+                "execution.config.saved",
+                config.clone(),
+                &context,
+            );
+            Ok(config)
+        }
+        ImmutablePutOutcome::AlreadyPresent => {
+            let stored = service
+                .runtime()
+                .storage
+                .get_json(CONFIGS_NS, id)?
+                .ok_or("research_config_unavailable")?;
+            let mut comparable = stored.clone();
+            let mut expected = config;
+            if let Some(object) = comparable.as_object_mut() {
+                object.remove("savedAtMs");
+            }
+            if let Some(object) = expected.as_object_mut() {
+                object.remove("savedAtMs");
+            }
+            if comparable != expected {
+                return Err("research_config_conflict".into());
+            }
+            Ok(stored)
+        }
+    }
+}
+
+/// Re-resolve the selected evidence at save time; client-provided metadata is
+/// never treated as provenance. The resulting config identity includes the link.
+fn bind_research_selection(
+    service: &TradeAssemblyService,
+    body: &Value,
+    config: &mut Value,
+) -> Result<(), String> {
+    let Some(selection) = body.get("researchSelection") else {
+        if config["configId"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("cfg_research_"))
+        {
+            return Err("research_config_conflict".into());
+        }
+        return Ok(());
+    };
+    let verified = super::research::paper_selection(service, selection)?;
+    if verified != *selection
+        || verified["strategyId"] != config["strategyId"]
+        || verified["strategyVersionId"] != config["strategyVersionId"]
+        || config["mode"] != "paper"
+    {
+        return Err("research_execution_binding_mismatch".into());
+    }
+    if !typed::is_typed(config) {
+        let instruments = verified["datasetInstruments"]
+            .as_array()
+            .filter(|items| items.len() == 1)
+            .ok_or("research_execution_binding_mismatch")?;
+        for (field, expected) in [
+            ("symbol", &instruments[0]),
+            ("timeframe", &verified["datasetGranularity"]),
+        ] {
+            let explicit = body
+                .get(field)
+                .or_else(|| body.get("params").and_then(|params| params.get(field)));
+            if expected.as_str().is_none_or(|value| value.is_empty())
+                || explicit.is_some_and(|value| value != expected)
+            {
+                return Err("research_execution_binding_mismatch".into());
+            }
+            config[field] = expected.clone();
+        }
+    }
+    config["researchSelection"] = verified;
+    let mut identity = config.clone();
+    let fields = identity.as_object_mut().ok_or("execution_config_invalid")?;
+    fields.remove("id");
+    fields.remove("configId");
+    let id = research_config_identity(service, &identity);
+    config["configId"] = json!(id);
+    config["id"] = json!(id);
+    Ok(())
+}
+
+fn research_config_identity(service: &TradeAssemblyService, configuration: &Value) -> String {
+    let identity = json!({"owner": service.invocation_owner(), "configuration": configuration});
+    format!(
+        "cfg_research_{}",
+        hash_value(&identity).trim_start_matches("sha256:")
+    )
+}
+
+// An explicitly selected revision must never borrow the latest draft's spec.
+fn select_execution_version<'a>(
+    body: &Value,
+    versions: &'a [Value],
+    latest: &'a Value,
+) -> Result<&'a Value, &'static str> {
+    let mut requested = None;
+    for field in [
+        "versionId",
+        "version_id",
+        "strategyVersionId",
+        "strategy_version_id",
+    ] {
+        if let Some(value) = body.get(field) {
+            let id = value
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+                .ok_or("strategy_version_invalid")?;
+            if requested.is_some_and(|prior| prior != id) {
+                return Err("strategy_version_alias_conflict");
+            }
+            requested = Some(id);
+        }
+    }
+    match requested {
+        Some(id) => versions
+            .iter()
+            .find(|version| version["id"].as_str() == Some(id))
+            .ok_or("strategy_version_not_found"),
+        None => Ok(latest),
+    }
+}
+
+fn build_config(
+    service: &TradeAssemblyService,
+    body: &Value,
+    persist_revision: bool,
+) -> Result<Value, String> {
     let strategy_id = string_field(body, &["strategyId", "strategy_id"])
         .unwrap_or_else(|| "strat_local_btc_demo".to_string());
     super::strategy::materialize_default_version(service, &strategy_id);
@@ -985,28 +1384,12 @@ fn build_config(service: &TradeAssemblyService, body: &Value, persist_revision: 
         .unwrap_or_else(
             || json!({"id": "ver_local", "version": 1, "spec": strategy["latestSpec"].clone()}),
         );
-    let version_id = string_field(
-        body,
-        &[
-            "versionId",
-            "version_id",
-            "strategyVersionId",
-            "strategy_version_id",
-        ],
-    )
-    .filter(|value| !value.is_empty())
-    .unwrap_or_else(|| {
-        latest_version["id"]
-            .as_str()
-            .or_else(|| strategy["currentVersionId"].as_str())
-            .unwrap_or("ver_local")
-            .to_string()
-    });
-    let selected_version = service
-        .strategy_versions(&strategy_id)
-        .into_iter()
-        .find(|version| version["id"].as_str() == Some(&version_id))
-        .unwrap_or_else(|| latest_version.clone());
+    let versions = service.strategy_versions(&strategy_id);
+    let selected_version = select_execution_version(body, &versions, &latest_version)?;
+    let version_id = selected_version["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or("strategy_version_not_found")?;
     let provider_ref = string_field(body, &["providerRef", "provider_ref"]).unwrap_or_else(|| {
         strategy["providerRef"]
             .as_str()
@@ -1014,6 +1397,7 @@ fn build_config(service: &TradeAssemblyService, body: &Value, persist_revision: 
             .to_string()
     });
     let mode = execution_mode_from(body);
+    let orchestrator = body["orchestrator"].as_str().unwrap_or("deterministic");
     let account_ref = string_field(body, &["accountRef", "account_ref"]);
     let data_provider_ref = string_field(body, &["dataProviderRef", "data_provider_ref"])
         .unwrap_or_else(|| provider_ref.clone());
@@ -1023,13 +1407,22 @@ fn build_config(service: &TradeAssemblyService, body: &Value, persist_revision: 
                 .then(|| account_ref.clone())
                 .flatten()
         });
+    let allowed_symbols = body
+        .get("allowedSymbols")
+        .or_else(|| body.get("allowed_symbols"));
     let symbol = string_field(body, &["symbol"])
         .or_else(|| {
             body.pointer("/params/symbol")
                 .and_then(Value::as_str)
                 .map(str::to_string)
         })
-        .unwrap_or_else(|| strategy["symbol"].as_str().unwrap_or("BTC/USD").to_string());
+        .unwrap_or_else(|| {
+            if allowed_symbols.is_some() {
+                String::new()
+            } else {
+                strategy["symbol"].as_str().unwrap_or("BTC/USD").to_string()
+            }
+        });
     let timeframe = string_field(body, &["timeframe"])
         .or_else(|| {
             body.pointer("/params/timeframe")
@@ -1066,17 +1459,21 @@ fn build_config(service: &TradeAssemblyService, body: &Value, persist_revision: 
         });
     let legal_receipt_ref = string_field(body, &["legalReceiptRef", "legal_receipt_ref"]);
     let responsible_human = service.responsible_human_identity();
+    let universe_suffix = allowed_symbols
+        .map(|symbols| format!(":{symbols}"))
+        .unwrap_or_default();
     let config_id = string_field(body, &["configId", "config_id"]).unwrap_or_else(|| {
         format!(
             "cfg_{}",
             short_hash(&format!(
-                "{strategy_id}:{version_id}:{provider_ref}:{data_provider_ref}:{mode}:{account_ref:?}:{data_account_ref:?}:{symbol}:{timeframe}:{calendar_ref:?}:{scheduler_interval_seconds}:{legal_receipt_ref:?}:{responsible_human:?}"
+                "{strategy_id}:{version_id}:{provider_ref}:{data_provider_ref}:{mode}:{account_ref:?}:{data_account_ref:?}:{symbol}:{timeframe}:{calendar_ref:?}:{scheduler_interval_seconds}:{legal_receipt_ref:?}:{responsible_human:?}:{orchestrator}{universe_suffix}"
             ))
         )
     });
     let mut config = json!({
         "schemaVersion": "tradeassembly.execution_config.v1",
         "kind": "StrategyExecutionConfig",
+        "orchestrator": orchestrator,
         "id": config_id,
         "configId": config_id,
         "strategyId": strategy_id,
@@ -1102,7 +1499,7 @@ fn build_config(service: &TradeAssemblyService, body: &Value, persist_revision: 
         },
         "warmup": {
             "requiredBars": 0,
-            "source": "compiled_strategy_kernel",
+            "source": if orchestrator == "external_agent" { "external_agent" } else { "compiled_strategy_kernel" },
         },
         "riskLimits": risk_limits,
         "risk_limits": risk_limits,
@@ -1138,6 +1535,10 @@ fn build_config(service: &TradeAssemblyService, body: &Value, persist_revision: 
         "status": "configured",
         "noAdvice": LEGAL_BOUNDARY,
     });
+    if let Some(symbols) = allowed_symbols {
+        config["allowedSymbols"] = symbols.clone();
+    }
+    bind_research_selection(service, body, &mut config)?;
     let revision = if persist_revision {
         capability_graph::save_execution_revision(service, body, &config)
     } else {
@@ -1161,7 +1562,7 @@ fn build_config(service: &TradeAssemblyService, body: &Value, persist_revision: 
             config["capabilityGraphError"] = error;
         }
     }
-    config
+    Ok(config)
 }
 
 pub(crate) fn activation_readiness(service: &TradeAssemblyService, body: Value) -> Value {
@@ -1169,11 +1570,22 @@ pub(crate) fn activation_readiness(service: &TradeAssemblyService, body: Value) 
         Ok(config) => config,
         Err(response) => return object_unavailable(response),
     };
-    let mut readiness = readiness_for_config(service, &config);
-    if config["mode"] == "live"
+    let authority = if config["mode"] == "live"
         && (body.get("localLiveMandateId").is_some() || body.get("local_live_mandate_id").is_some())
     {
-        match super::live_authorization::activation_authority(service, &config, &body) {
+        Some(super::live_authorization::activation_authority(
+            service, &config, &body,
+        ))
+    } else {
+        None
+    };
+    let mut readiness = readiness_for_config_with_authority(
+        service,
+        &config,
+        authority.as_ref().is_some_and(Result::is_ok),
+    );
+    if let Some(authority) = authority {
+        match authority {
             Ok(authority) => readiness["localLiveAuthority"] = authority,
             Err(response) => {
                 readiness["ready"] = json!(false);
@@ -1245,7 +1657,8 @@ pub(crate) fn activate(service: &TradeAssemblyService, body: Value) -> Value {
     } else {
         Value::Null
     };
-    let readiness = readiness_for_config(service, &config);
+    let readiness =
+        readiness_for_config_with_authority(service, &config, !live_authority.is_null());
     if !readiness["ready"].as_bool().unwrap_or(false) {
         return activation_blocked_response(readiness);
     }
@@ -1334,13 +1747,18 @@ pub(crate) fn activate(service: &TradeAssemblyService, body: Value) -> Value {
         "activation_started",
         json!({"activeWatches": [config["symbol"].clone()], "pendingOrders": [], "riskReservations": []}),
     );
-    let Some(market_binding) =
-        selected_capability_value(&capability_revision["graph"], "market_data.bars.read@1")
-    else {
-        return activation_dependency_failure("activation_capability_binding_invalid");
+    let market_binding = if typed::is_typed(&config) {
+        json!({})
+    } else {
+        let Some(market_binding) =
+            selected_capability_value(&capability_revision["graph"], "market_data.bars.read@1")
+        else {
+            return activation_dependency_failure("activation_capability_binding_invalid");
+        };
+        market_binding.clone()
     };
     let watch_id = format!("watch_{}_market", slug(&activation_id));
-    let watch = json!({
+    let mut watch = json!({
         "schemaVersion": "tradeassembly.runtime_watch.v1",
         "kind": "RuntimeWatch",
         "watchId": watch_id,
@@ -1355,8 +1773,11 @@ pub(crate) fn activate(service: &TradeAssemblyService, body: Value) -> Value {
         "timeframe": config["timeframe"],
         "calendarRef": config["calendarRef"],
         "cursor": 0,
-        "state": "active",
+        "state": if external_agent(&config) { "externally_managed" } else { "active" },
     });
+    if typed::is_typed(&config) {
+        watch = json!({"kind":"TypedPipelineWatch","watchId":watch_id,"activationId":activation_id,"state":"typed_data_plan_owned","legacyMarketSubscription":false});
+    }
     let reconciliation = json!({
         "schemaVersion": "tradeassembly.execution_reconciliation.v1",
         "kind": "ReconciliationState",
@@ -1368,9 +1789,10 @@ pub(crate) fn activate(service: &TradeAssemblyService, body: Value) -> Value {
         "newEntriesPaused": false,
         "lastReconciledAtMs": now_ms,
     });
-    let activation_record = json!({
+    let mut activation_record = json!({
         "schemaVersion": "tradeassembly.activation_record.v1",
         "kind": "ActivationRecord",
+        "orchestrator": orchestrator_kind(&config),
         "localLiveAuthority": live_authority,
         "activationId": activation_id,
         "correlationId": correlation_id,
@@ -1397,6 +1819,9 @@ pub(crate) fn activate(service: &TradeAssemblyService, body: Value) -> Value {
         "stateReason": "activation_started",
         "createdAtMs": now_ms,
     });
+    if typed::is_typed(&config) {
+        activation_record["executionContractVersion"] = config["executionContractVersion"].clone();
+    }
     let apf = apf_refs_for_body(
         &body,
         "http",
@@ -1450,7 +1875,24 @@ pub(crate) fn activate(service: &TradeAssemblyService, body: Value) -> Value {
         "replayRefs": [{"replayRef": format!("tradeassembly://execution/{activation_id}/replay"), "deterministic": true}],
         "warnings": [LEGAL_BOUNDARY, "Local-only execution evidence remains on this device unless exported."],
     });
+    if typed::is_typed(&config) {
+        run["startedAt"] = json!(chrono::DateTime::from_timestamp_millis(now_ms)
+            .map(|t| t.to_rfc3339())
+            .ok_or("typed_clock_invalid")
+            .unwrap_or_default());
+        run["executionContractVersion"] = config["executionContractVersion"].clone();
+        run["typedSelectionHead"] = Value::Null;
+        run["orderPlanApprovals"] = json!({});
+        run["managedEntries"] = json!({});
+    }
+    if let Some(selection) = config.get("researchSelection") {
+        activation_record["researchSelection"] = selection.clone();
+        run["researchSelection"] = selection.clone();
+        run["immutableInput"]["researchSelection"] = selection.clone();
+    }
     run["localLiveAuthority"] = live_authority;
+    run["orchestrator"] = json!(orchestrator_kind(&config));
+    run["immutableInput"]["orchestrator"] = json!(orchestrator_kind(&config));
     run["correlationId"] = json!(correlation_id);
     run["health"]["correlationId"] = json!(correlation_id);
     run["calendarRef"] = config["calendarRef"].clone();
@@ -1458,6 +1900,10 @@ pub(crate) fn activate(service: &TradeAssemblyService, body: Value) -> Value {
     run["dataFreshnessPolicy"] = config["dataFreshnessPolicy"].clone();
     run["checkpointHash"] = checkpoint["checkpointHash"].clone();
     run["watchRefs"] = json!([watch_id]);
+    if external_agent(&config) {
+        run["health"]["status"] = json!("awaiting_external_agent");
+        run["replayRefs"][0]["deterministic"] = json!(false);
+    }
     let interval_seconds = config["schedulerIntervalSeconds"]
         .as_u64()
         .unwrap_or(60)
@@ -1588,7 +2034,6 @@ pub(crate) fn activate(service: &TradeAssemblyService, body: Value) -> Value {
         ),
         write(RUNS_NS, &run_id, run.clone(), "run"),
         write(HEALTH_NS, &activation_id, run["health"].clone(), "health"),
-        write(STATE_NS, "current", scheduler.clone(), "scheduler"),
         write(
             TRUSTED_CLOCK_NS,
             ACTIVATION_CLOCK_KEY,
@@ -1596,6 +2041,15 @@ pub(crate) fn activate(service: &TradeAssemblyService, body: Value) -> Value {
             "clock",
         ),
     ];
+    if !external_agent(&config) && !typed::is_typed(&config) {
+        writes.push(write(
+            STATE_NS,
+            &activation_id,
+            scheduler.clone(),
+            "activation-scheduler",
+        ));
+        writes.push(write(STATE_NS, "current", scheduler.clone(), "scheduler"));
+    }
     let mut expectations = vec![StorageExpectation::new(
         TRUSTED_CLOCK_NS,
         ACTIVATION_CLOCK_KEY,
@@ -1659,11 +2113,14 @@ pub(crate) fn activate(service: &TradeAssemblyService, body: Value) -> Value {
             "capability-idempotency",
         ));
     }
+    if let Err(code) = capacity::reserve(service, &config, &body, &mut writes, &mut expectations) {
+        return activation_dependency_failure(&code);
+    }
     let evidence_context = control_side_effect_context(&body, "activation-evidence");
     if service
         .runtime()
         .evidence
-        .append(EvidenceRecord {
+        .append_verified(EvidenceRecord {
             evidence_id,
             evidence_type: "execution.activation.commit_authorized".to_string(),
             aggregate_id: activation_id.clone(),
@@ -1714,6 +2171,16 @@ pub(crate) fn activate(service: &TradeAssemblyService, body: Value) -> Value {
         }
         Err(_) => return activation_dependency_failure("activation_storage_unavailable"),
     }
+    if typed::is_typed(&config) {
+        let mut response = activation_response(service, run, false);
+        response["scheduler"] = json!({"running":false,"state":"typed_pipeline","entryDecisionRequired":true,"continuousExecution":false});
+        return response;
+    }
+    if external_agent(&config) {
+        let mut response = activation_response(service, run, false);
+        response["scheduler"] = json!({"running":false,"state":"external_agent","publicationStatus":"not_applicable","continuousExecution":false});
+        return response;
+    }
     let schedule_published =
         schedule_execution_tick(service, &activation_id, next_cycle, now_ms).is_ok();
     if !schedule_published {
@@ -1743,9 +2210,9 @@ fn activation_dependency_failure(code: &str) -> Value {
     })
 }
 
-fn activation_config(service: &TradeAssemblyService, body: &Value) -> Value {
+fn activation_config(service: &TradeAssemblyService, body: &Value) -> Result<Value, String> {
     if has_explicit_config_id(body) || !has_config_overrides(body) {
-        find_config(service, body).unwrap_or_else(|| default_config(service, body))
+        Ok(find_config(service, body).unwrap_or_else(|| default_config(service, body)))
     } else {
         build_config(service, body, false)
     }
@@ -1755,7 +2222,8 @@ pub(super) fn authorized_activation_config(
     service: &TradeAssemblyService,
     body: &Value,
 ) -> Result<Value, ServiceResponse> {
-    let config = activation_config(service, body);
+    let config =
+        activation_config(service, body).map_err(|code| ServiceResponse::bad_request(&code))?;
     let config_id = config["configId"].as_str().unwrap_or_default();
     if has_explicit_config_id(body) {
         service.require_object("execution_config", config_id)?;
@@ -1817,12 +2285,7 @@ pub(crate) fn deactivate(service: &TradeAssemblyService, body: Value) -> Value {
             "execution.activation.deactivated",
         );
     }
-    let state = scheduler_status(service);
-    if state["activationId"].as_str() == Some(&activation_id)
-        || state["activation_id"].as_str() == Some(&activation_id)
-    {
-        let _ = scheduler_stop(service);
-    }
+    stop_scheduler_for_activation(service, &activation_id);
     json!({"activationId": activation_id, "executionRunId": run_id, "status": "deactivated", "run": run})
 }
 
@@ -1885,7 +2348,16 @@ pub(crate) fn control(service: &TradeAssemblyService, body: Value) -> Value {
         "stop_after_flat" => ("armed", "runtime_control"),
         "cancel_orders" => ("completed", "order_control"),
         "liquidate" => ("completed", "position_control"),
-        "manual_override" => ("requested", "manual_control"),
+        "manual_override" => {
+            return rejected_control_outcome(
+                service,
+                &body,
+                Some(&activation_id),
+                Some(action),
+                requested_at_ms,
+                "execution_item_handoff_unavailable",
+            )
+        }
         "emergency_stop" => ("engaged", "emergency_control"),
         "stop" => ("stopped", "runtime_control"),
         "pause_entries" => ("paused", "runtime_control"),
@@ -2065,7 +2537,23 @@ pub(crate) fn control(service: &TradeAssemblyService, body: Value) -> Value {
     }
     if matches!(action.as_str(), "stop" | "emergency_stop") {
         stop_scheduler_for_activation(service, &activation_id);
+        if typed::is_typed(&run) {
+            if let Err(reason) =
+                super::session_dispatch::stop_activation_workers(service, &activation_id)
+            {
+                return rejected_control_outcome(
+                    service,
+                    &body,
+                    Some(&activation_id),
+                    Some(action),
+                    requested_at_ms,
+                    &reason,
+                );
+            }
+        }
     } else if action == "resume_entries"
+        && !external_agent(&run)
+        && !typed::is_typed(&run)
         && matches!(
             prior_run_state.as_str(),
             Some("stopped" | "emergency_stopped")
@@ -2451,12 +2939,91 @@ fn control_actor(body: &Value) -> Value {
 }
 
 fn stop_scheduler_for_activation(service: &TradeAssemblyService, activation_id: &str) {
-    let state = scheduler_status(service);
-    if state["activationId"].as_str() == Some(activation_id)
-        || state["activation_id"].as_str() == Some(activation_id)
-    {
-        let _ = scheduler_stop(service);
+    let mut state = scheduler_state_for_activation(service, activation_id);
+    if let Some(run) = get(service, RUNS_NS, &run_id_for_activation(activation_id)) {
+        let next_cycle = run["cycle"].as_u64().unwrap_or(0) + 1;
+        let _ = service
+            .runtime()
+            .scheduler
+            .cancel(&execution_schedule_key(activation_id, next_cycle));
     }
+    state["running"] = json!(false);
+    state["state"] = json!("stopped");
+    persist_activation_scheduler(service, activation_id, state, "scheduler.stopped");
+    service.runtime().scheduler_wake.signal();
+}
+
+// `current` is the legacy status selection, never the authority for another
+// activation's worker. Per-activation state is committed with the activation.
+fn scheduler_state_for_activation(service: &TradeAssemblyService, activation_id: &str) -> Value {
+    get(service, STATE_NS, activation_id).unwrap_or_else(|| {
+        let legacy = scheduler_status(service);
+        if legacy["activationId"].as_str() == Some(activation_id)
+            || legacy["activation_id"].as_str() == Some(activation_id)
+        {
+            legacy
+        } else {
+            json!({"activationId": activation_id, "running": false, "state": "unavailable"})
+        }
+    })
+}
+
+fn persist_activation_scheduler(
+    service: &TradeAssemblyService,
+    activation_id: &str,
+    state: Value,
+    event: &str,
+) {
+    persist(service, STATE_NS, activation_id, state.clone(), event);
+    let selected = scheduler_status(service);
+    if selected["activationId"].as_str() == Some(activation_id)
+        || selected["activation_id"].as_str() == Some(activation_id)
+    {
+        persist(service, STATE_NS, "current", state, event);
+    }
+}
+
+// Completion metadata is conditional: a concurrent Stop or reconfiguration wins.
+fn update_activation_scheduler(
+    service: &TradeAssemblyService,
+    activation_id: &str,
+    expected: Value,
+    state: Value,
+    event: &str,
+) {
+    let context = SideEffectContext::new(
+        AuthorityContext::local_cli(),
+        IdempotencyKey::new(format!(
+            "{event}:{activation_id}:{}",
+            short_hash(&hash_value(&state))
+        ))
+        .expect("valid scheduler update key"),
+    );
+    if !matches!(
+        service.runtime().storage.compare_and_put_json(
+            STATE_NS,
+            activation_id,
+            expected,
+            state.clone(),
+            &context
+        ),
+        Ok(ComparePutOutcome::Updated)
+    ) {
+        return;
+    }
+    let selected = scheduler_status(service);
+    if selected["activationId"].as_str() == Some(activation_id)
+        || selected["activation_id"].as_str() == Some(activation_id)
+    {
+        let _ = service.runtime().storage.compare_and_put_json(
+            STATE_NS,
+            "current",
+            selected,
+            state.clone(),
+            &context,
+        );
+    }
+    let _ = service.runtime().record_side_effect(event, state, &context);
 }
 
 fn persist_control_value(
@@ -2548,6 +3115,13 @@ pub(crate) fn scheduler_start(service: &TradeAssemblyService, body: Value) -> Va
     persist(
         service,
         STATE_NS,
+        &activation_id,
+        state.clone(),
+        "scheduler.started",
+    );
+    persist(
+        service,
+        STATE_NS,
         "current",
         state.clone(),
         "scheduler.started",
@@ -2558,29 +3132,14 @@ pub(crate) fn scheduler_start(service: &TradeAssemblyService, body: Value) -> Va
 }
 
 pub(crate) fn scheduler_stop(service: &TradeAssemblyService) -> Value {
-    let mut state = scheduler_status(service);
+    let state = scheduler_status(service);
     if let Some(activation_id) = state["activationId"]
         .as_str()
         .or_else(|| state["activation_id"].as_str())
     {
-        if let Some(run) = get(service, RUNS_NS, &run_id_for_activation(activation_id)) {
-            let next_cycle = run["cycle"].as_u64().unwrap_or(0) + 1;
-            let _ = service
-                .runtime()
-                .scheduler
-                .cancel(&execution_schedule_key(activation_id, next_cycle));
-        }
+        stop_scheduler_for_activation(service, activation_id);
+        return scheduler_state_for_activation(service, activation_id);
     }
-    state["running"] = json!(false);
-    state["state"] = json!("stopped");
-    persist(
-        service,
-        STATE_NS,
-        "current",
-        state.clone(),
-        "scheduler.stopped",
-    );
-    service.runtime().scheduler_wake.signal();
     state
 }
 
@@ -2604,7 +3163,11 @@ pub(crate) fn scheduler_run(service: &TradeAssemblyService, body: Value) -> Valu
         .unwrap_or(30)
         .max(1);
     let target_activation = string_field(&body, &["activationId", "activation_id"]);
-    let interval_seconds = scheduler_status(service)["intervalSeconds"]
+    let initial_state = target_activation
+        .as_deref()
+        .map(|id| scheduler_state_for_activation(service, id))
+        .unwrap_or_else(|| scheduler_status(service));
+    let interval_seconds = initial_state["intervalSeconds"]
         .as_u64()
         .unwrap_or(60)
         .max(1);
@@ -2626,6 +3189,7 @@ pub(crate) fn scheduler_run(service: &TradeAssemblyService, body: Value) -> Valu
             &worker_id,
             claim_now_ms,
             lease_ms,
+            interval_seconds,
         ) {
             Ok(claimed) => claimed,
             Err(error) => return scheduler_failure("claim_failed", error),
@@ -2661,24 +3225,39 @@ pub(crate) fn scheduler_run(service: &TradeAssemblyService, body: Value) -> Valu
         .last()
         .cloned()
         .unwrap_or_else(|| json!({"status": "idle", "lease": {"acquired": false, "idle": true}}));
-    let mut state = scheduler_status(service);
+    let mut state = target_activation
+        .as_deref()
+        .map(|id| scheduler_state_for_activation(service, id))
+        .unwrap_or_else(|| scheduler_status(service));
+    let previous_state = state.clone();
     let completed_iterations = state["iterations"].as_u64().unwrap_or(0) + max_cycles;
-    state["running"] = json!(true);
-    state["state"] = json!("running");
+    // A completed attempt must not undo a concurrent Stop.
+    if state["running"] != false {
+        state["running"] = json!(true);
+        state["state"] = json!("running");
+    }
     state["lastWorkerId"] = json!(worker_id);
     state["iterations"] = json!(completed_iterations);
     state["last_run_id"] = last_tick["executionRunId"].clone();
     state["lastTick"] = last_tick.clone();
     if let Some(activation_id) = target_activation {
         state["activationId"] = json!(activation_id);
+        update_activation_scheduler(
+            service,
+            &activation_id,
+            previous_state,
+            state,
+            "scheduler.tick_completed",
+        );
+    } else {
+        persist(
+            service,
+            STATE_NS,
+            "current",
+            state,
+            "scheduler.tick_completed",
+        );
     }
-    persist(
-        service,
-        STATE_NS,
-        "current",
-        state,
-        "scheduler.tick_completed",
-    );
     json!({
         "cycles": max_cycles,
         "iterations": max_cycles,
@@ -2686,6 +3265,13 @@ pub(crate) fn scheduler_run(service: &TradeAssemblyService, body: Value) -> Valu
         "ticks": ticks,
         "lease": last_tick.get("lease").cloned().unwrap_or_else(|| json!({"acquired": false, "idle": true})),
     })
+}
+
+fn default_workspace_run(runs: &[Value]) -> Option<&Value> {
+    runs.iter()
+        .rev()
+        .find(|run| matches!(run["state"].as_str(), Some("active" | "paused")))
+        .or_else(|| runs.last())
 }
 
 pub(crate) fn workspace(service: &TradeAssemblyService, strategy_id: &str, query: &Value) -> Value {
@@ -2705,11 +3291,7 @@ pub(crate) fn workspace(service: &TradeAssemblyService, strategy_id: &str, query
             .find(|run| run["activationId"].as_str() == Some(activation_id))
             .cloned()
     } else {
-        runs.iter()
-            .rev()
-            .find(|run| matches!(run["state"].as_str(), Some("active" | "paused")))
-            .cloned()
-            .or_else(|| runs.last().cloned())
+        default_workspace_run(&runs).cloned()
     };
     let activation_id = active
         .as_ref()
@@ -2721,17 +3303,29 @@ pub(crate) fn workspace(service: &TradeAssemblyService, strategy_id: &str, query
         .and_then(Value::as_u64)
         .unwrap_or(100)
         .clamp(1, 500) as usize;
-    let after_sequence = query
+    let cursor_sequence = query
         .get("afterSequence")
         .or_else(|| query.get("after_sequence"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+        .and_then(Value::as_u64);
+    let after_sequence = cursor_sequence.unwrap_or(0);
+    // Supervision needs the tail; explicit cursors retain forward history semantics.
+    let latest_window = cursor_sequence.is_none()
+        && string_field(query, &["eventWindow", "event_window"]).as_deref() == Some("latest");
     let events = activation_id
         .as_deref()
         .map(|id| {
-            events_for(service, id)
+            let events = events_for(service, id)
                 .into_iter()
                 .filter(|event| event["sequence"].as_u64().unwrap_or(0) > after_sequence)
+                .collect::<Vec<_>>();
+            let offset = if latest_window {
+                events.len().saturating_sub(event_limit)
+            } else {
+                0
+            };
+            events
+                .into_iter()
+                .skip(offset)
                 .take(event_limit)
                 .collect::<Vec<_>>()
         })
@@ -2857,15 +3451,20 @@ pub(crate) fn workspace(service: &TradeAssemblyService, strategy_id: &str, query
         "items": scoped_positions.clone(),
         "summary": {"openPositions": scoped_open_positions.len()},
     });
+    execution["managedPositions"] =
+        match super::order_plans::management::ownership::list(service, selected_activation_id) {
+            Ok(items) => json!({"available": true, "items": items}),
+            Err(_) => json!({"available": false, "items": []}),
+        };
     execution["risk"] = scoped_risk.clone();
     execution["ledger"] = scoped_ledger.clone();
     execution["journal"] = json!({"rows": events.clone(), "totals": scoped_ledger["totals"]});
-    execution["accountImpact"] = json!({
-        "available": scoped_risk["activeNotional"].is_number(),
-        "openPositions": scoped_open_positions.len(),
-        "grossExposure": scoped_risk["activeNotional"],
-        "netExposure": scoped_risk["activeNotional"],
-    });
+    execution["accountImpact"] = if selected_activation_id.is_empty() {
+        json!({"available": false, "reason": "activation_not_selected", "openPositions": 0,
+            "grossExposure": Value::Null, "netExposure": Value::Null})
+    } else {
+        positions::account_impact(&scoped_positions)
+    };
     execution["fillQualityReport"] = json!({
         "available": false,
         "reason": "provider_fill_quotes_unavailable",
@@ -2944,6 +3543,10 @@ pub(crate) fn workspace(service: &TradeAssemblyService, strategy_id: &str, query
         "draftConfig": selected_config,
         "events": execution["activity"],
         "execution": execution,
+        "typedScheduler": if typed::is_typed(&selected) && !selected_activation_id.is_empty() {
+            super::session_dispatch::observe_activation(service, selected_activation_id)
+                .unwrap_or_else(|code| json!({"status":"unavailable","error":{"code":code}}))
+        } else { Value::Null },
         "activeRun": selected,
         "activeRuns": runs,
         "runs": {"attempts": execution["orderAttempts"]["items"], "brokerEvidence": execution["orders"]["items"]},
@@ -2983,26 +3586,40 @@ pub(crate) fn run_center(service: &TradeAssemblyService) -> Value {
         .cloned()
         .collect::<Vec<_>>();
     let audit = dashboard_audit_reference();
-    let scheduler = scheduler_status(service);
-    let scheduler_visible = scheduler["activationId"]
-        .as_str()
-        .or_else(|| scheduler["activation_id"].as_str())
-        .is_none_or(|activation_id| {
-            service
-                .require_object("execution_activation", activation_id)
-                .is_ok()
-        });
-    let scheduler = if scheduler_visible {
-        scheduler
-    } else {
-        json!({"running": false, "state": "idle"})
+    let owner_scoped = service.invocation_owner().is_some();
+    let scheduler = run_center_scheduler(service, owner_scoped);
+    let visible_activation = |value: &Value| {
+        string_field(value, &["activationId", "activation_id"])
+            .is_some_and(|id| service.object_is_visible("execution_activation", &id))
     };
-    let audit = if service.invocation_owner().is_some() {
+    let (positions, open_risk) = if owner_scoped {
+        let positions = positions::stored(service)
+            .into_iter()
+            .filter(visible_activation)
+            .collect::<Vec<_>>();
+        let reservations = risk::reservations(service)
+            .into_iter()
+            .filter(visible_activation)
+            .collect::<Vec<_>>();
+        (positions, risk::reservation_status(reservations))
+    } else {
+        (positions::list(service), risk::status(service))
+    };
+    let events = service.filter_visible_values(
+        "execution_event",
+        list_namespace(service, EVENTS_NS),
+        &["id", "eventId", "event_id"],
+    );
+    let completed_ticks = events
+        .iter()
+        .filter(|event| event["eventType"] == "execution.tick.completed")
+        .count();
+    let audit = if owner_scoped {
         json!({"receipts": []})
     } else {
         audit
     };
-    let workspace = if service.invocation_owner().is_some() {
+    let workspace = if owner_scoped {
         json!({
             "workspace": {"id": "local", "name": "Local Workspace", "mode": "local"},
             "strategies": service.strategies(),
@@ -3018,20 +3635,46 @@ pub(crate) fn run_center(service: &TradeAssemblyService) -> Value {
         "readyNext": service.strategies(),
         "activationMatrix": activation_matrix(service),
         "receipts": audit["receipts"].clone(),
-        "events": service.filter_visible_values(
-            "execution_event",
-            list_namespace(service, EVENTS_NS),
-            &["id", "eventId", "event_id"],
-        ),
-        "openRisk": risk::status(service),
-        "positions": positions::list(service),
-        "failureStates": failure_states(service),
+        "events": events,
+        "openRisk": open_risk,
+        "positions": positions,
+        "failureStates": failure_states(&open_risk),
         "execution": {
-            "journal": {"totals": ledger_totals(service)},
-            "replay": {"deterministic": true, "counts": {"execution.tick.completed": count_events(service, "execution.tick.completed")}},
+            "journal": {"totals": ledger_totals(&positions)},
+            "replay": {"deterministic": true, "counts": {"execution.tick.completed": completed_ticks}},
         },
         "apfAudit": audit,
     })
+}
+
+fn run_center_scheduler(service: &TradeAssemblyService, owner_scoped: bool) -> Value {
+    let scheduler = scheduler_status(service);
+    if !owner_scoped {
+        return scheduler;
+    }
+    let activation = string_field(&scheduler, &["activationId", "activation_id"]);
+    let tick = &scheduler["lastTick"];
+    let tick_activation = string_field(tick, &["activationId", "activation_id"]);
+    let run_id = string_field(&scheduler, &["last_run_id", "lastRunId"]);
+    let tick_run = string_field(tick, &["executionRunId", "execution_run_id"]);
+    let visible = activation
+        .iter()
+        .chain(tick_activation.iter())
+        .all(|id| service.object_is_visible("execution_activation", id))
+        && run_id
+            .iter()
+            .chain(tick_run.iter())
+            .all(|id| service.object_is_visible("execution_run", id));
+    if visible
+        && (activation.is_some()
+            || tick_activation.is_some()
+            || run_id.is_some()
+            || tick_run.is_some())
+    {
+        scheduler
+    } else {
+        json!({"running": false, "state": "idle"})
+    }
 }
 
 pub(crate) fn paper_runner_activation_snapshot(
@@ -3184,6 +3827,17 @@ fn sorted_execution_runs(service: &TradeAssemblyService, strategy_id: Option<&st
 }
 
 fn readiness_for_config(service: &TradeAssemblyService, config: &Value) -> Value {
+    readiness_for_config_with_authority(service, config, false)
+}
+
+fn readiness_for_config_with_authority(
+    service: &TradeAssemblyService,
+    config: &Value,
+    mandate_verified: bool,
+) -> Value {
+    if typed::is_typed(config) {
+        return typed::readiness(service, config);
+    }
     let mode = config["mode"]
         .as_str()
         .unwrap_or("paper")
@@ -3240,9 +3894,13 @@ fn readiness_for_config(service: &TradeAssemblyService, config: &Value) -> Value
     let strategy_hash_matches = strategy_version
         .as_ref()
         .is_some_and(|version| hash_strategy_spec(&version["spec"]) == config["strategySpecHash"]);
-    let strategy_executable = strategy_version
-        .as_ref()
-        .is_some_and(|version| CompiledStrategy::compile_json(&version["spec"]).is_ok());
+    let strategy_executable = strategy_version.as_ref().is_some_and(|version| {
+        if external_agent(config) {
+            crate::spec::validate_strategy_spec_report(&version["spec"]).valid
+        } else {
+            CompiledStrategy::compile_json(&version["spec"]).is_ok()
+        }
+    });
     let market_data_ready = selected_capability(&capability_resolution, "market_data.bars.read@1");
     let calendar_ready = selected_capability(&capability_resolution, "calendar.session.resolve@1")
         && config["calendarRef"]
@@ -3258,7 +3916,7 @@ fn readiness_for_config(service: &TradeAssemblyService, config: &Value) -> Value
     );
     let entitlement_ready = required_selections_are_entitled(&capability_resolution);
     let account_bindings_ready = required_account_bindings_present(&capability_resolution);
-    let identity_ready = service
+    let oidc_identity_ready = service
         .runtime()
         .identity
         .descriptors()
@@ -3269,6 +3927,31 @@ fn readiness_for_config(service: &TradeAssemblyService, config: &Value) -> Value
                 .iter()
                 .any(|capability| capability == "oidc.session.resolve")
         });
+    let local_owner_ready =
+        service
+            .responsible_human_identity()
+            .is_some_and(|(issuer, subject)| {
+                issuer == "local-owner"
+                    && service
+                        .runtime()
+                        .clock
+                        .trusted_now_ms()
+                        .ok()
+                        .is_some_and(|now| {
+                            service
+                                .runtime()
+                                .identity
+                                .resolve(subject, now)
+                                .ok()
+                                .is_some_and(|claims| {
+                                    claims.issuer == issuer
+                                        && claims.subject == subject
+                                        && claims.assurance.as_deref() == Some("local-process")
+                                        && claims.expires_at_ms > now
+                                })
+                        })
+            });
+    let identity_ready = oidc_identity_ready || local_owner_ready;
     let freshness_ready = config["dataFreshnessPolicy"]["maxAgeMs"]
         .as_u64()
         .is_some_and(|max_age_ms| max_age_ms > 0);
@@ -3277,6 +3960,23 @@ fn readiness_for_config(service: &TradeAssemblyService, config: &Value) -> Value
     let legal_receipt = live.then(|| verify_live_legal_receipt(service, config));
     let legal_receipt_ready = legal_receipt.as_ref().is_some_and(|result| result.is_ok());
     let mut checks = vec![
+        check(
+            "execution_universe_valid",
+            "Explicit instrument universe is valid for its orchestration owner",
+            crate::broker_submission::validate_execution_universe(config).is_ok(),
+            true,
+            "execution.allowedSymbols",
+        ),
+        check(
+            "execution_orchestrator_supported",
+            "Recognized orchestration owner",
+            matches!(
+                orchestrator_kind(config),
+                "deterministic" | "external_agent"
+            ),
+            true,
+            "execution.orchestrator",
+        ),
         check(
             "execution_mode_supported",
             "Recognized execution mode",
@@ -3293,10 +3993,18 @@ fn readiness_for_config(service: &TradeAssemblyService, config: &Value) -> Value
         ),
         check(
             "strategy_spec_executable",
-            "StrategySpec compiles through the shared execution kernel",
+            if external_agent(config) {
+                "Owner-published StrategySpec is structurally valid; external agent owns evaluation"
+            } else {
+                "StrategySpec compiles through the shared execution kernel"
+            },
             strategy_executable,
             true,
-            "strategy.compiler",
+            if external_agent(config) {
+                "strategy.schema"
+            } else {
+                "strategy.compiler"
+            },
         ),
         check(
             "capability_graph_revision",
@@ -3308,9 +4016,11 @@ fn readiness_for_config(service: &TradeAssemblyService, config: &Value) -> Value
         check(
             "symbol_tradable",
             "Instrument identity present",
-            config["symbol"]
+            if config.get("allowedSymbols").is_some() {
+                crate::broker_submission::validate_execution_universe(config).is_ok()
+            } else { config["symbol"]
                 .as_str()
-                .is_some_and(|value| !value.trim().is_empty()),
+                .is_some_and(|value| !value.trim().is_empty()) },
             true,
             "instrument.resolve",
         ),
@@ -3344,14 +4054,18 @@ fn readiness_for_config(service: &TradeAssemblyService, config: &Value) -> Value
         ),
         check(
             "warmup_available",
-            "Compiled strategy warmup requirements resolved",
+            if external_agent(config) {
+                "External agent owns signal warmup; Core does not attest agent evaluation"
+            } else {
+                "Compiled strategy warmup requirements resolved"
+            },
             warmup_ready,
             true,
             "runtime.warmup",
         ),
         check(
             "risk_limits",
-            "Positive finite risk limits set",
+            "Positive finite risk limits set; Live controls must be supported by the broker boundary",
             risk_limits_ready,
             true,
             "risk.limits",
@@ -3381,10 +4095,14 @@ fn readiness_for_config(service: &TradeAssemblyService, config: &Value) -> Value
         ),
         check(
             "local_identity",
-            "OIDC identity adapter configured",
+            "OIDC adapter configured or authenticated installation owner verified",
             identity_ready,
             true,
-            "identity.oidc",
+            if local_owner_ready {
+                "identity.local_owner"
+            } else {
+                "identity.oidc"
+            },
         ),
     ];
     if live {
@@ -3393,6 +4111,13 @@ fn readiness_for_config(service: &TradeAssemblyService, config: &Value) -> Value
             capability_ready,
             legal_receipt_ready,
             live_credential_posture(service, &capability_resolution),
+            service
+                .runtime()
+                .plugin_operations
+                .verify_broker_boundary()
+                .is_ok(),
+            mandate_verified,
+            service.runtime().evidence.verify_durable().is_ok(),
         ));
     }
     let mut blocked = checks
@@ -3413,8 +4138,15 @@ fn readiness_for_config(service: &TradeAssemblyService, config: &Value) -> Value
         }
     }
     let live_preflight = if live {
-        let mut preflight =
-            live_preflight_report(config, &capability_resolution, &checks, &blocked);
+        let mut preflight = live_preflight_report(
+            config,
+            &capability_resolution,
+            &checks,
+            &blocked,
+            service
+                .runtime_manifest()
+                .is_some_and(|manifest| manifest.profile == "local"),
+        );
         if let Some(cloud_blocked) = preflight["cloudProfile"]["blockedReasons"].as_array() {
             for reason in cloud_blocked.iter().filter_map(Value::as_str) {
                 let prefixed = format!("cloud_{reason}");
@@ -3453,6 +4185,9 @@ fn readiness_for_config(service: &TradeAssemblyService, config: &Value) -> Value
             Err(failure) => json!({"status": "blocked", "reason": failure.code()}),
         }),
         "localOnlyDurabilityWarning": "Legal and audit evidence is stored locally unless exported.",
+        "riskLimitsError": if live {
+            crate::broker_submission::validate_order_limits(&config["riskLimits"]).err()
+        } else { None },
     });
     if let Some(live_preflight) = live_preflight {
         readiness["livePreflight"] = live_preflight;
@@ -3512,6 +4247,9 @@ fn valid_execution_risk_limits(config: &Value) -> bool {
     let Some(limits) = limits.filter(|value| value.is_object()) else {
         return false;
     };
+    if config["mode"] == "live" {
+        return crate::broker_submission::validate_order_limits(limits).is_ok();
+    }
     ["max_notional", "max_order_quantity"].iter().all(|field| {
         limits[*field]
             .as_f64()
@@ -3610,6 +4348,9 @@ fn live_activation_checks(
     capability_ready: bool,
     legal_receipt_ready: bool,
     credential_posture_ready: bool,
+    broker_boundary_available: bool,
+    mandate_verified: bool,
+    durable_evidence_ready: bool,
 ) -> Vec<Value> {
     let kill_switch_ready = config["killSwitch"]["emergencyStop"]
         .as_bool()
@@ -3631,10 +4372,10 @@ fn live_activation_checks(
         ),
         check(
             "hosted_evidence_policy",
-            "Hosted or external evidence receipt policy",
-            false,
+            "Durable local evidence available; activation receipt required at commit",
+            durable_evidence_ready,
             true,
-            "evidence.hosted_or_external",
+            "evidence.durable_activation_receipt",
         ),
         check(
             "live_credential_posture",
@@ -3673,22 +4414,22 @@ fn live_activation_checks(
         ),
         check(
             "downstream_pep_coverage_c5",
-            "C5 downstream broker authority coverage",
-            false,
+            "Enforcing C5 broker dispatch path available; order authorization still required",
+            broker_boundary_available,
             true,
             "broker.pep_coverage.c5",
         ),
         check(
             "confirm_before_send",
-            "Human confirm-before-send approval",
-            false,
+            "Current owner-issued execution mandate verified for this configuration",
+            mandate_verified,
             true,
-            "approval.confirm_before_send",
+            "approval.local_live_mandate",
         ),
         check(
             "downstream_live_order_adapter",
             "Live broker adapter requires downstream authority",
-            false,
+            broker_boundary_available,
             true,
             "broker.downstream_authority",
         ),
@@ -3724,6 +4465,7 @@ fn live_preflight_report(
     capability_resolution: &Value,
     checks: &[Value],
     blocked: &[String],
+    local_profile: bool,
 ) -> Value {
     json!({
         "schemaVersion": "tradeassembly.live_activation_preflight.v1",
@@ -3766,12 +4508,20 @@ fn live_preflight_report(
         "capabilityResolution": capability_resolution,
         "checks": checks,
         "blockedReasons": blocked,
-        "cloudProfile": live_cloud_preflight_report(&DEFAULT_FOSS_DEPLOYMENT),
+        "cloudProfile": if local_profile {
+            json!({"status":"not_applicable","profile":"local","blockedReasons":[],"notes":["Local execution requires durable local evidence; it does not claim serverless availability."]})
+        } else { live_cloud_preflight_report(&DEFAULT_FOSS_DEPLOYMENT) },
         "noAdvice": LEGAL_BOUNDARY,
     })
 }
 
-fn run_tick(service: &TradeAssemblyService, run: &mut Value, cycle: u64, lease: &Value) -> Value {
+fn run_tick(
+    service: &TradeAssemblyService,
+    run: &mut Value,
+    cycle: u64,
+    lease: &Value,
+    claim: &LeaseClaim,
+) -> Value {
     let activation_id = run["activationId"]
         .as_str()
         .unwrap_or("activation")
@@ -3932,7 +4682,7 @@ fn run_tick(service: &TradeAssemblyService, run: &mut Value, cycle: u64, lease: 
             });
         }
     };
-    let response = evaluate_tick_response(
+    let response = evaluate_tick(
         service,
         &format!("/product/strategy-execution-activations/{activation_id}/ticks/evaluate"),
         json!({
@@ -3951,12 +4701,13 @@ fn run_tick(service: &TradeAssemblyService, run: &mut Value, cycle: u64, lease: 
             },
             "fencingToken": lease["fencingToken"],
         }),
+        Some(claim),
     );
     if response.status >= 400 {
         return json!({
             "status": "failed",
             "reason": "evaluation_failed",
-            "error": response.body,
+            "evaluationFailure": EvaluationFailure::from_response(&response),
             "activationId": activation_id,
             "cycle": cycle,
             "lease": lease,
@@ -3967,6 +4718,110 @@ fn run_tick(service: &TradeAssemblyService, run: &mut Value, cycle: u64, lease: 
     result["executionRunId"] = run["executionRunId"].clone();
     result["lease"] = lease.clone();
     result
+}
+
+/// Durable diagnostics contain only Core-owned literals. Never copy response
+/// messages, details, identifiers or plugin text into scheduler evidence.
+#[derive(serde::Serialize)]
+struct EvaluationFailure {
+    code: &'static str,
+    reason: &'static str,
+}
+
+impl EvaluationFailure {
+    fn from_response(response: &ServiceResponse) -> Self {
+        let code = Self::owned_value(
+            &response.body["error"]["code"],
+            &[
+                "execution_tick_path_invalid",
+                "activation_not_found",
+                "activation_record_missing",
+                "external_agent_evaluation_required",
+                "activation_record_mismatch",
+                "activation_not_active",
+                "stale_tick",
+                "out_of_order_tick",
+                "capability_revision_stale",
+                "plugin_evidence_invalid",
+                "broker_risk_quote_unavailable",
+                "paper_order_intent_persistence_failed",
+                "original_cycle_persistence_failed",
+                "local_live_mandate_required",
+                "live_mandate_config_mismatch",
+                "live_mandate_stale_binding",
+                "live_mandate_actor_denied",
+                "live_mandate_expired",
+                "live_mandate_revoked",
+                "live_mandate_owner_required",
+                "internal_error",
+            ],
+            "evaluation_error_unclassified",
+        );
+        let reason = if code == "plugin_evidence_invalid" {
+            Self::owned_value(
+                &response.body["error"]["details"]["reason"],
+                &[
+                    "tick_id_required",
+                    "tick_sequence_required",
+                    "strategy_version_mismatch",
+                    "calendar_resolution_failed",
+                    "strategy_version_not_found",
+                    "strategy_spec_hash_mismatch",
+                    "strategy_spec_not_executable",
+                    "tick_sequence_out_of_range",
+                    "execution_mode_invalid",
+                    "broker_plugin_binding_missing",
+                    "broker_risk_quote_binding_missing",
+                    "broker_order_input_invalid",
+                    "observation_envelope_invalid",
+                    "observation_timestamp_invalid",
+                    "observation_event_duplicate",
+                    "observation_event_time_not_monotonic",
+                    "observation_plugin_unbound",
+                    "observation_plugin_binding_mismatch",
+                    "observation_symbol_mismatch",
+                    "observation_timeframe_mismatch",
+                    "bar_open_invalid",
+                    "bar_close_invalid",
+                    "bar_volume_invalid",
+                    "bar_shape_invalid",
+                    "observation_evidence_missing",
+                    "observation_evidence_invalid",
+                    "observation_receipt_unavailable",
+                    "observation_receipt_missing",
+                    "observation_receipt_invalid",
+                    "observation_receipt_mismatch",
+                    "observation_receipt_payload_mismatch",
+                    "required_string_missing",
+                    "market_data_plugin_binding_missing",
+                    "market_data_correlation_mismatch",
+                    "market_data_schema_mismatch",
+                    "market_data_not_fresh",
+                    "market_data_provenance_invalid",
+                    "market_data_instrument_mismatch",
+                    "market_data_bar_invalid",
+                    "market_data_evidence_missing",
+                    "market_data_freshness_policy_invalid",
+                ],
+                "evaluation_reason_unclassified",
+            )
+        } else {
+            code
+        };
+        Self { code, reason }
+    }
+
+    fn owned_value(
+        value: &Value,
+        allowed: &[&'static str],
+        fallback: &'static str,
+    ) -> &'static str {
+        allowed
+            .iter()
+            .copied()
+            .find(|owned| value.as_str() == Some(*owned))
+            .unwrap_or(fallback)
+    }
 }
 
 fn market_observation_from_response(
@@ -4125,6 +4980,17 @@ fn has_explicit_config_id(body: &Value) -> bool {
 }
 
 fn has_config_overrides(body: &Value) -> bool {
+    if [
+        "versionId",
+        "version_id",
+        "strategyVersionId",
+        "strategy_version_id",
+    ]
+    .iter()
+    .any(|field| body.get(field).is_some())
+    {
+        return true;
+    }
     string_field(
         body,
         &[
@@ -4233,6 +5099,12 @@ fn activation_response(service: &TradeAssemblyService, run: Value, duplicate: bo
 }
 
 fn activation_matches_config(run: &Value, config: &Value) -> bool {
+    if run["executionContractVersion"] != config["executionContractVersion"] {
+        return false;
+    }
+    if orchestrator_kind(run) != orchestrator_kind(config) {
+        return false;
+    }
     [
         "configId",
         "strategyId",
@@ -4246,45 +5118,82 @@ fn activation_matches_config(run: &Value, config: &Value) -> bool {
     .all(|field| run[field] == config[field])
 }
 
-fn active_runs(service: &TradeAssemblyService) -> Vec<Value> {
-    execution_runs(service, None)
-        .into_iter()
-        .filter(|run| run["state"].as_str() == Some("active"))
-        .collect()
+fn orchestrator_kind(value: &Value) -> &str {
+    value["orchestrator"].as_str().unwrap_or("deterministic")
+}
+
+fn external_agent(value: &Value) -> bool {
+    orchestrator_kind(value) == "external_agent"
+}
+
+fn recover_activation_scheduler(
+    service: &TradeAssemblyService,
+    run: &Value,
+    activation_id: &str,
+) -> Value {
+    let mut state = scheduler_state_for_activation(service, activation_id);
+    if get(service, STATE_NS, activation_id).is_none() {
+        // Upgrade legacy workspaces where starting another activation
+        // overwrote `current`. Recover only durable, nonterminal local runs;
+        // retain an explicit legacy scheduler Stop for its selected run.
+        if state["state"] == "unavailable" {
+            let config = run["configId"]
+                .as_str()
+                .and_then(|id| get(service, CONFIGS_NS, id))
+                .unwrap_or(Value::Null);
+            let interval = config["schedulerIntervalSeconds"]
+                .as_u64()
+                .unwrap_or(60)
+                .max(1);
+            state = json!({"running":true,"state":"running","activationId":activation_id,
+                "intervalSeconds":interval,"workerId":"worker-local-recovered",
+                "workerMode":"local-background-thread","continuousExecution":true});
+        }
+        persist(
+            service,
+            STATE_NS,
+            activation_id,
+            state.clone(),
+            "scheduler.activation_state_migrated",
+        );
+    }
+    state
 }
 
 pub(crate) fn resume_local_scheduler_workers(service: &TradeAssemblyService) {
-    let state = scheduler_status(service);
-    if !state["running"].as_bool().unwrap_or(false) {
+    if !service.automatic_execution_worker {
         return;
     }
-    let Some(activation_id) = state["activationId"]
-        .as_str()
-        .or_else(|| state["activation_id"].as_str())
-        .filter(|activation_id| {
-            active_runs(service)
-                .iter()
-                .any(|run| run["activationId"].as_str() == Some(*activation_id))
-        })
-    else {
-        return;
-    };
-    if let Some(run) = get(service, RUNS_NS, &run_id_for_activation(activation_id)) {
+    for run in execution_runs(service, None) {
+        if !matches!(run["state"].as_str(), Some("active" | "paused"))
+            || external_agent(&run)
+            || typed::is_typed(&run)
+        {
+            continue;
+        }
+        let Some(activation_id) = run["activationId"].as_str() else {
+            continue;
+        };
+        let state = recover_activation_scheduler(service, &run, activation_id);
+        if state["running"] != true {
+            continue;
+        }
         if let Some(strategy_id) = run["strategyId"].as_str() {
             super::strategy::materialize_default_version(service, strategy_id);
         }
+        let worker_id = state["workerId"]
+            .as_str()
+            .unwrap_or("worker-local-recovered")
+            .to_string();
+        let interval_seconds = state["intervalSeconds"].as_u64().unwrap_or(60).max(1);
+        let _ = capture_scheduler_handoff(service, activation_id, None);
+        start_local_scheduler_worker(
+            service.clone(),
+            activation_id.to_string(),
+            worker_id,
+            interval_seconds,
+        );
     }
-    let worker_id = state["workerId"]
-        .as_str()
-        .unwrap_or("worker-local-recovered")
-        .to_string();
-    let interval_seconds = state["intervalSeconds"].as_u64().unwrap_or(60).max(1);
-    start_local_scheduler_worker(
-        service.clone(),
-        activation_id.to_string(),
-        worker_id,
-        interval_seconds,
-    );
 }
 
 fn start_local_scheduler_worker(
@@ -4293,6 +5202,13 @@ fn start_local_scheduler_worker(
     worker_id: String,
     interval_seconds: u64,
 ) {
+    if !service.automatic_execution_worker
+        || get(&service, RUNS_NS, &run_id_for_activation(&activation_id))
+            .as_ref()
+            .is_some_and(external_agent)
+    {
+        return;
+    }
     let worker_key = format!(
         "{}:{activation_id}",
         service.runtime().storage.adapter_name()
@@ -4304,27 +5220,52 @@ fn start_local_scheduler_worker(
             return;
         }
     }
+    let session_id = format!(
+        "{}:{}",
+        super::broker_onboarding::process_boot_id(),
+        epoch_nanos()
+    );
+    let worker_id = format!("{worker_id}:{session_id}");
     let worker_name = format!("tradeassembly-scheduler-{}", slug(&activation_id));
     let worker_key_for_thread = worker_key.clone();
     let spawn = thread::Builder::new().name(worker_name).spawn(move || {
+        let _registration = WorkerRegistration(worker_key_for_thread);
+        let mut sequence = 0_u64;
+        let mut observe = |state: &str| {
+            sequence = sequence.saturating_add(1);
+            // Observation failures do not grant or revoke execution authority.
+            // The last successful observation ages out using its trusted clock.
+            let _ = record_worker_observation(
+                &service,
+                &activation_id,
+                &worker_id,
+                &session_id,
+                sequence,
+                interval_seconds,
+                state,
+            );
+        };
+        let interval = Duration::from_secs(interval_seconds);
+        let mut last_attempted_due = None;
         loop {
+            observe("waiting");
             let wake = service.runtime().scheduler_wake.clone();
             let observed = wake.generation();
-            let (_, changed) = wake.wait(observed, Duration::from_secs(interval_seconds));
-            if changed {
-                let state = scheduler_status(&service);
-                let current_activation = state["activationId"]
-                    .as_str()
-                    .or_else(|| state["activation_id"].as_str())
-                    .unwrap_or("");
-                if !state["running"].as_bool().unwrap_or(false)
-                    || current_activation != activation_id
-                {
-                    break;
-                }
+            let schedule = scheduler_for_activation(&service, &activation_id);
+            if schedule["running"] != true {
+                break;
+            }
+            let due = scheduler_worker_due_at(&service, &activation_id, &schedule);
+            let delay = crate::schedule_observation::execution_wait(
+                due,
+                service.runtime().clock.now_ms(),
+                interval,
+                last_attempted_due,
+            );
+            if wake.wait(observed, delay).1 {
                 continue;
             }
-            let state = scheduler_status(&service);
+            let state = scheduler_state_for_activation(&service, &activation_id);
             if !state["running"].as_bool().unwrap_or(false) {
                 break;
             }
@@ -4335,6 +5276,13 @@ fn start_local_scheduler_worker(
             if current_activation != activation_id {
                 break;
             }
+            let schedule = scheduler_for_activation(&service, &activation_id);
+            let due = scheduler_worker_due_at(&service, &activation_id, &schedule);
+            if due.is_some_and(|at| at > service.runtime().clock.now_ms()) {
+                continue;
+            }
+            last_attempted_due = due;
+            observe("evaluating");
             let _ = service.handle_http_from_source(
                 "scheduler",
                 "POST",
@@ -4347,16 +5295,254 @@ fn start_local_scheduler_worker(
                 }),
             );
         }
-        scheduler_worker_registry()
-            .lock()
-            .expect("scheduler worker registry lock")
-            .remove(&worker_key_for_thread);
+        observe("stopped");
     });
     if spawn.is_err() {
         registry
             .lock()
             .expect("scheduler worker registry lock")
             .remove(&worker_key);
+    }
+}
+
+fn record_worker_observation(
+    service: &TradeAssemblyService,
+    activation_id: &str,
+    worker_id: &str,
+    session_id: &str,
+    sequence: u64,
+    interval_seconds: u64,
+    state: &str,
+) -> Result<(), String> {
+    let now = service.runtime().clock.now_ms();
+    let window_ms = interval_seconds
+        .saturating_mul(2)
+        .saturating_add(5)
+        .saturating_mul(1_000);
+    let observation_id = format!("worker-observation:{activation_id}:{session_id}:{sequence}");
+    let observation = crate::worker_observation::WorkerObservation {
+        schema_version: "tradeassembly.worker_observation.v1".into(),
+        observation_id: observation_id.clone(),
+        activation_id: activation_id.into(),
+        process_boot_id: super::broker_onboarding::process_boot_id().into(),
+        worker_id: worker_id.into(),
+        state: state.into(),
+        observed_at_ms: now,
+        expires_at_ms: now.saturating_add(i64::try_from(window_ms).unwrap_or(i64::MAX)),
+    };
+    let value = serde_json::to_value(observation).map_err(|error| error.to_string())?;
+    let context = SideEffectContext::new(
+        AuthorityContext::local_cli(),
+        IdempotencyKey::new(observation_id.clone())?,
+    );
+    service.runtime().storage.put_json_if_absent(
+        WORKER_OBSERVATIONS_NS,
+        &observation_id,
+        value.clone(),
+        &context,
+    )?;
+    // The latest pointer can only reference an already persisted immutable
+    // observation; a failed pointer write leaves older, expiring evidence.
+    service.runtime().storage.put_json(
+        WORKER_LATEST_NS,
+        activation_id,
+        json!({"observationId":observation_id}),
+        &context,
+    )?;
+    service
+        .runtime()
+        .record_side_effect("execution.worker.observed", value, &context)?;
+    capture_scheduler_handoff(service, activation_id, Some(&observation_id))
+}
+
+fn capture_scheduler_handoff(
+    service: &TradeAssemblyService,
+    activation_id: &str,
+    observation_id: Option<&str>,
+) -> Result<(), String> {
+    let Some(run) = get(service, RUNS_NS, &run_id_for_activation(activation_id)) else {
+        return Ok(());
+    };
+    let scheduler = scheduler_for_activation(service, activation_id);
+    let worker = &scheduler["workerObservation"];
+    let Some(status) = worker["status"].as_str() else {
+        return Ok(());
+    };
+    if let Some(id) = worker["observationId"].as_str() {
+        if Some(id) != observation_id
+            || worker["processBootId"].as_str() != Some(super::broker_onboarding::process_boot_id())
+        {
+            return Ok(());
+        }
+    }
+    let captured_at = service.runtime().clock.now_ms();
+    let worker = match status {
+        "observed" | "evaluating" | "stale" | "stopped" if worker["observationId"].is_string() => {
+            json!({
+                "observationId": worker["observationId"],
+                "observedAtMs": worker["observedAtMs"],
+                "expiresAtMs": worker["expiresAtMs"],
+                "evaluationLeaseExpiresAtMs": if status == "evaluating" {
+                    worker["evaluationLease"]["expiresAtMs"].clone()
+                } else {
+                    Value::Null
+                },
+            })
+        }
+        _ => Value::Null,
+    };
+    let value = json!({
+        "schemaVersion": SCHEDULER_HANDOFF_SCHEMA,
+        "strategyId": run["strategyId"],
+        "activationId": activation_id,
+        "capturedAtMs": captured_at,
+        "workerStatus": status,
+        "worker": worker,
+        "nextDueAtMs": scheduler["nextEvaluationAt"],
+        "checkpointId": run["checkpointId"],
+    });
+    let context = SideEffectContext::new(
+        AuthorityContext::local_cli(),
+        IdempotencyKey::new(format!("scheduler-handoff:{activation_id}:{captured_at}"))?,
+    );
+    service
+        .runtime()
+        .storage
+        .put_json(SCHEDULER_HANDOFF_NS, activation_id, value, &context)
+}
+
+/// Export the owner-process capture without evaluating or extending its liveness
+/// from the short-lived CLI process. The terminal and exclusion facts are
+/// projected from the current durable run even when the owner worker is gone.
+pub(crate) fn read_scheduler_handoff(
+    service: &TradeAssemblyService,
+    strategy_id: &str,
+) -> Result<Value, String> {
+    if service.invocation_owner().is_none() {
+        return Err("scheduler_observation_owner_required".into());
+    }
+    service
+        .require_object("strategy", strategy_id)
+        .map_err(|_| "object_not_available".to_string())?;
+    let runs = sorted_execution_runs(service, Some(strategy_id));
+    let run = default_workspace_run(&runs).ok_or("scheduler_activation_unavailable")?;
+    let activation_id = run["activationId"]
+        .as_str()
+        .ok_or("scheduler_activation_unavailable")?;
+    service
+        .require_object("execution_activation", activation_id)
+        .map_err(|_| "object_not_available".to_string())?;
+    let scheduler = scheduler_state_for_activation(service, activation_id);
+    let selected = scheduler["activationId"].as_str() == Some(activation_id)
+        || scheduler["activation_id"].as_str() == Some(activation_id);
+    let status = if external_agent(run) {
+        "not_applicable"
+    } else if matches!(
+        run["state"].as_str(),
+        Some("stopped" | "failed" | "emergency_stopped")
+    ) || (selected && scheduler["running"] == false)
+    {
+        "stopped"
+    } else {
+        let latest = get(service, WORKER_LATEST_NS, activation_id);
+        if selected {
+            if let Some(capture) =
+                get(service, SCHEDULER_HANDOFF_NS, activation_id).filter(|capture| {
+                    capture["strategyId"] == strategy_id
+                        && capture["activationId"] == activation_id
+                        && capture["checkpointId"] == run["checkpointId"]
+                        && (!capture["worker"].is_object()
+                            || latest.as_ref().is_some_and(|latest| {
+                                latest["observationId"] == capture["worker"]["observationId"]
+                            }))
+                })
+            {
+                return Ok(capture);
+            }
+        }
+        "unavailable"
+    };
+    Ok(json!({
+        "schemaVersion": SCHEDULER_HANDOFF_SCHEMA,
+        "strategyId": strategy_id,
+        "activationId": activation_id,
+        "capturedAtMs": service.runtime().clock.now_ms(),
+        "workerStatus": status,
+        "worker": null,
+        "nextDueAtMs": null,
+        "checkpointId": if status == "not_applicable" { Value::Null } else { run["checkpointId"].clone() },
+    }))
+}
+
+fn worker_for_activation(
+    service: &TradeAssemblyService,
+    activation_id: &str,
+    run: &Value,
+) -> Value {
+    if orchestrator_kind(run) == "external_agent" {
+        return json!({"status":"not_applicable","reason":"external_agent_owns_evaluation"});
+    }
+    if matches!(
+        run["state"].as_str(),
+        Some("stopped" | "failed" | "emergency_stopped")
+    ) {
+        return json!({"status":"stopped","reason":"execution_stopped"});
+    }
+    if !matches!(orchestrator_kind(run), "deterministic" | "typed_pipeline")
+        || !matches!(run["state"].as_str(), Some("active" | "paused"))
+    {
+        return json!({"status":"unavailable","reason":"execution_state_unavailable"});
+    }
+    let observation = (|| {
+        let Some(pointer) = service
+            .runtime()
+            .storage
+            .get_json(WORKER_LATEST_NS, activation_id)?
+        else {
+            return Ok(None);
+        };
+        let key = pointer["observationId"]
+            .as_str()
+            .ok_or("worker observation pointer invalid")?;
+        service
+            .runtime()
+            .storage
+            .get_json(WORKER_OBSERVATIONS_NS, key)?
+            .map(|value| {
+                let record: crate::worker_observation::WorkerObservation =
+                    serde_json::from_value(value).map_err(|error| error.to_string())?;
+                if record.observation_id != key {
+                    return Err("worker observation identity mismatch".to_string());
+                }
+                Ok(record)
+            })
+            .transpose()
+    })();
+    let resource = run["cycle"]
+        .as_u64()
+        .and_then(|cycle| cycle.checked_add(1))
+        .map(|cycle| execution_lease_resource(activation_id, cycle));
+    let lease = resource
+        .as_deref()
+        .ok_or_else(|| "execution cycle unavailable".to_string())
+        .and_then(|resource| service.runtime().leases.current(resource));
+    crate::worker_observation::project_worker(
+        activation_id,
+        super::broker_onboarding::process_boot_id(),
+        service.runtime().clock.now_ms(),
+        resource.as_deref().unwrap_or(""),
+        observation,
+        lease,
+    )
+}
+
+struct WorkerRegistration(String);
+impl Drop for WorkerRegistration {
+    fn drop(&mut self) {
+        scheduler_worker_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
     }
 }
 
@@ -4396,6 +5582,12 @@ fn schedule_execution_tick(
     cycle: u64,
     due_at_ms: i64,
 ) -> Result<(), String> {
+    if get(service, RUNS_NS, &run_id_for_activation(activation_id))
+        .as_ref()
+        .is_some_and(external_agent)
+    {
+        return Err("external_agent_scheduler_not_applicable".to_string());
+    }
     let schedule_key = execution_schedule_key(activation_id, cycle);
     service.runtime().scheduler.schedule(ScheduledWork {
         schedule_key: schedule_key.clone(),
@@ -4411,12 +5603,50 @@ fn schedule_execution_tick(
     })
 }
 
+fn next_execution_due(previous_due_at_ms: i64, interval_seconds: u64) -> i64 {
+    let interval_ms = i64::try_from(interval_seconds)
+        .unwrap_or(i64::MAX / 1_000)
+        .saturating_mul(1_000);
+    previous_due_at_ms.saturating_add(interval_ms)
+}
+
+fn pending_checkpoint_delivery(
+    service: &TradeAssemblyService,
+    activation_id: &str,
+    completed_cycle: u64,
+) -> Result<Option<(String, i64)>, String> {
+    if completed_cycle == 0 {
+        return Ok(None);
+    }
+    let key = execution_schedule_key(activation_id, completed_cycle);
+    let due = service
+        .runtime()
+        .scheduler
+        .observe(&key)?
+        .and_then(|schedule| schedule.next_due_at_ms());
+    Ok(due.map(|due| (key, due)))
+}
+
+fn scheduler_worker_due_at(
+    service: &TradeAssemblyService,
+    activation_id: &str,
+    schedule: &Value,
+) -> Option<i64> {
+    get(service, RUNS_NS, &run_id_for_activation(activation_id))
+        .and_then(|run| {
+            pending_checkpoint_delivery(service, activation_id, run["cycle"].as_u64()?).ok()?
+        })
+        .map(|(_, due)| due)
+        .or_else(|| schedule["nextEvaluationAt"].as_i64())
+}
+
 fn claim_execution_ticks(
     service: &TradeAssemblyService,
     target_activation: Option<&str>,
     worker_id: &str,
     now_ms: i64,
     lease_ms: i64,
+    interval_seconds: u64,
 ) -> Result<Vec<ScheduledWork>, String> {
     if let Some(activation_id) = target_activation {
         let Some(run) = get(service, RUNS_NS, &run_id_for_activation(activation_id)) else {
@@ -4426,17 +5656,34 @@ fn claim_execution_ticks(
             return Ok(Vec::new());
         }
         let completed_cycle = run["cycle"].as_u64().unwrap_or(0);
+        let scheduler = &service.runtime().scheduler;
+        if let Some((previous_key, _)) =
+            pending_checkpoint_delivery(service, activation_id, completed_cycle)?
+        {
+            if completed_checkpoint(service, activation_id, completed_cycle).is_none() {
+                return Err("previous_execution_checkpoint_unavailable".into());
+            }
+            // Recover its completion and acknowledgement before claiming a
+            // newer occurrence. The checkpoint prevents another evaluation.
+            return scheduler
+                .claim_key(&previous_key, worker_id, now_ms, lease_ms)
+                .map(|work| work.into_iter().collect());
+        }
         let cycle = completed_cycle + 1;
-        schedule_execution_tick(service, activation_id, cycle, now_ms)?;
-        return service
-            .runtime()
-            .scheduler
-            .claim_key(
-                &execution_schedule_key(activation_id, cycle),
-                worker_id,
-                now_ms,
-                lease_ms,
-            )
+        let key = execution_schedule_key(activation_id, cycle);
+        if scheduler.observe(&key)?.is_none() {
+            let due_at_ms = if completed_cycle == 0 {
+                now_ms
+            } else {
+                let previous = scheduler
+                    .observe(&execution_schedule_key(activation_id, completed_cycle))?
+                    .ok_or("previous_execution_occurrence_unavailable")?;
+                next_execution_due(previous.due_at_ms, interval_seconds)
+            };
+            schedule_execution_tick(service, activation_id, cycle, due_at_ms)?;
+        }
+        return scheduler
+            .claim_key(&key, worker_id, now_ms, lease_ms)
             .map(|work| work.into_iter().collect());
     }
     service
@@ -4462,6 +5709,11 @@ fn process_execution_tick(
         .and_then(Value::as_str)
         .ok_or_else(|| "execution tick activation is missing".to_string())?
         .to_string();
+    let interval_seconds = scheduler_state_for_activation(service, &activation_id)
+        ["intervalSeconds"]
+        .as_u64()
+        .unwrap_or(interval_seconds)
+        .max(1);
     let cycle = work
         .payload
         .get("cycle")
@@ -4587,17 +5839,30 @@ fn process_execution_tick(
     );
     let mut lease_json = lease_json(&lease);
     lease_json["attemptId"] = json!(attempt_id);
-    let mut tick = run_tick(service, &mut run, cycle, &lease_json);
+    let mut tick = run_tick(service, &mut run, cycle, &lease_json, &lease);
+    if !evaluation_lease_current(service, &lease) {
+        return Err("execution_lease_lost".into());
+    }
     if tick["status"].as_str() == Some("failed") {
         let failure_reason = tick["reason"].as_str().unwrap_or("tick_processing_failed");
+        let mut detail = json!({"sourceStatus": "failed", "sourceReason": failure_reason});
+        let evaluation_failure =
+            (failure_reason == "evaluation_failed").then(|| tick["evaluationFailure"].clone());
+        if let Some(failure) = &evaluation_failure {
+            detail["evaluationFailure"] = failure.clone();
+            attempt["evaluationFailure"] = failure.clone();
+        }
         tick = complete_effect_free_cycle(
             service,
             &mut run,
             cycle,
             &lease_json,
             failure_reason,
-            json!({"sourceStatus": "failed", "sourceReason": failure_reason}),
+            detail,
         );
+        if let Some(failure) = evaluation_failure {
+            tick["evaluationFailure"] = failure;
+        }
     }
     finalize_scheduled_tick(service, &work, worker_id, interval_seconds)?;
     attempt["state"] = if tick["status"].as_str() == Some("blocked") {
@@ -4670,26 +5935,24 @@ fn finalize_scheduled_tick(
     )?;
 
     let next_cycle = cycle + 1;
-    let interval_ms = i64::try_from(interval_seconds)
-        .unwrap_or(i64::MAX / 1_000)
-        .saturating_mul(1_000);
     schedule_execution_tick(
         service,
         activation_id,
         next_cycle,
-        work.due_at_ms.saturating_add(interval_ms),
+        next_execution_due(work.due_at_ms, interval_seconds),
     )?;
-    let mut state = scheduler_status(service);
+    let mut state = scheduler_state_for_activation(service, activation_id);
     if state["activationId"].as_str() == Some(activation_id)
         || state["activation_id"].as_str() == Some(activation_id)
     {
+        let previous_state = state.clone();
         state["nextCycle"] = json!(next_cycle);
         state["nextScheduleKey"] = json!(execution_schedule_key(activation_id, next_cycle));
         state["lastCompletedCycle"] = json!(cycle);
-        persist(
+        update_activation_scheduler(
             service,
-            STATE_NS,
-            "current",
+            activation_id,
+            previous_state,
             state,
             "scheduler.schedule_advanced",
         );
@@ -4885,7 +6148,7 @@ fn append_event_with_context(
     panic!("execution event append contention exceeded retry budget")
 }
 
-fn checkpoint(
+pub(super) fn checkpoint(
     activation_id: &str,
     correlation_id: &str,
     cycle: u64,
@@ -4925,7 +6188,7 @@ fn controls_default(activation_id: &str) -> Value {
         "stop": "available",
         "cancelOrders": "available",
         "liquidate": "available",
-        "manualOverride": "available",
+        "manualOverride": "unavailable",
         "emergencyStop": "available",
         "lastControl": null,
     })
@@ -4938,7 +6201,6 @@ fn action_key(action: &str) -> &'static str {
         "stop" => "stop",
         "cancel_orders" => "cancelOrders",
         "liquidate" => "liquidate",
-        "manual_override" => "manualOverride",
         "emergency_stop" => "emergencyStop",
         _ => "pauseEntries",
     }
@@ -5212,11 +6474,9 @@ fn reconcile_ambiguous_actions(
             .map(|_| action["orderRequest"].clone())
             .ok_or_else(|| "reconciliation_order_request_missing".to_string())?;
         validate_reconciliation_order_request(run, &activation_id, &order_request)?;
-        let mut outcome = orders::run_once(service, order_request.clone());
-        if outcome["status"].as_str() != Some("completed") {
-            let recovery_request = recovery_order_request(service, &order_request)?;
-            outcome = orders::run_once(service, recovery_request);
-        }
+        // The original key binds the durable dispatch claim and provider receipt.
+        // A conflicting binding or a missing receipt must keep effects paused.
+        let outcome = orders::run_once(service, order_request.clone());
         if outcome["status"].as_str() != Some("completed") {
             return Err("reconciliation_provider_outcome_unresolved".to_string());
         }
@@ -5289,56 +6549,6 @@ fn reconcile_ambiguous_actions(
         json!({"resolvedActions": resolved}),
     );
     Ok(())
-}
-
-fn recovery_order_request(
-    service: &TradeAssemblyService,
-    order_request: &Value,
-) -> Result<Value, String> {
-    let mut recovered = order_request.clone();
-    let plugin_request = recovered
-        .get_mut("pluginOperationRequest")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| "reconciliation_order_request_missing".to_string())?;
-    let instance_ref = plugin_request
-        .get("pluginInstanceRef")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "reconciliation_plugin_binding_missing".to_string())?;
-    let plugin_ref = plugin_request
-        .get("pluginRef")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "reconciliation_plugin_binding_missing".to_string())?;
-    let operation_id = plugin_request
-        .get("operationId")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "reconciliation_plugin_binding_missing".to_string())?;
-    let capability = plugin_request
-        .get("capability")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "reconciliation_plugin_binding_missing".to_string())?;
-    let current = super::providers::plugin_catalog(service)
-        .into_iter()
-        .find(|plugin| {
-            plugin.instance_ref == instance_ref
-                && plugin.plugin_ref == plugin_ref
-                && plugin.operations.iter().any(|operation| {
-                    operation.id == operation_id && operation.capability == capability
-                })
-        })
-        .ok_or_else(|| "reconciliation_plugin_binding_unavailable".to_string())?;
-    let recovery_key = format!(
-        "{}:reconcile:{}",
-        order_request["idempotencyKey"]
-            .as_str()
-            .ok_or_else(|| "reconciliation_idempotency_key_missing".to_string())?,
-        short_hash(&current.manifest_fingerprint)
-    );
-    plugin_request.insert(
-        "manifestFingerprint".to_string(),
-        json!(current.manifest_fingerprint),
-    );
-    recovered["idempotencyKey"] = json!(recovery_key);
-    Ok(recovered)
 }
 
 fn pause_for_runtime_uncertainty(
@@ -5754,10 +6964,40 @@ fn chart_from_evidence(
 }
 
 fn scheduler_for_activation(service: &TradeAssemblyService, activation_id: &str) -> Value {
-    let scheduler = scheduler_status(service);
+    let mut scheduler = scheduler_state_for_activation(service, activation_id);
     let selected = scheduler["activationId"].as_str() == Some(activation_id)
         || scheduler["activation_id"].as_str() == Some(activation_id);
     if selected {
+        scheduler["nextEvaluationAt"] = Value::Null;
+        scheduler["timingStatus"] = json!("unavailable");
+        scheduler["workerObservation"] = json!({"status":"unavailable"});
+        if let Some(run) = get(service, RUNS_NS, &run_id_for_activation(activation_id)) {
+            scheduler["workerObservation"] = worker_for_activation(service, activation_id, &run);
+            use crate::schedule_observation::{execution_timing, ExecutionTiming};
+            let timing = execution_timing(
+                run["state"].as_str().unwrap_or(""),
+                orchestrator_kind(&run),
+                scheduler["running"].as_bool() == Some(true),
+                || {
+                    let cycle = run["cycle"]
+                        .as_u64()
+                        .and_then(|cycle| cycle.checked_add(1))
+                        .ok_or_else(|| "execution cycle unavailable".to_string())?;
+                    service
+                        .runtime()
+                        .scheduler
+                        .observe(&execution_schedule_key(activation_id, cycle))
+                },
+            );
+            match timing {
+                ExecutionTiming::Scheduled(due_at_ms) => {
+                    scheduler["nextEvaluationAt"] = json!(due_at_ms);
+                    scheduler["timingStatus"] = json!("scheduled");
+                }
+                ExecutionTiming::NotScheduled => scheduler["timingStatus"] = json!("not_scheduled"),
+                ExecutionTiming::Unavailable => {}
+            }
+        }
         scheduler
     } else {
         json!({
@@ -5899,8 +7139,7 @@ fn execution_analytics_from_evidence(
     })
 }
 
-fn ledger_totals(service: &TradeAssemblyService) -> Value {
-    let positions = positions::list(service);
+fn ledger_totals(positions: &[Value]) -> Value {
     let open_positions = positions
         .iter()
         .filter(|position| position["status"] == "open")
@@ -5944,7 +7183,12 @@ fn approval_panel(run: &Value) -> Value {
 }
 
 fn activation_matrix(service: &TradeAssemblyService) -> Vec<Value> {
-    list_namespace(service, CONFIGS_NS)
+    service
+        .filter_visible_values(
+            "execution_config",
+            list_namespace(service, CONFIGS_NS),
+            &["id", "configId", "config_id"],
+        )
         .into_iter()
         .map(|config| {
             let activation_id = latest_activation_id(service).unwrap_or_else(|| "none".to_string());
@@ -5966,8 +7210,8 @@ fn latest_activation_id(service: &TradeAssemblyService) -> Option<String> {
         .and_then(|run| run["activationId"].as_str().map(str::to_string))
 }
 
-fn failure_states(service: &TradeAssemblyService) -> Value {
-    let mismatch = risk::status(service)["activeCount"].as_u64().unwrap_or(0) > 10;
+fn failure_states(open_risk: &Value) -> Value {
+    let mismatch = open_risk["activeCount"].as_u64().unwrap_or(0) > 10;
     json!({
         "reconciliation": {
             "status": if mismatch { "paused" } else { "clear" },
@@ -6092,13 +7336,6 @@ fn object_scope_unavailable() -> Value {
     ServiceResponse::object_unavailable().body
 }
 
-fn count_events(service: &TradeAssemblyService, event_type: &str) -> usize {
-    list_namespace(service, EVENTS_NS)
-        .into_iter()
-        .filter(|event| event["eventType"].as_str() == Some(event_type))
-        .count()
-}
-
 fn get(service: &TradeAssemblyService, namespace: &str, key: &str) -> Option<Value> {
     service
         .runtime()
@@ -6144,11 +7381,44 @@ fn persist(
         AuthorityContext::local_cli(),
         IdempotencyKey::new(format!("{event_type}:{key}")).expect("valid idempotency key"),
     );
-    service
-        .runtime()
-        .storage
-        .put_json(namespace, key, value.clone(), &context)
-        .expect("persist execution state");
+    let storage = &service.runtime().storage;
+    if matches!(namespace, RUNS_NS | ACTIVATIONS_NS)
+        && matches!(value["state"].as_str(), Some("active" | "paused"))
+    {
+        // A worker can finish an occurrence after a concurrent Stop. Its
+        // completion must not make that same activation runnable again.
+        let writes = [StorageWrite::new(
+            namespace,
+            key,
+            value.clone(),
+            context.clone(),
+        )];
+        loop {
+            let current = storage
+                .get_json(namespace, key)
+                .expect("read execution state");
+            if current.as_ref().is_some_and(|current| {
+                matches!(
+                    current["state"].as_str(),
+                    Some("stopped" | "emergency_stopped")
+                )
+            }) {
+                return;
+            }
+            let expected = [StorageExpectation::new(namespace, key, current)];
+            if storage
+                .put_json_batch(&writes, &expected)
+                .expect("persist execution state")
+                == ComparePutOutcome::Updated
+            {
+                break;
+            }
+        }
+    } else {
+        storage
+            .put_json(namespace, key, value.clone(), &context)
+            .expect("persist execution state");
+    }
     let _ = service
         .runtime()
         .record_side_effect(event_type, value, &context);
@@ -6241,6 +7511,229 @@ fn slug(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_blocked_cycle_cannot_restore_a_stopped_activation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy-stop.sqlite");
+        let db = db.to_str().unwrap();
+        let service =
+            TradeAssemblyService::from_runtime(db, crate::adapters::local::test_runtime(db));
+        let activation = "legacy-stopped";
+        let run_id = run_id_for_activation(activation);
+        let mut stale = json!({
+            "activationId": activation,
+            "executionRunId": run_id,
+            "symbol": "SPY",
+            "state": "active",
+            "cycle": 0,
+        });
+        let stopped = json!({"state":"stopped", "stateReason":"deactivated_by_user"});
+        persist(&service, RUNS_NS, &run_id, stopped.clone(), "test.stop");
+        persist(
+            &service,
+            ACTIVATIONS_NS,
+            activation,
+            stopped.clone(),
+            "test.stop",
+        );
+
+        let outcome = complete_effect_free_cycle(
+            &service,
+            &mut stale,
+            1,
+            &json!({}),
+            "market_data_unavailable",
+            json!({}),
+        );
+        assert_eq!(outcome["effectsApplied"], false);
+        assert_eq!(get(&service, RUNS_NS, &run_id), Some(stopped.clone()));
+        assert_eq!(get(&service, ACTIVATIONS_NS, activation), Some(stopped));
+    }
+
+    #[test]
+    fn legacy_scheduler_recovery_preserves_selected_stop_and_other_run_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir
+            .path()
+            .join("legacy-scheduler.sqlite")
+            .to_string_lossy()
+            .into_owned();
+        let service =
+            TradeAssemblyService::from_runtime(&db, crate::adapters::local::test_runtime(&db));
+        persist(
+            &service,
+            STATE_NS,
+            "current",
+            json!({"activationId":"stopped", "running":false,"state":"stopped","intervalSeconds":3}),
+            "test.legacy",
+        );
+        persist(
+            &service,
+            CONFIGS_NS,
+            "config",
+            json!({"schedulerIntervalSeconds":7}),
+            "test.config",
+        );
+        let stopped = recover_activation_scheduler(&service, &json!({}), "stopped");
+        assert_eq!(stopped["running"], false);
+        let recovered =
+            recover_activation_scheduler(&service, &json!({"configId":"config"}), "other");
+        assert_eq!(recovered["running"], true);
+        assert_eq!(recovered["intervalSeconds"], 7);
+        assert_eq!(scheduler_status(&service)["activationId"], "stopped");
+        stop_scheduler_for_activation(&service, "other");
+        assert_eq!(
+            recover_activation_scheduler(&service, &json!({"configId":"config"}), "other")
+                ["running"],
+            false
+        );
+    }
+
+    #[test]
+    fn research_configuration_identity_uses_authenticated_owner_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir
+            .path()
+            .join("research-owner.sqlite")
+            .to_string_lossy()
+            .into_owned();
+        let service =
+            TradeAssemblyService::from_runtime(&db, crate::adapters::local::test_runtime(&db));
+        let owner = service.for_authenticated_invocation("issuer", "owner", None, None);
+        let foreign = service.for_authenticated_invocation("issuer", "foreign", None, None);
+        let configuration = json!({"strategyVersionId":"version", "researchSelection":{"sourceRunId":"run"}, "owner":"caller-cannot-select-owner"});
+        assert_ne!(
+            research_config_identity(&owner, &configuration),
+            research_config_identity(&foreign, &configuration)
+        );
+        assert_eq!(
+            research_config_identity(&owner, &configuration),
+            research_config_identity(&owner, &configuration)
+        );
+    }
+
+    #[test]
+    fn selected_execution_revision_never_falls_back_to_changed_draft() {
+        let versions = vec![
+            json!({"id":"reviewed", "spec":{"threshold":10}}),
+            json!({"id":"new-draft", "spec":{"threshold":99}}),
+        ];
+        let latest = &versions[1];
+        for field in [
+            "versionId",
+            "version_id",
+            "strategyVersionId",
+            "strategy_version_id",
+        ] {
+            let mut body = json!({});
+            body[field] = json!("reviewed");
+            assert_eq!(
+                select_execution_version(&body, &versions, latest).unwrap(),
+                &versions[0]
+            );
+            body[field] = json!("deleted-or-foreign");
+            assert_eq!(
+                select_execution_version(&body, &versions, latest),
+                Err("strategy_version_not_found")
+            );
+            for invalid in [Value::Null, json!(""), json!(" "), json!(42)] {
+                body[field] = invalid;
+                assert_eq!(
+                    select_execution_version(&body, &versions, latest),
+                    Err("strategy_version_invalid")
+                );
+            }
+        }
+        assert_eq!(
+            select_execution_version(
+                &json!({"versionId":"reviewed", "strategyVersionId":"new-draft"}),
+                &versions,
+                latest
+            ),
+            Err("strategy_version_alias_conflict")
+        );
+        assert_eq!(
+            select_execution_version(&json!({}), &versions, latest).unwrap(),
+            latest
+        );
+    }
+
+    #[test]
+    fn missing_selected_revision_cannot_persist_an_execution_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir
+            .path()
+            .join("selected-revision.sqlite")
+            .to_string_lossy()
+            .into_owned();
+        let service =
+            TradeAssemblyService::from_runtime(&db, crate::adapters::local::test_runtime(&db));
+        let service = service.for_authenticated_invocation("fixture", "revision-owner", None, None);
+        service
+            .bind_owned_object("strategy", "revision-strategy")
+            .unwrap();
+        let result = save_config(
+            &service,
+            json!({"strategyId":"revision-strategy", "versionId":"missing-revision"}),
+        );
+        assert_eq!(result["error"]["code"], "strategy_version_not_found");
+        assert!(service
+            .runtime()
+            .storage
+            .list_json(CONFIGS_NS)
+            .unwrap()
+            .is_empty());
+        assert!(authorized_activation_config(
+            &service,
+            &json!({"strategyId":"revision-strategy", "versionId":"missing-revision"})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn evaluation_failure_redacts_unowned_response_content() {
+        // This is deliberately a syntactically valid code: character filtering
+        // is insufficient to prevent a private identifier from escaping.
+        let private_canary = "sk_live_private_diagnostic_canary_48291";
+        for (code, reason, expected) in [
+            (
+                "plugin_evidence_invalid",
+                "observation_receipt_mismatch",
+                json!({"code": "plugin_evidence_invalid", "reason": "observation_receipt_mismatch"}),
+            ),
+            (
+                "plugin_evidence_invalid",
+                private_canary,
+                json!({"code": "plugin_evidence_invalid", "reason": "evaluation_reason_unclassified"}),
+            ),
+            (
+                private_canary,
+                "observation_receipt_mismatch",
+                json!({"code": "evaluation_error_unclassified", "reason": "evaluation_error_unclassified"}),
+            ),
+        ] {
+            let response = ServiceResponse {
+                status: 422,
+                body: json!({
+                    "detail": private_canary,
+                    "error": {
+                        "code": code,
+                        "message": private_canary,
+                        "details": {
+                            "reason": reason,
+                            "activationId": private_canary,
+                            "payload": {"credential": private_canary},
+                        },
+                    },
+                }),
+            };
+            let actual = serde_json::to_value(EvaluationFailure::from_response(&response))
+                .expect("serialize owned evaluation classification");
+            assert_eq!(actual, expected);
+            assert!(!actual.to_string().contains(private_canary));
+        }
+    }
 
     #[test]
     fn execution_attempt_identity_preserves_retries_when_logical_fencing_restarts() {
@@ -6418,11 +7911,59 @@ mod tests {
     }
 
     #[test]
+    fn available_broker_boundary_does_not_grant_live_approval_or_evidence_policy() {
+        let checks = live_activation_checks(&json!({}), true, true, true, true, false, false);
+        for id in [
+            "downstream_pep_coverage_c5",
+            "downstream_live_order_adapter",
+        ] {
+            assert!(checks
+                .iter()
+                .any(|check| check["id"] == id && check["status"] == "pass"));
+        }
+        for id in ["confirm_before_send", "hosted_evidence_policy"] {
+            assert!(checks
+                .iter()
+                .any(|check| check["id"] == id && check["status"] == "blocked"));
+        }
+    }
+
+    #[test]
+    fn local_preflight_does_not_require_cloud_services_but_other_profiles_do() {
+        let local = live_preflight_report(&json!({}), &json!({}), &[], &[], true);
+        assert_eq!(local["cloudProfile"]["status"], "not_applicable");
+        assert!(local["cloudProfile"]["blockedReasons"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        let other = live_preflight_report(&json!({}), &json!({}), &[], &[], false);
+        assert!(!other["cloudProfile"]["blockedReasons"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn live_readiness_rejects_risk_controls_the_broker_cannot_enforce() {
+        let mut config =
+            json!({"mode":"live","riskLimits":{"max_notional":10,"max_order_quantity":2}});
+        assert!(valid_execution_risk_limits(&config));
+        for key in ["max_daily_loss", "max_concurrent_positions", "stop_loss"] {
+            config["riskLimits"][key] = json!(1);
+            assert!(!valid_execution_risk_limits(&config));
+            config["riskLimits"].as_object_mut().unwrap().remove(key);
+        }
+    }
+
+    #[test]
     fn verified_legal_receipt_clears_only_legal_live_gates() {
         let checks = live_activation_checks(
             &json!({"killSwitch": {"emergencyStop": true}}),
             true,
             true,
+            false,
+            false,
+            false,
             false,
         );
         for legal_check in ["legal_acknowledgement", "legal_document_version"] {
@@ -6489,7 +8030,7 @@ mod tests {
         }
         wrong["accountRef"] = json!("account://broker/two");
         assert!(!live_account_observation_matches(&record, &wrong, 1000));
-        let checks = live_activation_checks(&json!({}), true, false, true);
+        let checks = live_activation_checks(&json!({}), true, false, true, false, false, false);
         assert!(checks
             .iter()
             .any(|check| check["id"] == "live_credential_posture" && check["status"] == "pass"));
@@ -6509,5 +8050,187 @@ mod tests {
             strategy_spec_version_ref(&format!("sha256:{canonical_hash}")),
             Err(crate::ports::LegalReceiptFailure::Invalid)
         );
+    }
+    #[test]
+    fn worker_observation_durable_history_and_lease_recovery_are_read_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let service =
+            TradeAssemblyService::test_local(directory.path().join("worker.db").to_string_lossy());
+        let activation = "worker-observation-fixture";
+        let run = json!({"state":"paused","orchestrator":"deterministic","cycle":0});
+        record_worker_observation(
+            &service,
+            activation,
+            "current-worker",
+            "fixture-session",
+            1,
+            30,
+            "waiting",
+        )
+        .unwrap();
+        let history = service
+            .runtime()
+            .storage
+            .list_json(WORKER_OBSERVATIONS_NS)
+            .unwrap();
+        assert_eq!(history.len(), 1);
+        let now = service.runtime().clock.now_ms();
+        let resource = execution_lease_resource(activation, 1);
+        let old = service
+            .runtime()
+            .leases
+            .acquire(&resource, "old-worker", now - 100, 1)
+            .unwrap()
+            .unwrap();
+        let observed = worker_for_activation(&service, activation, &run);
+        assert_eq!(observed["status"], "observed");
+        assert_eq!(observed["evaluationLease"]["status"], "expired");
+        assert_eq!(
+            service
+                .runtime()
+                .storage
+                .list_json(WORKER_OBSERVATIONS_NS)
+                .unwrap(),
+            history
+        );
+        // Existing lease fencing owns recovery; inspecting freshness did not
+        // renew or acquire a lease and cannot rescue an expired owner.
+        assert_eq!(
+            service.runtime().leases.current(&resource).unwrap(),
+            Some(old.clone())
+        );
+        let replacement = service
+            .runtime()
+            .leases
+            .acquire(&resource, "current-worker", now, 30_000)
+            .unwrap()
+            .unwrap();
+        assert!(replacement.fencing_token > old.fencing_token);
+        assert!(service.runtime().leases.release(&old).is_err());
+        record_worker_observation(
+            &service,
+            activation,
+            "current-worker",
+            "fixture-session",
+            2,
+            30,
+            "evaluating",
+        )
+        .unwrap();
+        assert_eq!(
+            worker_for_activation(&service, activation, &run)["status"],
+            "evaluating"
+        );
+        service.runtime().leases.release(&replacement).unwrap();
+        assert_eq!(
+            worker_for_activation(&service, activation, &run)["status"],
+            "observed"
+        );
+        assert_eq!(
+            service
+                .runtime()
+                .storage
+                .list_json(WORKER_OBSERVATIONS_NS)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            service
+                .runtime()
+                .storage
+                .get_json(WORKER_OBSERVATIONS_NS, &history[0].0)
+                .unwrap(),
+            Some(history[0].1.clone())
+        );
+        drop(service);
+        let reopened =
+            TradeAssemblyService::test_local(directory.path().join("worker.db").to_string_lossy());
+        assert_eq!(
+            worker_for_activation(&reopened, activation, &run)["status"],
+            "observed"
+        );
+        assert_eq!(
+            worker_for_activation(&reopened, "foreign", &run)["status"],
+            "unavailable"
+        );
+        assert_eq!(
+            worker_for_activation(
+                &reopened,
+                activation,
+                &json!({"state":"active","orchestrator":"external_agent"})
+            )["status"],
+            "not_applicable"
+        );
+    }
+
+    #[test]
+    fn worker_observation_previous_process_is_recovering_until_current_loop_checks_in() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("restart.db");
+        let service = TradeAssemblyService::test_local(path.to_string_lossy());
+        let activation = "worker-restart-fixture";
+        let context = SideEffectContext::new(
+            AuthorityContext::local_cli(),
+            IdempotencyKey::new("old-observation").unwrap(),
+        );
+        service.runtime().storage.put_json_if_absent(WORKER_OBSERVATIONS_NS, "old-observation", json!({
+            "schemaVersion":"tradeassembly.worker_observation.v1", "observationId":"old-observation", "activationId":activation,
+            "processBootId":"previous-process", "workerId":"previous-worker", "state":"waiting", "observedAtMs":1,"expiresAtMs":i64::MAX,
+        }), &context).unwrap();
+        service
+            .runtime()
+            .storage
+            .put_json(
+                WORKER_LATEST_NS,
+                activation,
+                json!({"observationId":"old-observation"}),
+                &context,
+            )
+            .unwrap();
+        drop(service);
+        let reopened = TradeAssemblyService::test_local(path.to_string_lossy());
+        let run = json!({"state":"paused","orchestrator":"deterministic","cycle":0});
+        let previous = worker_for_activation(&reopened, activation, &run);
+        assert_eq!(previous["status"], "recovering");
+        assert!(previous.get("workerId").is_none());
+        record_worker_observation(
+            &reopened,
+            activation,
+            "new-worker",
+            "new-session",
+            1,
+            30,
+            "waiting",
+        )
+        .unwrap();
+        assert_eq!(
+            worker_for_activation(&reopened, activation, &run)["status"],
+            "observed"
+        );
+        assert_eq!(
+            reopened
+                .runtime()
+                .storage
+                .list_json(WORKER_OBSERVATIONS_NS)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn worker_registration_is_released_on_unwind() {
+        let key = format!("worker-unwind-fixture:{}", epoch_nanos());
+        scheduler_worker_registry()
+            .lock()
+            .unwrap()
+            .insert(key.clone());
+        let result = std::panic::catch_unwind(|| {
+            let _registration = WorkerRegistration(key.clone());
+            panic!("fixture worker failure");
+        });
+        assert!(result.is_err());
+        assert!(!scheduler_worker_registry().lock().unwrap().contains(&key));
     }
 }

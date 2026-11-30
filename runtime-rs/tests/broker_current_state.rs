@@ -161,7 +161,7 @@ fn loads_positive_deterministic_state_and_rejects_fenced_mutation() {
         capability_resolver: Arc::clone(&service.runtime().capability_resolver),
         clock: Arc::clone(&service.runtime().clock),
         leases: Arc::clone(&service.runtime().leases),
-        owner: owner.clone(),
+        owner: owner.clone().into(),
     };
     let state = load_current_state(&deps, &request, &context).unwrap();
     assert!(matches!(

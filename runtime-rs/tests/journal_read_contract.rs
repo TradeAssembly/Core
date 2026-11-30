@@ -8,6 +8,71 @@ fn owner(base: &TradeAssemblyService, issuer: &str) -> TradeAssemblyService {
 }
 
 #[test]
+fn large_execution_graphs_keep_run_evidence_and_the_original_archive_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.db").to_string_lossy().into_owned();
+    let base = TradeAssemblyService::test_local(&db);
+    let alice = owner(&base, "https://alice.example");
+    let graph = "x".repeat(48 * 1024);
+    let run = json!({
+        "schemaVersion": "tradeassembly.execution_run.v1",
+        "kind": "ExecutionRun",
+        "state": "stopped",
+        "stateReason": "operator_stopped",
+        "strategyVersionId": "version-1",
+        "capabilityGraphFingerprint": "graph-digest",
+        "readiness": {"ready": true, "capabilityResolution": graph, "capabilityGraphRevision": graph},
+        "immutableInput": {"researchSelection": {"resultId": "result-1"}, "capabilityGraphSnapshot": graph},
+    });
+    alice
+        .record_side_effect(
+            "execution.run.updated",
+            run.clone(),
+            Some(AuthorityContext::local_cli()),
+            Some(IdempotencyKey::new("large-execution-run").unwrap()),
+        )
+        .unwrap();
+    let mut cursor = alice.handle_http("GET", "/journal/cursor", json!({})).body;
+    assert_eq!(
+        cursor.as_object_mut().unwrap().remove("completeness"),
+        Some(json!("available"))
+    );
+    let page = alice.handle_http(
+        "GET",
+        "/journal/export-page",
+        json!({"afterSequence": 0, "limit": 100, "maxBytes": 65536}),
+    );
+    assert_eq!(page.status, 200);
+    assert_eq!(page.body["horizon"], cursor);
+    assert_eq!(page.body["next"], cursor);
+    assert_eq!(page.body["complete"], true);
+    assert_eq!(page.body["events"].as_array().unwrap().len(), 1);
+    let compact = &page.body["events"][0]["payload"];
+    assert_eq!(compact["strategyVersionId"], "version-1");
+    assert_eq!(compact["stateReason"], "operator_stopped");
+    assert_eq!(compact["capabilityGraphFingerprint"], "graph-digest");
+    assert_eq!(compact["readiness"], json!({"ready": true}));
+    assert_eq!(
+        compact["immutableInput"],
+        json!({"researchSelection": {"resultId": "result-1"}})
+    );
+    assert_eq!(
+        compact["archiveProjection"]["schema"],
+        "tradeassembly.execution-journal-projection.v1"
+    );
+    assert_eq!(
+        alice.runtime().journal.try_events().unwrap()[0].payload,
+        run
+    );
+    let repeat = alice.handle_http(
+        "GET",
+        "/journal/export-page",
+        json!({"afterSequence": 0, "limit": 1, "maxBytes": 32768, "horizon": cursor}),
+    );
+    assert_eq!(repeat.body["eventsSha256"], page.body["eventsSha256"]);
+}
+
+#[test]
 fn non_strategy_events_bind_full_owner_and_export_recomputable_digest() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("runtime.db").to_string_lossy().into_owned();
@@ -56,7 +121,27 @@ fn non_strategy_events_bind_full_owner_and_export_recomputable_digest() {
             Sha256::digest(serde_json_canonicalizer::to_vec(&export.body["events"]).unwrap())
         );
         assert_eq!(export.body["eventsSha256"], digest);
+        let owner = service.runtime().journal_owner.clone().unwrap();
+        assert_eq!(
+            export.body["ownerSha256"],
+            format!(
+                "{:x}",
+                Sha256::digest(
+                    serde_json_canonicalizer::to_vec(&("journal-owner-v1", owner)).unwrap()
+                )
+            )
+        );
     }
+    let alice_export = alice.handle_http("GET", "/journal/export", json!({}));
+    let bob_export = bob.handle_http("GET", "/journal/export", json!({}));
+    assert_ne!(
+        alice_export.body["ownerSha256"],
+        bob_export.body["ownerSha256"]
+    );
+    assert_eq!(
+        base.handle_http("GET", "/journal/export", json!({})).status,
+        401
+    );
     drop(alice);
     drop(bob);
     drop(base);
@@ -218,4 +303,120 @@ fn corrupted_durable_journal_is_not_an_empty_success() {
             .to_string()
             .contains("journal_read_unavailable"));
     }
+}
+
+#[test]
+fn operational_workspace_does_not_scale_with_journal_payload_and_export_retains_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.db").to_string_lossy().into_owned();
+    let base = TradeAssemblyService::test_local(&db);
+    let alice = owner(&base, "https://alice.example");
+    let before = alice.handle_http("GET", "/workspace/operational", json!({}));
+    assert_eq!(before.status, 200);
+    alice
+        .record_side_effect(
+            "journal.large.observation",
+            json!({"observation": "x".repeat(1_000_000)}),
+            Some(AuthorityContext::local_cli()),
+            Some(IdempotencyKey::new("large-operational-regression").unwrap()),
+        )
+        .unwrap();
+    let after = alice.handle_http("GET", "/workspace/operational", json!({}));
+    assert_eq!(after.status, 200);
+    assert_eq!(
+        after.body["journalProjection"]["completeness"],
+        "not_loaded"
+    );
+    assert_eq!(after.body["journalEvents"], json!([]));
+    assert_eq!(after.body["execution"]["journal"]["rows"], json!([]));
+    assert!(after.body.to_string().len() < before.body.to_string().len() + 4096);
+    let export = alice.handle_http("GET", "/journal/export", json!({}));
+    assert_eq!(export.status, 200);
+    assert!(export.body["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["event_type"] == "journal.large.observation"
+            && event["payload"]["observation"].as_str().unwrap().len() == 1_000_000));
+    let bob = owner(&base, "https://bob.example");
+    let other = bob.handle_http("GET", "/journal/export", json!({}));
+    assert!(!other.body.to_string().contains("journal.large.observation"));
+}
+
+#[test]
+fn bounded_journal_pages_project_authenticated_rows_and_hold_horizon() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.db").to_string_lossy().into_owned();
+    let base = TradeAssemblyService::test_local(&db);
+    let alice = owner(&base, "https://alice.example");
+    let bob = owner(&base, "https://bob.example");
+    for index in 0..94 {
+        alice
+            .record_side_effect(
+                "journal.observation",
+                json!({"index": index}),
+                Some(AuthorityContext::local_cli()),
+                Some(IdempotencyKey::new(format!("page-a-{index}")).unwrap()),
+            )
+            .unwrap();
+    }
+    bob.record_side_effect(
+        "journal.observation",
+        json!({"index": "foreign"}),
+        Some(AuthorityContext::local_cli()),
+        Some(IdempotencyKey::new("page-b").unwrap()),
+    )
+    .unwrap();
+    let mut after = 0;
+    let mut horizon = None;
+    let mut seen = Vec::new();
+    loop {
+        let mut request = json!({"afterSequence": after, "limit": 20, "maxBytes": 65536});
+        if let Some(cursor) = &horizon {
+            request["horizon"] = serde_json::to_value(cursor).unwrap();
+        }
+        let page = alice.handle_http("GET", "/journal/export-page", request);
+        assert_eq!(page.status, 200, "{}", page.body);
+        assert!(page.body["ownerSha256"].as_str().is_some());
+        let canonical = serde_json_canonicalizer::to_vec(&page.body["events"]).unwrap();
+        assert_eq!(
+            page.body["eventsSha256"],
+            format!("{:x}", Sha256::digest(canonical))
+        );
+        let framed = tradeassembly_runtime::cli::output::success(page.body.clone(), "journal");
+        assert!(framed.to_string().len() < 65536);
+        assert!(page.body.to_string().len() <= 65536);
+        if horizon.is_none() {
+            horizon = Some(page.body["horizon"].clone());
+        }
+        seen.extend(
+            page.body["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|event| event["payload"]["index"].as_i64().unwrap()),
+        );
+        if page.body["complete"].as_bool().unwrap() {
+            break;
+        }
+        after = page.body["next"]["sequence"].as_i64().unwrap();
+    }
+    assert_eq!(seen.len(), 94);
+    assert!(seen.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(!seen.contains(&-1));
+    alice
+        .record_side_effect(
+            "journal.observation",
+            json!({"index": 94}),
+            Some(AuthorityContext::local_cli()),
+            Some(IdempotencyKey::new("page-a-94").unwrap()),
+        )
+        .unwrap();
+    let resumed = alice.handle_http(
+        "GET",
+        "/journal/export-page",
+        json!({"afterSequence": 0, "limit": 100, "maxBytes": 65536, "horizon": horizon.unwrap()}),
+    );
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+    assert!(!resumed.body.to_string().contains("\"index\":94"));
 }

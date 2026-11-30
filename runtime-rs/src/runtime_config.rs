@@ -45,6 +45,9 @@ impl RuntimeProfile {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RuntimeConfigLayer {
+    pub execution_capacity: Option<crate::adapters::local::execution_capacity::HostCapacityConfig>,
+    pub research_capacity:
+        Option<crate::adapters::local::research_capacity::HostResearchCapacityConfig>,
     pub profile: Option<String>,
     pub database_path: Option<String>,
     pub artifact_root: Option<String>,
@@ -74,6 +77,8 @@ pub struct RuntimeConfigLayer {
     pub object_store_endpoint: Option<String>,
     pub object_store_credential_ref: Option<String>,
     pub plugin_sandbox_command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin_sandbox_windows_proxy_port_range: Option<[u16; 2]>,
     pub plugin_sandbox_allow_local_egress: Option<bool>,
     pub telemetry_enabled: Option<bool>,
 }
@@ -125,6 +130,18 @@ impl RuntimeConfigLayer {
                     })
                 })
                 .transpose()?,
+            research_capacity: value("TRADEASSEMBLY_RESEARCH_CAPACITY_POLICY")
+                .map(|raw| {
+                    serde_json::from_str(&raw)
+                        .map_err(|_| "research_capacity_config_invalid".to_string())
+                })
+                .transpose()?,
+            execution_capacity: value("TRADEASSEMBLY_EXECUTION_CAPACITY_POLICY")
+                .map(|raw| {
+                    serde_json::from_str(&raw)
+                        .map_err(|_| "execution_capacity_config_invalid".to_string())
+                })
+                .transpose()?,
             studio_core_token_ref: value("TRADEASSEMBLY_STUDIO_CORE_TOKEN_REF"),
             studio_base_url: value("TRADEASSEMBLY_STUDIO_BASE_URL"),
             legal_receipt_root: value("TRADEASSEMBLY_LEGAL_RECEIPT_ROOT"),
@@ -138,6 +155,7 @@ impl RuntimeConfigLayer {
             object_store_endpoint: value("TRADEASSEMBLY_OBJECT_STORE_ENDPOINT"),
             object_store_credential_ref: value("TRADEASSEMBLY_OBJECT_STORE_CREDENTIAL_REF"),
             plugin_sandbox_command: value("TRADEASSEMBLY_PLUGIN_SANDBOX_COMMAND"),
+            plugin_sandbox_windows_proxy_port_range: None,
             plugin_sandbox_allow_local_egress: boolean(
                 "TRADEASSEMBLY_PLUGIN_SANDBOX_ALLOW_LOCAL_EGRESS",
             )?,
@@ -169,6 +187,8 @@ impl RuntimeConfigLayer {
         replace!(oidc_session_store);
         replace!(oidc_session_key_path);
         replace!(oidc_callback_timeout_seconds);
+        replace!(execution_capacity);
+        replace!(research_capacity);
         replace!(studio_core_token_ref);
         replace!(studio_base_url);
         replace!(legal_receipt_root);
@@ -182,6 +202,7 @@ impl RuntimeConfigLayer {
         replace!(object_store_endpoint);
         replace!(object_store_credential_ref);
         replace!(plugin_sandbox_command);
+        replace!(plugin_sandbox_windows_proxy_port_range);
         replace!(plugin_sandbox_allow_local_egress);
         replace!(telemetry_enabled);
     }
@@ -189,6 +210,9 @@ impl RuntimeConfigLayer {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeConfig {
+    pub execution_capacity: Option<crate::adapters::local::execution_capacity::HostCapacityConfig>,
+    pub research_capacity:
+        Option<crate::adapters::local::research_capacity::HostResearchCapacityConfig>,
     pub profile: RuntimeProfile,
     pub preset: Option<String>,
     pub database_path: Option<String>,
@@ -219,6 +243,7 @@ pub struct RuntimeConfig {
     pub object_store_endpoint: Option<String>,
     pub object_store_credential_ref: Option<String>,
     pub plugin_sandbox_command: String,
+    pub plugin_sandbox_windows_proxy_port_range: Option<[u16; 2]>,
     pub plugin_sandbox_allow_local_egress: bool,
     pub telemetry_enabled: bool,
 }
@@ -254,9 +279,11 @@ impl RuntimeConfig {
                 "offline_access".to_string(),
             ],
             oidc_session_path: ".tradeassembly/auth/cli-session.bin".to_string(),
-            oidc_session_store: "keyring".to_string(),
+            oidc_session_store: "file".to_string(),
             oidc_session_key_path: ".tradeassembly/auth/cli-session.key".to_string(),
             oidc_callback_timeout_seconds: 600,
+            execution_capacity: None,
+            research_capacity: None,
             studio_core_token_ref: None,
             studio_base_url: None,
             legal_receipt_root: ".tradeassembly/legal/receipts".to_string(),
@@ -271,6 +298,7 @@ impl RuntimeConfig {
             object_store_endpoint: None,
             object_store_credential_ref: None,
             plugin_sandbox_command: "srt".to_string(),
+            plugin_sandbox_windows_proxy_port_range: None,
             plugin_sandbox_allow_local_egress: false,
             telemetry_enabled: false,
         }
@@ -328,9 +356,11 @@ impl RuntimeConfig {
                     "offline_access".to_string(),
                 ],
                 oidc_session_path: ".tradeassembly/auth/cli-session.bin".to_string(),
-                oidc_session_store: "keyring".to_string(),
+                oidc_session_store: "file".to_string(),
                 oidc_session_key_path: ".tradeassembly/auth/cli-session.key".to_string(),
                 oidc_callback_timeout_seconds: 600,
+                execution_capacity: None,
+                research_capacity: None,
                 studio_core_token_ref: None,
                 studio_base_url: None,
                 legal_receipt_root: ".tradeassembly/legal/receipts".to_string(),
@@ -345,6 +375,7 @@ impl RuntimeConfig {
                 object_store_endpoint: None,
                 object_store_credential_ref: None,
                 plugin_sandbox_command: "srt".to_string(),
+                plugin_sandbox_windows_proxy_port_range: None,
                 plugin_sandbox_allow_local_egress: false,
                 telemetry_enabled: false,
             },
@@ -391,6 +422,8 @@ impl RuntimeConfig {
             oidc_callback_timeout_seconds: merged
                 .oidc_callback_timeout_seconds
                 .unwrap_or(defaults.oidc_callback_timeout_seconds),
+            execution_capacity: merged.execution_capacity,
+            research_capacity: merged.research_capacity,
             studio_core_token_ref: merged.studio_core_token_ref,
             studio_base_url: merged.studio_base_url,
             legal_receipt_root: merged
@@ -416,6 +449,9 @@ impl RuntimeConfig {
             plugin_sandbox_command: merged
                 .plugin_sandbox_command
                 .unwrap_or(defaults.plugin_sandbox_command),
+            plugin_sandbox_windows_proxy_port_range: merged
+                .plugin_sandbox_windows_proxy_port_range
+                .or(defaults.plugin_sandbox_windows_proxy_port_range),
             plugin_sandbox_allow_local_egress: merged
                 .plugin_sandbox_allow_local_egress
                 .unwrap_or(defaults.plugin_sandbox_allow_local_egress),
@@ -426,11 +462,19 @@ impl RuntimeConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if !matches!(self.oidc_session_store.as_str(), "keyring" | "bitwarden") {
+        if !matches!(
+            self.oidc_session_store.as_str(),
+            "file" | "keyring" | "bitwarden"
+        ) {
             return Err("unsupported OIDC session store".into());
         }
         if self.plugin_sandbox_command.trim().is_empty() {
             return Err("plugin sandbox command is required".to_string());
+        }
+        if let Some([lo, hi]) = self.plugin_sandbox_windows_proxy_port_range {
+            if lo == 0 || hi < lo || hi - lo > 64 {
+                return Err("invalid Windows sandbox proxy port range".to_string());
+            }
         }
         if self.plugin_sandbox_allow_local_egress && self.profile != RuntimeProfile::Local {
             return Err(
@@ -562,6 +606,12 @@ impl RuntimeConfig {
         {
             validate_secret_ref(reference)?;
         }
+        if self.execution_capacity.is_some() && self.profile != RuntimeProfile::Local {
+            return Err("execution_capacity_requires_local_host".into());
+        }
+        if self.research_capacity.is_some() && self.profile != RuntimeProfile::Local {
+            return Err("research_capacity_requires_local_host".into());
+        }
         match self.profile {
             RuntimeProfile::Local => {
                 require(&self.database_path, "local database path")?;
@@ -620,6 +670,8 @@ impl RuntimeConfig {
             "oidcSessionStore": self.oidc_session_store,
             "oidcCliCallbackTimeoutSeconds": self.oidc_callback_timeout_seconds,
             "studioCoreTokenRefConfigured": self.studio_core_token_ref.is_some(),
+            "executionCapacityConfigured": self.execution_capacity.is_some(),
+            "researchCapacityConfigured": self.research_capacity.is_some(),
             "legalReceiptRoot": self.legal_receipt_root,
             "legalTrustedKeysPath": self.legal_trusted_keys_path,
             "legalPolicyPath": self.legal_policy_path,
@@ -917,9 +969,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn windows_sandbox_range_is_opt_in_and_does_not_change_other_setup_json() {
+        let mut layer = RuntimeConfigLayer::default();
+        let plain = serde_json::to_value(&layer).unwrap();
+        assert!(plain.get("pluginSandboxWindowsProxyPortRange").is_none());
+        layer.plugin_sandbox_windows_proxy_port_range = Some([40080, 40089]);
+        let windows = serde_json::to_value(&layer).unwrap();
+        assert_eq!(
+            windows["pluginSandboxWindowsProxyPortRange"],
+            serde_json::json!([40080, 40089])
+        );
+        assert!(RuntimeConfig::local_runner(":memory:", layer).is_ok());
+    }
+
+    #[test]
     fn session_store_selection_is_explicit_and_rejects_unknown_backends() {
         let mut config = RuntimeConfig::local(":memory:");
-        assert_eq!(config.oidc_session_store, "keyring");
+        assert_eq!(config.oidc_session_store, "file");
         config.oidc_session_store = "bitwarden".into();
         assert!(config.validate().is_ok());
         assert_eq!(

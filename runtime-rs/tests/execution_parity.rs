@@ -55,7 +55,7 @@ fn execution_orders_risk_positions_scheduler_and_workers_are_persisted() {
         ".tradeassembly/test-execution-parity-{}.db",
         std::process::id()
     );
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
 
     let rejected = service.handle_http(
         "POST",
@@ -130,7 +130,7 @@ fn execution_orders_risk_positions_scheduler_and_workers_are_persisted() {
     assert_eq!(submitted.body["body"]["order"]["status"], "submitted");
     assert_eq!(submitted.body["body"]["risk"]["reserved"], true);
 
-    let reopened = TradeAssemblyService::test_local(&db);
+    let reopened = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let orders = reopened.handle_http("GET", "/orders", json!({}));
     assert!(orders
         .body
@@ -204,8 +204,8 @@ fn execution_orders_risk_positions_scheduler_and_workers_are_persisted() {
     );
     assert_eq!(worker_run.body["body"]["lease"]["acquired"], true);
     assert_eq!(worker_run.body["body"]["iterations"], 2);
-    let scheduler_status =
-        TradeAssemblyService::test_local(&db).handle_http("GET", "/scheduler/status", json!({}));
+    let scheduler_status = TradeAssemblyService::test_local_with_explicit_execution_driver(&db)
+        .handle_http("GET", "/scheduler/status", json!({}));
     assert_eq!(scheduler_status.body["running"], true);
     assert_eq!(scheduler_status.body["lastWorkerId"], "worker-task10");
     assert_eq!(scheduler_status.body["iterations"], 2);
@@ -221,8 +221,8 @@ fn execution_orders_risk_positions_scheduler_and_workers_are_persisted() {
         }),
     );
     assert_eq!(second_worker_run.body["body"]["iterations"], 1);
-    let cumulative_status =
-        TradeAssemblyService::test_local(&db).handle_http("GET", "/scheduler/status", json!({}));
+    let cumulative_status = TradeAssemblyService::test_local_with_explicit_execution_driver(&db)
+        .handle_http("GET", "/scheduler/status", json!({}));
     assert_eq!(cumulative_status.body["iterations"], 3);
 }
 
@@ -257,7 +257,7 @@ fn execution_activation_tick_controls_and_apf_evidence_are_durable() {
         std::process::id()
     );
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
 
     let saved = service.handle_http(
         "POST",
@@ -327,11 +327,12 @@ fn execution_activation_tick_controls_and_apf_evidence_are_durable() {
     assert_eq!(paused.status, 200);
     assert_eq!(paused.body["body"]["controls"]["pauseEntries"], "paused");
 
-    let workspace = TradeAssemblyService::test_local(&db).handle_http(
-        "POST",
-        "/product/strategies/execution-workspace",
-        json!({"strategyId": "strat_local_btc_demo"}),
-    );
+    let workspace = TradeAssemblyService::test_local_with_explicit_execution_driver(&db)
+        .handle_http(
+            "POST",
+            "/product/strategies/execution-workspace",
+            json!({"strategyId": "strat_local_btc_demo"}),
+        );
     assert_eq!(workspace.status, 200);
     assert_eq!(workspace.body["activeRun"]["activationId"], activation_id);
     assert_eq!(workspace.body["activeRun"]["cycle"], 2);
@@ -376,7 +377,7 @@ fn execution_control_plane_metadata_scheduler_scope_and_replay_are_hardened() {
         std::process::id()
     );
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
 
     let saved = service.handle_http(
         "POST",
@@ -696,18 +697,17 @@ fn live_activation_fails_closed_across_http_graphql_and_mcp() {
     assert!(blocked
         .iter()
         .any(|reason| reason.as_str() == Some("downstream_pep_coverage_c5")));
-    assert!(blocked
-        .iter()
-        .any(|reason| reason.as_str() == Some("cloud_external_object_store")));
-    assert!(blocked
-        .iter()
-        .any(|reason| reason.as_str() == Some("cloud_external_credential_backend")));
+    assert!(!blocked.iter().any(|reason| reason
+        .as_str()
+        .is_some_and(|value| value.starts_with("cloud_"))));
+    assert_eq!(
+        saved.body["body"]["readiness"]["livePreflight"]["cloudProfile"]["status"],
+        "not_applicable"
+    );
     let preflight_blocked = saved.body["body"]["readiness"]["livePreflight"]["blockedReasons"]
         .as_array()
         .expect("live preflight blocked reasons");
-    assert!(preflight_blocked
-        .iter()
-        .any(|reason| reason.as_str() == Some("cloud_external_object_store")));
+    assert_eq!(preflight_blocked, blocked);
     let acknowledgements = saved.body["body"]["readiness"]["acknowledgements"]
         .as_array()
         .expect("acknowledgements");

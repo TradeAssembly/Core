@@ -4,7 +4,10 @@ use super::{
     api_result, execution, providers, research, strategy, strategy_id_from, TradeAssemblyService,
     LEGAL_BOUNDARY,
 };
-use crate::ports::{AuthorityContext, IdempotencyKey, SideEffectContext};
+use crate::ports::{
+    AuthorityContext, ComparePutOutcome, IdempotencyKey, SideEffectContext, StorageExpectation,
+    StorageWrite,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tradeassembly_sightline_sidecar as sightline_contracts;
@@ -14,6 +17,8 @@ const SURFACES_NS: &str = "sightline_surfaces";
 const NODES_NS: &str = "sightline_nodes";
 const SELECTIONS_NS: &str = "sightline_selections";
 const SELECTION_POINTERS_NS: &str = "sightline_selection_pointers";
+const REVOCATIONS_NS: &str = "sightline_selection_revocations";
+const CONSENT_NS: &str = "sightline_surface_selection_consent";
 const SNAPSHOTS_NS: &str = "sightline_context_snapshots";
 const AGENTS_NS: &str = "sightline_agent_connections";
 const PRESENCE_NS: &str = "sightline_presence";
@@ -24,6 +29,7 @@ const PROPOSALS_NS: &str = "sightline_proposals";
 const APP_ID: &str = "tradeassembly_studio";
 const ROOM_ID: &str = "room_tradeassembly_local";
 const LOCAL_TIMESTAMP: &str = "2026-07-08T00:00:00Z";
+pub(crate) const REVOKE_SELECTION_PATH: &str = "/product/sightline/selections/revoke";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StudioSurfaceKind {
@@ -89,8 +95,35 @@ struct StudioRoute {
 
 pub(crate) fn session_state(service: &TradeAssemblyService, body: Value) -> Value {
     ensure_room(service);
-    let actor = agent_actor_from_body(&body);
+    let surface_id = optional_string(&body, &["surfaceId", "surface_id"]);
+    if surface_id
+        .as_deref()
+        .is_some_and(|id| !surface_available(service, id))
+    {
+        return unavailable_surface();
+    }
+    let actor = match service.invocation_principal.as_ref() {
+        Some(principal) if service.invocation_actor_kind == "user" => {
+            user_actor_from_principal(principal)
+        }
+        _ => agent_actor_from_body(&body),
+    };
     let selection = current_selection(service, &body);
+    let visible_selection = selection_for_actor(&selection, &actor);
+    let scoped = surface_id.is_some() || service.invocation_owner().is_some();
+    let owner_view = !scoped || actor["actor_type"] == "user";
+    let records = |namespace| {
+        list_values(service, namespace)
+            .into_iter()
+            .filter(|value| {
+                !scoped
+                    || record_surface_id(value).is_some_and(|id| {
+                        surface_id.as_deref().is_none_or(|selected| id == selected)
+                            && service.object_is_visible("sightline_surface", id)
+                    })
+            })
+            .collect::<Vec<_>>()
+    };
     let events = list_events_payload(service, &body);
     let event_cursor = events
         .iter()
@@ -100,15 +133,17 @@ pub(crate) fn session_state(service: &TradeAssemblyService, body: Value) -> Valu
     api_result(json!({
         "schemaVersion": "tradeassembly.sightline.session_state.v1",
         "room": room(service),
-        "surfaces": list_values(service, SURFACES_NS),
-        "nodes": list_values(service, NODES_NS),
-        "contextSnapshots": list_values(service, SNAPSHOTS_NS),
-        "commands": list_values(service, COMMANDS_NS),
-        "selection": selection_for_actor(&selection, &actor),
-        "agentPresence": list_values(service, PRESENCE_NS),
-        "agents": list_values(service, AGENTS_NS),
-        "proposals": list_values(service, PROPOSALS_NS),
-        "approvals": list_values(service, APPROVALS_NS),
+        "surfaces": records(SURFACES_NS),
+        "nodes": if owner_view { records(NODES_NS) } else { Vec::new() },
+        "contextSnapshots": if owner_view { records(SNAPSHOTS_NS) } else { Vec::new() },
+        "commands": records(COMMANDS_NS),
+        "selection": visible_selection,
+        "selectionRevocationAvailable": service.invocation_owner().is_some()
+            && service.invocation_actor_kind == "user",
+        "agentPresence": records(PRESENCE_NS),
+        "agents": records(AGENTS_NS),
+        "proposals": records(PROPOSALS_NS),
+        "approvals": records(APPROVALS_NS),
         "events": events,
         "eventCursor": event_cursor,
         "redaction": redaction_summary(),
@@ -189,19 +224,57 @@ pub(crate) fn publish_studio_surface(service: &TradeAssemblyService, body: Value
         Ok(descriptor) => descriptor,
         Err(code) => return sightline_route_error(code),
     };
-    let surface_id = studio_surface_id(&descriptor);
+    let window_id = match body.get("windowId") {
+        None => None,
+        Some(Value::String(id))
+            if id.len() == 32
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')) =>
+        {
+            Some(id)
+        }
+        _ => return sightline_route_error("sightline_window_id_invalid"),
+    };
+    let route_surface_id = studio_surface_id(&descriptor);
+    let surface_id = if let Some(id) = window_id {
+        let identity = hash_value(&json!([route_surface_id, id]));
+        let suffix = &identity.trim_start_matches("sha256:")[..32];
+        format!("surface_{}_window_{suffix}", descriptor.kind.id())
+    } else {
+        route_surface_id
+    };
+    if window_id.is_some() {
+        if persisted_surface(service, &surface_id).is_some()
+            && !service.object_is_visible("sightline_surface", &surface_id)
+        {
+            return unavailable_surface();
+        }
+        if service
+            .bind_owned_object("sightline_surface", &surface_id)
+            .is_err()
+        {
+            return unavailable_surface();
+        }
+    }
+    let publisher = service
+        .invocation_principal
+        .as_ref()
+        .map(user_actor_from_principal)
+        .unwrap_or_else(|| user_actor(&json!({})));
     let active_object = studio_object_ref(&descriptor);
-    let root_node_id = format!("{}.root", surface_id);
+    let nodes = studio_surface_nodes(service, &descriptor, &surface_id);
+    let root_node_id = &nodes[0]["node_id"];
     let snapshot_id = format!("snap_{surface_id}");
-    let surface = require_contract(sightline_contracts::conform_surface(&json!({
+    let mut surface_fields = json!({
         "surface_id": surface_id,
         "surfaceId": surface_id,
         "room_id": ROOM_ID,
         "roomId": ROOM_ID,
         "app_id": APP_ID,
         "appId": APP_ID,
-        "user_ref": user_actor(&json!({})),
-        "userRef": user_actor(&json!({})),
+        "user_ref": publisher,
+        "userRef": publisher,
         "route": descriptor.route,
         "title": descriptor.kind.title(),
         "surface_kind": descriptor.kind.id(),
@@ -221,8 +294,12 @@ pub(crate) fn publish_studio_surface(service: &TradeAssemblyService, body: Value
         "followMode": "independent",
         "last_seen_at": LOCAL_TIMESTAMP,
         "lastSeenAt": LOCAL_TIMESTAMP,
-    })));
-    let nodes = studio_surface_nodes(service, &descriptor, &surface_id);
+    });
+    if let Some(id) = window_id {
+        surface_fields["window_id"] = json!(id);
+        surface_fields["windowId"] = json!(id);
+    }
+    let surface = require_contract(sightline_contracts::conform_surface(&surface_fields));
     let snapshot = studio_context_snapshot(&surface, &descriptor, &nodes);
     let content_hash = hash_value(&json!({
         "surface": surface,
@@ -278,7 +355,7 @@ pub(crate) fn publish_studio_surface(service: &TradeAssemblyService, body: Value
                 "route": descriptor.route,
             }),
             Some(surface_id.clone()),
-            Some(user_actor(&json!({}))),
+            Some(publisher),
         );
     }
     api_result(json!({
@@ -301,17 +378,19 @@ pub(crate) fn set_selection(
     let strategy_id = strategy_id_from(&body);
     let surface_id = optional_string(&body, &["surfaceId", "surface_id"])
         .unwrap_or_else(|| strategy_editor_surface_id(&strategy_id));
+    if persisted_surface(service, &surface_id).is_none() {
+        return unregistered_selection_node();
+    }
+    if !surface_available(service, &surface_id) {
+        return unavailable_surface();
+    }
     let requested_node_ref = optional_string(&body, &["nodeId", "node_id", "nodeRef", "node_ref"])
         .unwrap_or_else(|| format!("strategy.{strategy_id}.root"));
     let resolved_node_ref = selection_node_ref_alias(&requested_node_ref);
     let Some(node) = node_for(service, &surface_id, &requested_node_ref)
         .or_else(|| node_for_spec_path(service, &surface_id, resolved_node_ref))
     else {
-        return json!({
-            "ok": false,
-            "body": {"selection": Value::Null, "context": Value::Null},
-            "error": {"code": "sightline_node_not_registered"},
-        });
+        return unregistered_selection_node();
     };
     let node_id = node["node_id"]
         .as_str()
@@ -319,13 +398,28 @@ pub(crate) fn set_selection(
         .to_string();
     let selection_id = optional_string(&body, &["selectionId", "selection_id"])
         .unwrap_or_else(|| format!("selection_{}_{}", slug(&surface_id), slug(&node_id)));
+    if service.invocation_owner().is_some()
+        && optional_string(&body, &["selectionId", "selection_id"]).is_some()
+        && selection_id != format!("selection_{}_{}", slug(&surface_id), slug(&node_id))
+    {
+        return unavailable_surface();
+    }
     let context_level = body
         .get("contextLevel")
         .or_else(|| body.get("context_level"))
         .and_then(Value::as_u64)
         .unwrap_or(2)
         .min(2);
-    let shared = body.get("shared").and_then(Value::as_bool).unwrap_or(false);
+    let shared = body.get("shared").and_then(Value::as_bool).unwrap_or(false)
+        && service
+            .runtime()
+            .storage
+            .get_json(CONSENT_NS, &surface_id)
+            .is_ok_and(|value| {
+                !value
+                    .as_ref()
+                    .is_some_and(|consent| consent["shared"] == false)
+            });
     let selection = require_contract(sightline_contracts::conform_selection(&json!({
         "selection_id": selection_id,
         "selectionId": selection_id,
@@ -383,11 +477,15 @@ pub(crate) fn set_selection(
         service,
         "selection.changed",
         json!({"selection_id": selection_id, "shared": shared, "node_id": node_id}),
-        Some(surface_id),
+        Some(surface_id.clone()),
         Some(selected_by),
     );
+    let effective = current_selection(
+        service,
+        &json!({"surfaceId":surface_id,"selectionId":selection_id}),
+    );
     api_result(
-        json!({"selection": selection, "context": context_for_selection(service, &selection), "redaction": redaction_summary()}),
+        json!({"selection": effective, "context": context_for_selection(service, &effective), "redaction": redaction_summary()}),
     )
 }
 
@@ -416,19 +514,84 @@ pub(crate) fn share_selection(
             "error": {"code": "sightline_selection_not_found"},
         });
     };
+    let Some(surface_id) = record_surface_id(&selection).map(str::to_owned) else {
+        return unavailable_surface();
+    };
+    let old_selection = selection.clone();
+    let scoped = persisted_surface(service, &surface_id)
+        .is_some_and(|surface| !surface["windowId"].is_null());
+    if scoped
+        && (service.invocation_actor_kind != "user"
+            || service.invocation_owner().is_none()
+            || body["surfaceId"] != surface_id
+            || current_selection(service, &body)["selection_id"] != selection_id
+            || selection["selected_by"]["actor_id"] != sharing_user["actor_id"])
+    {
+        return unavailable_surface();
+    }
     selection["shared"] = json!(true);
     selection["sharedAt"] = json!(LOCAL_TIMESTAMP);
-    persist(
-        service,
-        SELECTIONS_NS,
-        &selection_id,
-        selection.clone(),
-        "sightline.selection.shared",
-    );
-    let surface_id = selection["surface_id"].as_str().unwrap_or_default();
+    if let Some(record) = selection.as_object_mut() {
+        record.remove("revocation");
+    }
+    if scoped {
+        let runtime = service.runtime();
+        let Ok(previous_consent) = runtime.storage.get_json(CONSENT_NS, &surface_id) else {
+            return unavailable_surface();
+        };
+        if previous_consent.as_ref().is_some_and(|consent| {
+            consent["shared"] == false && consent["commandId"] != body["expectedRevocationId"]
+        }) {
+            return json!({"ok":false,"error":{"code":"sightline_selection_stale"}});
+        }
+        let pointer_key = selection_pointer_key("current", Some(&surface_id));
+        let Ok(pointer) = runtime
+            .storage
+            .get_json(SELECTION_POINTERS_NS, &pointer_key)
+        else {
+            return unavailable_surface();
+        };
+        if pointer
+            .as_ref()
+            .and_then(|value| value["selection_id"].as_str())
+            != Some(selection_id.as_str())
+        {
+            return json!({"ok":false,"error":{"code":"sightline_selection_stale"}});
+        }
+        let Some(context) = selection_sharing_context(service, &body) else {
+            return json!({"ok":false,"error":{"code":"sightline_command_required"}});
+        };
+        let writes = [
+            StorageWrite::new(
+                SELECTIONS_NS,
+                &selection_id,
+                selection.clone(),
+                context.clone(),
+            ),
+            StorageWrite::new(CONSENT_NS, &surface_id, json!({"shared":true}), context),
+        ];
+        let expected = [
+            StorageExpectation::new(SELECTIONS_NS, &selection_id, Some(old_selection)),
+            StorageExpectation::new(SELECTION_POINTERS_NS, &pointer_key, pointer),
+            StorageExpectation::new(CONSENT_NS, &surface_id, previous_consent),
+        ];
+        if runtime.storage.put_json_batch(&writes, &expected).ok()
+            != Some(ComparePutOutcome::Updated)
+        {
+            return json!({"ok":false,"error":{"code":"sightline_selection_stale"}});
+        }
+    } else {
+        persist(
+            service,
+            SELECTIONS_NS,
+            &selection_id,
+            selection.clone(),
+            "sightline.selection.shared",
+        );
+    }
     persist_pointer(
         service,
-        &selection_pointer_key("shared", Some(surface_id)),
+        &selection_pointer_key("shared", Some(&surface_id)),
         json!({"selection_id": selection_id, "surface_id": surface_id}),
     );
     persist_pointer(
@@ -446,6 +609,131 @@ pub(crate) fn share_selection(
     api_result(
         json!({"selection": selection, "context": context_for_selection(service, &selection), "redaction": redaction_summary()}),
     )
+}
+
+fn selection_sharing_context(
+    service: &TradeAssemblyService,
+    body: &Value,
+) -> Option<SideEffectContext> {
+    let principal = service.invocation_principal.as_ref()?;
+    let key = IdempotencyKey::new(body["controlPlaneIdempotencyKey"].as_str()?).ok()?;
+    Some(SideEffectContext::new(
+        AuthorityContext {
+            actor: principal.subject.clone(),
+            surface: "studio".into(),
+            account_mode: "paper".into(),
+        },
+        key,
+    ))
+}
+
+fn revoke_target(
+    service: &TradeAssemblyService,
+    body: &Value,
+) -> Result<(String, String, Value), &'static str> {
+    let principal = service
+        .invocation_principal
+        .as_ref()
+        .filter(|_| service.invocation_actor_kind == "user")
+        .ok_or("sightline_user_authority_required")?;
+    let surface_id =
+        optional_string(body, &["surfaceId", "surface_id"]).ok_or("sightline_surface_required")?;
+    let selection_id = optional_string(body, &["selectionId", "selection_id"])
+        .ok_or("sightline_selection_required")?;
+    if persisted_surface(service, &surface_id).is_none_or(|surface| surface["windowId"].is_null()) {
+        return Err("sightline_selection_unavailable");
+    }
+    let selection = current_selection(service, body);
+    if selection["selection_id"] != selection_id
+        || selection["surface_id"] != surface_id
+        || selection["selected_by"]["actor_id"] != principal.subject
+    {
+        return Err("sightline_selection_unavailable");
+    }
+    Ok((surface_id, selection_id, selection))
+}
+
+pub(crate) fn revoke_selection_refusal(
+    service: &TradeAssemblyService,
+    body: &Value,
+) -> Option<&'static str> {
+    revoke_target(service, body).err()
+}
+
+pub(crate) fn revoke_selection(service: &TradeAssemblyService, body: Value) -> Value {
+    let result = (|| {
+        let (surface_id, selection_id, previous) = revoke_target(service, &body)?;
+        if previous["shared"] == false {
+            return Ok(json!({"selection": previous, "revocation": previous["revocation"]}));
+        }
+        let now = service
+            .runtime()
+            .clock
+            .trusted_now_ms()
+            .map_err(|_| "sightline_clock_unavailable")?;
+        let command = body["controlPlaneCommandId"]
+            .as_str()
+            .ok_or("sightline_command_required")?;
+        let context =
+            selection_sharing_context(service, &body).ok_or("sightline_command_required")?;
+        let receipt = json!({"surfaceId":surface_id,"selectionId":selection_id,"revokedAtMs":now,"commandId":command});
+        let mut selection = previous.clone();
+        selection["shared"] = false.into();
+        selection["sharedAt"] = Value::Null;
+        selection["revocation"] = receipt.clone();
+        let pointer_key = selection_pointer_key("current", Some(&surface_id));
+        let runtime = service.runtime();
+        let pointer = runtime
+            .storage
+            .get_json(SELECTION_POINTERS_NS, &pointer_key)
+            .map_err(|_| "sightline_selection_unavailable")?;
+        if pointer
+            .as_ref()
+            .and_then(|value| value["selection_id"].as_str())
+            != Some(selection_id.as_str())
+        {
+            return Err("sightline_selection_stale");
+        }
+        let previous_consent = runtime
+            .storage
+            .get_json(CONSENT_NS, &surface_id)
+            .map_err(|_| "sightline_selection_unavailable")?;
+        let writes = [
+            StorageWrite::new(
+                SELECTIONS_NS,
+                &selection_id,
+                selection.clone(),
+                context.clone(),
+            ),
+            StorageWrite::new(REVOCATIONS_NS, command, receipt.clone(), context.clone()),
+            StorageWrite::new(
+                CONSENT_NS,
+                &surface_id,
+                json!({"shared":false,"commandId":command}),
+                context,
+            ),
+        ];
+        let expectations = [
+            StorageExpectation::new(SELECTIONS_NS, &selection_id, Some(previous)),
+            StorageExpectation::new(SELECTION_POINTERS_NS, &pointer_key, pointer),
+            StorageExpectation::new(REVOCATIONS_NS, command, None),
+            StorageExpectation::new(CONSENT_NS, &surface_id, previous_consent),
+        ];
+        if service
+            .runtime()
+            .storage
+            .put_json_batch(&writes, &expectations)
+            .map_err(|_| "sightline_selection_unavailable")?
+            != ComparePutOutcome::Updated
+        {
+            return Err("sightline_selection_stale");
+        }
+        Ok(json!({"selection": selection, "revocation": receipt}))
+    })();
+    match result {
+        Ok(value) => api_result(value),
+        Err(code) => json!({"ok":false,"error":{"code":code}}),
+    }
 }
 
 pub(crate) fn get_context(service: &TradeAssemblyService, body: Value) -> Value {
@@ -467,6 +755,9 @@ pub(crate) fn get_context(service: &TradeAssemblyService, body: Value) -> Value 
         });
     }
     let context = context_for_selection(service, &selection);
+    if current_selection(service, &body) != selection {
+        return selection_not_shared_error();
+    }
     append_event(
         service,
         "context.read",
@@ -591,6 +882,11 @@ pub(crate) fn request_navigation(service: &TradeAssemblyService, body: Value) ->
     if surface["status"].as_str() != Some("active") || surface["room_id"].as_str() != Some(ROOM_ID)
     {
         return sightline_navigation_error("sightline_surface_inactive");
+    }
+    if !surface["windowId"].is_null()
+        && !service.object_is_visible("sightline_surface", &surface_id)
+    {
+        return unavailable_surface();
     }
     let Some(route) = optional_string(&body, &["route"])
         .or_else(|| surface["route"].as_str().map(str::to_string))
@@ -819,6 +1115,8 @@ fn clear_reset_namespaces_with(
         NODES_NS,
         SELECTIONS_NS,
         SELECTION_POINTERS_NS,
+        REVOCATIONS_NS,
+        CONSENT_NS,
         SNAPSHOTS_NS,
         AGENTS_NS,
         PRESENCE_NS,
@@ -1665,18 +1963,98 @@ fn semantic_node(input: SemanticNodeInput<'_>) -> Value {
     require_contract(sightline_contracts::conform_node(&node))
 }
 
+fn record_surface_id(record: &Value) -> Option<&str> {
+    record["surface_id"]
+        .as_str()
+        .or_else(|| record["surfaceId"].as_str())
+        .or_else(|| record.pointer("/target/surface_id").and_then(Value::as_str))
+        .or_else(|| {
+            record
+                .pointer("/selection/surface_id")
+                .and_then(Value::as_str)
+        })
+}
+
+fn unregistered_selection_node() -> Value {
+    json!({
+        "ok": false,
+        "body": {"selection": Value::Null, "context": Value::Null},
+        "error": {"code": "sightline_node_not_registered"},
+    })
+}
+
+fn unavailable_surface() -> Value {
+    json!({"ok":false,"error":{"code":"sightline_surface_unavailable"}})
+}
+
+fn persisted_surface(service: &TradeAssemblyService, surface_id: &str) -> Option<Value> {
+    service
+        .runtime()
+        .storage
+        .get_json(SURFACES_NS, surface_id)
+        .ok()
+        .flatten()
+}
+
+fn surface_available(service: &TradeAssemblyService, surface_id: &str) -> bool {
+    persisted_surface(service, surface_id).is_some_and(|surface| {
+        surface["status"] == "active"
+            && (surface["windowId"].is_null()
+                || service.object_is_visible("sightline_surface", surface_id))
+    })
+}
+
 fn current_selection(service: &TradeAssemblyService, body: &Value) -> Value {
-    if let Some(selection_id) = optional_string(body, &["selectionId", "selection_id"]) {
-        if let Ok(Some(selection)) = service
-            .runtime()
-            .storage
-            .get_json(SELECTIONS_NS, &selection_id)
-        {
-            return selection;
-        }
-    }
     let surface_id = optional_string(body, &["surfaceId", "surface_id"]);
-    let pointer_key = selection_pointer_key("current", surface_id.as_deref());
+    let explicit = optional_string(body, &["selectionId", "selection_id"]);
+    let mut selection = explicit.as_ref().map_or_else(
+        || pointed_selection(service, surface_id.as_deref()),
+        |selection_id| {
+            service
+                .runtime()
+                .storage
+                .get_json(SELECTIONS_NS, selection_id)
+                .ok()
+                .flatten()
+                .unwrap_or(Value::Null)
+        },
+    );
+    let Some(actual_surface) = record_surface_id(&selection) else {
+        return Value::Null;
+    };
+    let Some(surface) = persisted_surface(service, actual_surface) else {
+        return Value::Null;
+    };
+    if surface_id
+        .as_deref()
+        .is_some_and(|requested| requested != actual_surface)
+        || !surface_available(service, actual_surface)
+    {
+        return Value::Null;
+    }
+    if !surface["windowId"].is_null()
+        && pointed_selection(service, Some(actual_surface))["selection_id"]
+            != selection["selection_id"]
+    {
+        return Value::Null;
+    }
+    match service
+        .runtime()
+        .storage
+        .get_json(CONSENT_NS, actual_surface)
+    {
+        Ok(Some(consent)) if consent["shared"] == false => {
+            selection["shared"] = false.into();
+            selection["revocationCommandId"] = consent["commandId"].clone();
+        }
+        Ok(_) => {}
+        Err(_) => return Value::Null,
+    }
+    selection
+}
+
+fn pointed_selection(service: &TradeAssemblyService, surface_id: Option<&str>) -> Value {
+    let pointer_key = selection_pointer_key("current", surface_id);
     service
         .runtime()
         .storage
@@ -1814,6 +2192,11 @@ fn audited_node_command(
     action: &str,
 ) -> Value {
     let command = semantic_command(service, &body, command_type, action);
+    if let Some(surface_id) = record_surface_id(&command) {
+        if service.invocation_owner().is_some() && !surface_available(service, surface_id) {
+            return unavailable_surface();
+        }
+    }
     let command_id = command["command_id"]
         .as_str()
         .unwrap_or("command")
@@ -1993,15 +2376,45 @@ fn list_events_payload(service: &TradeAssemblyService, body: &Value) -> Vec<Valu
             .cmp(&right["sequence"].as_u64().unwrap_or(0))
     });
     let actor = agent_actor_from_body(body);
+    let surface_id = optional_string(body, &["surfaceId", "surface_id"]);
     events
         .into_iter()
         .rev()
+        .filter(|event| {
+            if let Some(scope) = &surface_id {
+                record_surface_id(event) == Some(scope.as_str())
+                    && surface_available(service, scope)
+            } else if service.invocation_owner().is_some() {
+                record_surface_id(event)
+                    .is_some_and(|id| service.object_is_visible("sightline_surface", id))
+            } else {
+                true
+            }
+        })
         .filter(|event| event_visible_to_actor(service, event, &actor))
         .take(limit)
         .collect()
 }
 
-fn event_visible_to_actor(_service: &TradeAssemblyService, event: &Value, actor: &Value) -> bool {
+fn event_visible_to_actor(service: &TradeAssemblyService, event: &Value, actor: &Value) -> bool {
+    if let Some((surface, selection)) = record_surface_id(event).zip(
+        event
+            .pointer("/payload/selection_id")
+            .and_then(Value::as_str),
+    ) {
+        if persisted_surface(service, surface).is_some_and(|value| !value["windowId"].is_null())
+            && selection_for_actor(
+                &current_selection(
+                    service,
+                    &json!({"surfaceId": surface, "selectionId": selection}),
+                ),
+                actor,
+            )
+            .is_null()
+        {
+            return false;
+        }
+    }
     sightline_contracts::event_visible_to_actor(event, actor)
 }
 
@@ -2395,6 +2808,141 @@ mod tests {
     }
 
     #[test]
+    fn selected_window_revocation_is_owner_scoped_durable_and_explicitly_resumed() {
+        let db = tempfile::tempdir().unwrap();
+        let path = db.path().join("sightline.sqlite");
+        let open = |issuer: &str, actor: &'static str| {
+            let mut service = TradeAssemblyService::test_local_with_explicit_execution_driver(
+                path.to_string_lossy().into_owned(),
+            );
+            service.invocation_principal = Some(crate::auth::SessionPrincipal {
+                provider: "oidc".into(),
+                issuer: issuer.into(),
+                subject: "fixture-user".into(),
+                email: None,
+                email_verified: None,
+                name: None,
+                picture: None,
+            });
+            service.invocation_actor_kind = actor;
+            service
+        };
+        let owner_issuer = "https://owner.fixture";
+        let owner = open(owner_issuer, "user");
+        let agent = open(owner_issuer, "agent");
+        let foreign = open("https://different-issuer.fixture", "user");
+        let publish = |service, window_id| {
+            publish_studio_surface(
+                service,
+                json!({
+                    "route": "/app/strategies/strat_local_btc_demo/builder",
+                    "windowId": window_id,
+                }),
+            )
+        };
+        let first = publish(&owner, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let second = publish(&owner, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        assert_eq!(first["ok"], true, "{first}");
+        assert_eq!(second["ok"], true, "{second}");
+        let a = first["body"]["surface"]["surfaceId"].as_str().unwrap();
+        let b = second["body"]["surface"]["surfaceId"].as_str().unwrap();
+        assert_ne!(a, b);
+        assert_eq!(
+            publish(&foreign, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")["ok"],
+            false
+        );
+
+        let actor = user_actor_from_principal(owner.invocation_principal.as_ref().unwrap());
+        let choose = |surface, node| {
+            set_selection(
+                &owner,
+                json!({
+                    "surfaceId": surface,
+                    "nodeId": node,
+                    "shared": true,
+                }),
+                actor.clone(),
+            )
+        };
+        let node_a = first["body"]["surface"]["rootNodeId"].as_str().unwrap();
+        let node_b = second["body"]["surface"]["rootNodeId"].as_str().unwrap();
+        let first_selection = choose(a, node_a);
+        let second_selection = choose(b, node_b);
+        assert_eq!(first_selection["ok"], true, "{first_selection}");
+        assert_eq!(second_selection["ok"], true, "{second_selection}");
+        let id_a = first_selection["body"]["selection"]["selectionId"]
+            .as_str()
+            .unwrap();
+        let id_b = second_selection["body"]["selection"]["selectionId"]
+            .as_str()
+            .unwrap();
+        let target = |surface, id| json!({"surfaceId": surface, "selectionId": id});
+        assert_eq!(get_context(&agent, target(a, id_a))["ok"], true);
+        assert_eq!(get_context(&agent, target(b, id_b))["ok"], true);
+        assert_eq!(get_context(&agent, target(b, id_a))["ok"], false);
+        assert_eq!(
+            get_context(&agent, target(a, "unknown_selection"))["ok"],
+            false
+        );
+        assert_eq!(get_context(&foreign, target(a, id_a))["ok"], false);
+        let state = session_state(&agent, json!({"surfaceId": a}));
+        assert_eq!(state["body"]["surfaces"].as_array().unwrap().len(), 1);
+        assert_eq!(state["body"]["surfaces"][0]["surfaceId"], a);
+        assert_eq!(state["body"]["contextSnapshots"], json!([]));
+
+        let mut revoke = target(a, id_a);
+        revoke["controlPlaneIdempotencyKey"] = "owner-revoke-window-a".into();
+        revoke["controlPlaneCommandId"] = "fixture-command-window-a".into();
+        assert_eq!(revoke_selection(&foreign, revoke.clone())["ok"], false);
+        assert_eq!(revoke_selection(&agent, revoke.clone())["ok"], false);
+        let revoked = revoke_selection(&owner, revoke.clone());
+        assert_eq!(revoked["ok"], true, "{revoked}");
+        assert_eq!(revoked["body"]["selection"]["shared"], false);
+        let receipt = &revoked["body"]["revocation"];
+        assert_eq!(receipt["selectionId"], id_a);
+        assert_eq!(receipt["surfaceId"], a);
+        assert!(receipt["revokedAtMs"].as_u64().is_some());
+        assert_eq!(
+            revoke_selection(&owner, revoke)["body"]["revocation"],
+            *receipt
+        );
+        let reopened = open(owner_issuer, "user");
+        let reopened_agent = open(owner_issuer, "agent");
+        assert_eq!(get_context(&reopened_agent, target(a, id_a))["ok"], false);
+        assert_eq!(get_context(&reopened_agent, target(b, id_b))["ok"], true);
+        assert!(
+            !session_state(&reopened_agent, json!({"surfaceId": a}))["body"]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["payload"]["selection_id"] == id_a)
+        );
+        assert_eq!(
+            session_state(&reopened, json!({"surfaceId": a}))["body"]["selection"]
+                ["revocationCommandId"],
+            receipt["commandId"]
+        );
+        let next_node = first["body"]["nodes"][1]["node_id"].as_str().unwrap();
+        let new_selection = choose(a, next_node);
+        assert_eq!(new_selection["ok"], true, "{new_selection}");
+        assert_eq!(new_selection["body"]["selection"]["shared"], false);
+        let next_id = new_selection["body"]["selection"]["selectionId"]
+            .as_str()
+            .unwrap();
+        assert_ne!(next_id, id_a);
+        let mut share = target(a, next_id);
+        share["controlPlaneIdempotencyKey"] = "resume-window-a".into();
+        assert_eq!(
+            share_selection(&reopened, share.clone(), actor.clone())["ok"],
+            false
+        );
+        share["expectedRevocationId"] = receipt["commandId"].clone();
+        assert_eq!(share_selection(&reopened, share, actor)["ok"], true);
+        assert_eq!(get_context(&reopened_agent, target(a, next_id))["ok"], true);
+        assert_eq!(get_context(&reopened_agent, target(a, id_a))["ok"], false);
+    }
+
+    #[test]
     fn sightline_context_redacts_secrets_and_credentials() {
         let secret = json!({
             "api_key": "live-secret",
@@ -2647,6 +3195,52 @@ mod tests {
         assert_eq!(first["body"]["changed"], true);
         assert_eq!(second["body"]["changed"], false);
         assert_eq!(list_values(&service, EVENTS_NS).len(), event_count);
+    }
+
+    #[test]
+    fn studio_same_route_windows_publish_distinct_idempotent_navigation_targets() {
+        let service = test_service("window_navigation_scope");
+        let route = "/app/strategies/strat_local_btc_demo/builder";
+        let left_window = "1".repeat(32);
+        let right_window = "2".repeat(32);
+        let publish = |window: &str| {
+            publish_studio_surface(&service, json!({"route": route, "windowId": window}))
+        };
+        let left = publish(&left_window);
+        let right = publish(&right_window);
+        assert_eq!(left["ok"], true, "{left}");
+        assert_eq!(right["ok"], true, "{right}");
+        let left_surface = &left["body"]["surface"];
+        let right_surface = &right["body"]["surface"];
+        assert_ne!(left_surface["surfaceId"], right_surface["surfaceId"]);
+        assert_eq!(left_surface["windowId"], left_window);
+        assert_eq!(right_surface["windowId"], right_window);
+        let replay = publish(&left_window);
+        assert_eq!(
+            replay["body"]["surface"]["surfaceId"],
+            left_surface["surfaceId"]
+        );
+        assert_eq!(replay["body"]["changed"], false);
+        assert_eq!(publish("invalid")["ok"], false);
+        let legacy = publish_studio_surface(&service, json!({"route": route}));
+        assert_eq!(
+            legacy["body"]["surface"]["surfaceId"],
+            "surface_strategy_editor_strat_local_btc_demo"
+        );
+
+        let command = request_navigation(
+            &service,
+            json!({
+                "surfaceId": left_surface["surfaceId"],
+                "route": "/app/strategies/strat_local_btc_demo/research?view=backtest",
+                "idempotencyKey": "window:test:targeted-navigation",
+            }),
+        );
+        assert_eq!(command["ok"], true, "{command}");
+        assert_eq!(
+            command["body"]["command"]["target"]["surface_id"],
+            left_surface["surfaceId"]
+        );
     }
 
     #[test]

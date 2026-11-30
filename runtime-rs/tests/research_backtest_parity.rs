@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -24,6 +25,75 @@ struct Fixture {
     db: String,
     service: TradeAssemblyService,
     request: Value,
+}
+
+#[test]
+fn no_trade_parameter_study_preserves_unavailable_evidence_across_restart() {
+    // The executed threshold is a parameter even without variable declarations.
+    let spec = strategy_spec("bar.close > 999000000000", "bar.close < 0");
+    let fixture = fixture_with_spec("robustness-no-trades", spec);
+    let created = fixture
+        .service
+        .handle_http("POST", "/backtests", fixture.request.clone());
+    assert_eq!(created.status, 202, "{created:#?}");
+    let source_id = text(&created.body, "runId");
+    let source = fixture.service.handle_http(
+        "POST",
+        "/backtests:process",
+        json!({"worker":"no-trade-source"}),
+    );
+    assert_eq!(source.body["status"], "completed", "{source:#?}");
+    let report =
+        fixture
+            .service
+            .handle_http("GET", &format!("/backtests/{source_id}/report"), json!({}));
+    assert_eq!(report.status, 200, "{report:#?}");
+    assert_eq!(report.body["report"]["trades"], json!([]));
+    let request = json!({
+        "sourceRunId":source_id,
+        "studyKind":"parameter_sensitivity",
+        "assumptions":{"study":"parameter_sensitivity","input":{
+            "cases":[{"sourceRunId":source_id,"parameters":{},
+                "tradeReturns":[0.99],"evidenceRefs":["untrusted-caller"]}],
+            "topCount":1,"plateauToleranceRatio":0.05}},
+        "budget":{"maximumSamples":8,"maximumGridPoints":1,"maximumWindows":1,
+            "maximumScenarios":1,"maximumOutputBytes":1000000,"maximumAttempts":2},
+        "deterministicSeed":7,"idempotencyKey":"no-trade-study"
+    });
+    let queued = fixture
+        .service
+        .handle_http("POST", "/robustness-runs", request.clone());
+    assert_eq!(queued.status, 202, "{queued:#?}");
+    let run_id = text(&queued.body, "runId");
+    let completed = fixture.service.handle_http(
+        "POST",
+        "/robustness-runs:process",
+        json!({"runId":run_id,"worker":"no-trade-study-worker"}),
+    );
+    assert_eq!(completed.body["state"], "completed", "{completed:#?}");
+    let output = &completed.body["result"]["content"]["output"];
+    assert_eq!(output["status"], "unavailable");
+    assert_eq!(output["output"]["study"], "unavailable");
+    assert!(output["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|value| value["code"] == "parameter_case_returns_missing"));
+    assert!(output["output"].get("result").is_none());
+    assert_eq!(output["sourceBindings"]["runId"], source_id);
+    let reopened = TradeAssemblyService::test_local(&fixture.db);
+    let fetched = reopened.handle_http("GET", &format!("/robustness-runs/{run_id}"), json!({}));
+    assert_eq!(fetched.body["resultHash"], completed.body["resultHash"]);
+    let repeated = reopened.handle_http("POST", "/robustness-runs", request);
+    assert_eq!(repeated.body["runId"], run_id);
+    assert_eq!(reopened.runtime().robustness.list_runs().unwrap().len(), 1);
+    let replay = reopened.handle_http(
+        "POST",
+        &format!("/robustness-runs/{run_id}/replay"),
+        json!({"idempotencyKey":"no-trade-replay"}),
+    );
+    assert_eq!(replay.body["status"], "verified", "{replay:#?}");
+    assert_eq!(replay.body["resultHash"], completed.body["resultHash"]);
 }
 
 #[test]
@@ -134,11 +204,15 @@ fn durable_robustness_run_executes_real_backtest_evidence_and_survives_restart()
         assert_eq!(exported.status, 200, "{exported:#?}");
         assert_eq!(exported.body["format"], format);
         assert_eq!(exported.body["resultHash"], completed.body["resultHash"]);
-        assert!(exported.body["artifact"]["sha256"]
+        let content = exported.body["content"]
             .as_str()
-            .is_some_and(
-                |value| value.len() == 64 && value.chars().all(|ch| ch.is_ascii_hexdigit())
-            ));
+            .expect("downloadable export bytes");
+        assert!(!content.is_empty());
+        assert_eq!(exported.body["artifact"]["sizeBytes"], content.len());
+        assert_eq!(
+            exported.body["artifact"]["sha256"],
+            format!("{:x}", Sha256::digest(content.as_bytes()))
+        );
         assert!(exported.body["artifact"]["artifactRef"]
             .as_str()
             .is_some_and(|value| value.starts_with("sha256/")));
@@ -181,6 +255,14 @@ fn durable_robustness_run_executes_real_backtest_evidence_and_survives_restart()
     assert_eq!(
         graphql_export["data"]["exportRobustnessRun"]["resultHash"],
         completed.body["resultHash"]
+    );
+    let graphql_download = &graphql_export["data"]["exportRobustnessRun"];
+    let content = graphql_download["content"]
+        .as_str()
+        .expect("GraphQL export bytes");
+    assert_eq!(
+        graphql_download["artifact"]["sha256"],
+        format!("{:x}", Sha256::digest(content.as_bytes()))
     );
     let replayed_process = reopened.handle_http(
         "POST",
@@ -1251,6 +1333,10 @@ fn fixture(name: &str) -> Fixture {
 }
 
 fn fixture_with_expressions(name: &str, entry_expression: &str, exit_expression: &str) -> Fixture {
+    fixture_with_spec(name, strategy_spec(entry_expression, exit_expression))
+}
+
+fn fixture_with_spec(name: &str, spec: Value) -> Fixture {
     let directory = tempfile::tempdir().expect("temporary directory");
     let db = directory
         .path()
@@ -1258,7 +1344,6 @@ fn fixture_with_expressions(name: &str, entry_expression: &str, exit_expression:
         .display()
         .to_string();
     let service = TradeAssemblyService::test_local(&db);
-    let spec = strategy_spec(entry_expression, exit_expression);
     let spec_hash = canonical_hash(&spec, "strategy hash").expect("strategy hash");
     service
         .runtime()
@@ -1390,6 +1475,8 @@ fn bar(timestamp: &str, open: f64, close: f64) -> HistoricalObservation {
             low: open.min(close),
             close,
             volume: 100.0,
+            vwap: None,
+            session: None,
         }),
     }
 }
@@ -1406,4 +1493,119 @@ fn text(value: &Value, key: &str) -> String {
         .as_str()
         .unwrap_or_else(|| panic!("missing {key}: {value:#}"))
         .to_string()
+}
+
+#[test]
+fn local_sharing_uses_owned_verified_research_without_granting_source_access() {
+    use tradeassembly_runtime::ports::{ObjectOwner, ObjectScope};
+    let fixture = fixture("local-sharing-research");
+    let created = fixture
+        .service
+        .handle_http("POST", "/backtests", fixture.request.clone());
+    assert_eq!(created.status, 202, "{created:#?}");
+    let run_id = text(&created.body, "runId");
+    let completed = fixture.service.handle_http(
+        "POST",
+        "/backtests:process",
+        json!({"worker":"local-share-fixture-worker"}),
+    );
+    assert_eq!(completed.body["status"], "completed", "{completed:#?}");
+    let issuer = "https://share-fixture.example";
+    let owner = ObjectOwner {
+        issuer: issuer.into(),
+        subject: "owner".into(),
+        tenant_ref: format!("personal:{issuer}:owner"),
+    };
+    for (kind, id) in [
+        ("strategy", "strategy-1"),
+        ("backtest_run", run_id.as_str()),
+    ] {
+        fixture
+            .service
+            .runtime()
+            .object_authorization
+            .bind(
+                &ObjectScope {
+                    object_type: kind.into(),
+                    object_id: id.into(),
+                    owner: owner.clone(),
+                    parent_type: None,
+                    parent_id: None,
+                },
+                &context(&format!("share-scope-{kind}")),
+            )
+            .unwrap();
+    }
+    let alice = fixture
+        .service
+        .for_authenticated_invocation(issuer, "owner", None, None);
+    let bob = fixture
+        .service
+        .for_authenticated_invocation(issuer, "recipient", None, None);
+    let preview = alice.handle_http(
+        "POST",
+        "/product/strategies/share-workspace",
+        json!({"strategyId":"strategy-1","researchRunId":run_id}),
+    );
+    assert_eq!(preview.status, 200, "{preview:#?}");
+    assert_eq!(preview.body["researchOptions"].as_array().unwrap().len(), 1);
+    let created=alice.handle_http("POST","/product/strategies/share-snapshots/create",json!({"strategyId":"strategy-1","researchRunId":run_id,"expectedContentHash":preview.body["preview"]["contentHash"],"idempotencyKey":"owned-research-share","acknowledgeSnapshot":true,"acknowledgeRecipients":true,"recipientSubjects":["recipient"]}));
+    assert_eq!(created.status, 201, "{created:#?}");
+    let id = created.body["body"]["id"].as_str().unwrap();
+    let read = bob.handle_http(
+        "POST",
+        "/product/share-snapshots/export",
+        json!({"snapshotId":id}),
+    );
+    assert_eq!(read.status, 200, "{read:#?}");
+    assert_eq!(read.body["content"]["research"]["status"], "completed");
+    assert!(
+        read.body["content"]["research"]["simulationFillCount"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(
+        read.body["content"]["research"]["manifestHash"],
+        fixture
+            .service
+            .runtime()
+            .backtests
+            .get_run(&run_id)
+            .unwrap()
+            .unwrap()
+            .manifest_hash
+    );
+    assert_eq!(
+        bob.handle_http("GET", &format!("/backtests/{run_id}"), json!({}))
+            .status,
+        404
+    );
+    assert!(!read.body.to_string().contains("share-fixture-worker"));
+    assert!(read.body["content"].get("orders").is_none());
+    let refreshed = alice.handle_http(
+        "POST",
+        "/product/strategies/share-workspace",
+        json!({"strategyId":"strategy-1","researchRunId":run_id}),
+    );
+    assert_eq!(
+        refreshed.body["snapshots"].as_array().unwrap().len(),
+        1,
+        "{refreshed:#?}"
+    );
+    let revoked = alice.handle_http(
+        "POST",
+        "/product/strategies/share-snapshots/revoke",
+        json!({"snapshotId":id,"idempotencyKey":"revoke-owned-research"}),
+    );
+    assert_eq!(revoked.status, 200, "{revoked:#?}");
+    let denied = bob.handle_http(
+        "POST",
+        "/product/share-snapshots/export",
+        json!({"snapshotId":id}),
+    );
+    assert_eq!(
+        denied.status, 404,
+        "cached authorized response must not survive revocation: {denied:#?}"
+    );
 }

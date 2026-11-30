@@ -21,6 +21,11 @@ impl Query {
         schema_payload("strategyLibrary")
     }
 
+    async fn preview_strategy_import(&self, strategy_import_source: String) -> Value {
+        let _ = strategy_import_source;
+        schema_payload("previewStrategyImport")
+    }
+
     async fn strategy_home(&self) -> Value {
         schema_payload("strategyHome")
     }
@@ -39,6 +44,14 @@ impl Query {
 
     async fn strategy_builder(&self) -> Value {
         schema_payload("strategyBuilder")
+    }
+
+    async fn instrument_screen(&self, selection_id: String) -> Value {
+        schema_payload_with_request("instrumentScreen", json!({"selectionId": selection_id}))
+    }
+
+    async fn session_schedule(&self, occurrence_id: String) -> Value {
+        schema_payload_with_request("sessionSchedule", json!({"occurrenceId": occurrence_id}))
     }
 
     async fn strategy_contract_metadata(&self) -> Value {
@@ -89,6 +102,10 @@ impl Query {
         schema_payload("pluginsProviders")
     }
 
+    async fn entitlements(&self) -> Value {
+        schema_payload("entitlements")
+    }
+
     async fn admin_plugin_manifest_registry(&self) -> Value {
         schema_payload("adminPluginManifestRegistry")
     }
@@ -100,6 +117,19 @@ impl Query {
 
 #[Object]
 impl Mutation {
+    async fn create_instrument_screen(&self, screen: Value, idempotency_key: String) -> Value {
+        schema_payload_with_request(
+            "createInstrumentScreen",
+            json!({"screen": screen, "idempotencyKey": idempotency_key}),
+        )
+    }
+
+    async fn prepare_session_schedule(&self, schedule: Value, idempotency_key: String) -> Value {
+        schema_payload_with_request(
+            "prepareSessionSchedule",
+            json!({"schedule": schedule, "idempotencyKey": idempotency_key}),
+        )
+    }
     async fn noop(&self) -> bool {
         true
     }
@@ -158,6 +188,42 @@ impl Mutation {
 
     async fn refresh_plugin_health(&self) -> Value {
         schema_payload("refreshPluginHealth")
+    }
+
+    async fn revoke_sightline_selection(
+        &self,
+        surface_id: String,
+        selection_id: String,
+        idempotency_key: Option<String>,
+    ) -> Value {
+        schema_payload_with_request(
+            "revokeSightlineSelection",
+            json!({
+                "surfaceId": surface_id,
+                "selectionId": selection_id,
+                "idempotencyKey": idempotency_key,
+            }),
+        )
+    }
+
+    async fn deny_entitlement_override(
+        &self,
+        plugin_instance_ref: String,
+        capability: String,
+        expires_at: Option<String>,
+    ) -> Value {
+        schema_payload_with_request(
+            "denyEntitlementOverride",
+            json!({
+                "pluginInstanceRef": plugin_instance_ref,
+                "capability": capability,
+                "expiresAt": expires_at,
+            }),
+        )
+    }
+
+    async fn revoke_entitlement_override(&self, grant_id: String) -> Value {
+        schema_payload_with_request("revokeEntitlementOverride", json!({"grantId": grant_id}))
     }
 
     async fn create_strategy(&self) -> Value {
@@ -286,6 +352,28 @@ impl Mutation {
 
     async fn save_execution_config(&self) -> Value {
         schema_payload("saveExecutionConfig")
+    }
+
+    async fn control_managed_position(&self, control: Value, idempotency_key: String) -> Value {
+        schema_payload_with_request(
+            "controlManagedPosition",
+            json!({
+                "control":control, "idempotencyKey":idempotency_key
+            }),
+        )
+    }
+
+    async fn preview_managed_position_reassignment(
+        &self,
+        control: Value,
+        idempotency_key: String,
+    ) -> Value {
+        schema_payload_with_request(
+            "previewManagedPositionReassignment",
+            json!({
+                "control":control, "idempotencyKey":idempotency_key
+            }),
+        )
     }
 
     async fn activation_readiness(&self) -> Value {

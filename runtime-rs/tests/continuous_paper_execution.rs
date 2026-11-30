@@ -48,6 +48,38 @@ struct ReconciliationRequiredPluginOperations {
     delegate: LocalPluginOperations,
 }
 
+struct BlockScheduledMarketRead {
+    delegate: LocalPluginOperations,
+    entered: std::sync::mpsc::SyncSender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl VersionedPort for BlockScheduledMarketRead {
+    fn descriptors(&self) -> Vec<PortDescriptor> {
+        self.delegate.descriptors()
+    }
+}
+
+impl PluginOperationPort for BlockScheduledMarketRead {
+    fn invoke(
+        &self,
+        request: &PluginOperationRequest,
+        context: &SideEffectContext,
+    ) -> Result<PluginOperationResponse, String> {
+        if request.operation_id == "marketdata.bars.read_v1"
+            && request.evaluation_tick_id.starts_with("scheduler-")
+        {
+            self.entered.send(()).map_err(|error| error.to_string())?;
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(12))
+                .map_err(|error| error.to_string())?;
+        }
+        self.delegate.invoke(request, context)
+    }
+}
+
 struct LegacyReceiptUntilRekeyPluginOperations {
     delegate: LocalPluginOperations,
     original_key: Mutex<Option<String>>,
@@ -296,61 +328,57 @@ fn service_with_one_broker_failure(
     db: &str,
     failure_point: BrokerFailurePoint,
 ) -> (TradeAssemblyService, Arc<AtomicUsize>) {
-    let mut runtime = tradeassembly_runtime::adapters::local::test_runtime(db.to_string());
     let broker_calls = Arc::new(AtomicUsize::new(0));
-    runtime.plugin_operations = Arc::new(FailOncePluginOperations {
-        delegate: LocalPluginOperations::new(Arc::clone(&runtime.storage)),
-        failure_point,
-        failed: AtomicBool::new(false),
-        broker_calls: Arc::clone(&broker_calls),
+    let service = TradeAssemblyService::test_local_with_explicit_execution_adapter(db, |runtime| {
+        runtime.plugin_operations = Arc::new(FailOncePluginOperations {
+            delegate: LocalPluginOperations::new(Arc::clone(&runtime.storage)),
+            failure_point,
+            failed: AtomicBool::new(false),
+            broker_calls: Arc::clone(&broker_calls),
+        });
     });
-    (
-        TradeAssemblyService::from_runtime(db.to_string(), runtime),
-        broker_calls,
-    )
+    (service, broker_calls)
 }
 
 fn service_with_market_corruption(
     db: &str,
     corruption: MarketEvidenceCorruption,
 ) -> TradeAssemblyService {
-    let mut runtime = tradeassembly_runtime::adapters::local::test_runtime(db.to_string());
-    runtime.plugin_operations = Arc::new(InvalidMarketEvidencePluginOperations {
-        delegate: LocalPluginOperations::new(Arc::clone(&runtime.storage)),
-        corruption,
-    });
-    TradeAssemblyService::from_runtime(db.to_string(), runtime)
+    TradeAssemblyService::test_local_with_explicit_execution_adapter(db, |runtime| {
+        runtime.plugin_operations = Arc::new(InvalidMarketEvidencePluginOperations {
+            delegate: LocalPluginOperations::new(Arc::clone(&runtime.storage)),
+            corruption,
+        });
+    })
 }
 
 fn service_with_risk_ordering_assertion(db: &str) -> (TradeAssemblyService, Arc<AtomicBool>) {
-    let mut runtime = tradeassembly_runtime::adapters::local::test_runtime(db.to_string());
     let observed = Arc::new(AtomicBool::new(false));
-    runtime.plugin_operations = Arc::new(RiskOrderingPluginOperations {
-        delegate: LocalPluginOperations::new(Arc::clone(&runtime.storage)),
-        storage: Arc::clone(&runtime.storage),
-        observed_pre_submission_reservation: Arc::clone(&observed),
+    let service = TradeAssemblyService::test_local_with_explicit_execution_adapter(db, |runtime| {
+        runtime.plugin_operations = Arc::new(RiskOrderingPluginOperations {
+            delegate: LocalPluginOperations::new(Arc::clone(&runtime.storage)),
+            storage: Arc::clone(&runtime.storage),
+            observed_pre_submission_reservation: Arc::clone(&observed),
+        });
     });
-    (
-        TradeAssemblyService::from_runtime(db.to_string(), runtime),
-        observed,
-    )
+    (service, observed)
 }
 
 fn service_with_reconciliation_required_order(db: &str) -> TradeAssemblyService {
-    let mut runtime = tradeassembly_runtime::adapters::local::test_runtime(db.to_string());
-    runtime.plugin_operations = Arc::new(ReconciliationRequiredPluginOperations {
-        delegate: LocalPluginOperations::new(Arc::clone(&runtime.storage)),
-    });
-    TradeAssemblyService::from_runtime(db.to_string(), runtime)
+    TradeAssemblyService::test_local_with_explicit_execution_adapter(db, |runtime| {
+        runtime.plugin_operations = Arc::new(ReconciliationRequiredPluginOperations {
+            delegate: LocalPluginOperations::new(Arc::clone(&runtime.storage)),
+        });
+    })
 }
 
 fn service_with_legacy_receipt_until_rekey(db: &str) -> TradeAssemblyService {
-    let mut runtime = tradeassembly_runtime::adapters::local::test_runtime(db.to_string());
-    runtime.plugin_operations = Arc::new(LegacyReceiptUntilRekeyPluginOperations {
-        delegate: LocalPluginOperations::new(Arc::clone(&runtime.storage)),
-        original_key: Mutex::new(None),
-    });
-    TradeAssemblyService::from_runtime(db.to_string(), runtime)
+    TradeAssemblyService::test_local_with_explicit_execution_adapter(db, |runtime| {
+        runtime.plugin_operations = Arc::new(LegacyReceiptUntilRekeyPluginOperations {
+            delegate: LocalPluginOperations::new(Arc::clone(&runtime.storage)),
+            original_key: Mutex::new(None),
+        });
+    })
 }
 
 fn execution_event_hash(event: &Value) -> String {
@@ -489,6 +517,16 @@ fn activate_strategy(
     symbol: &str,
     suffix: &str,
 ) -> Value {
+    activate_strategy_with_interval(service, strategy_id, symbol, suffix, 60)
+}
+
+fn activate_strategy_with_interval(
+    service: &TradeAssemblyService,
+    strategy_id: &str,
+    symbol: &str,
+    suffix: &str,
+    interval_seconds: u64,
+) -> Value {
     let saved = service.handle_http(
         "POST",
         "/product/strategy-execution-configs/save",
@@ -497,6 +535,7 @@ fn activate_strategy(
             "mode": "paper",
             "providerRef": "sim",
             "symbol": symbol,
+            "schedulerIntervalSeconds": interval_seconds,
             "riskLimits": {
                 "max_notional": 25.0,
                 "max_order_quantity": 0.00017,
@@ -670,7 +709,7 @@ fn orders_for_activation(service: &TradeAssemblyService, activation_id: &str) ->
 fn source_bound_sim_bars_compile_the_published_spec_and_record_factual_decisions() {
     let db = test_db("source-bound-decisions");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let activation = activate(&service, "source-bound-decisions");
 
     let no_signal = evaluate_tick(
@@ -706,10 +745,59 @@ fn source_bound_sim_bars_compile_the_published_spec_and_record_factual_decisions
 }
 
 #[test]
+fn explicit_evaluation_cannot_bypass_the_scheduled_occurrence_lease() {
+    let db = test_db("direct-tick-contends-with-scheduler");
+    let _ = std::fs::remove_file(&db);
+    let mut runtime = tradeassembly_runtime::adapters::local::test_runtime(db.clone());
+    let (entered, scheduled) = std::sync::mpsc::sync_channel(1);
+    let (release, wait) = std::sync::mpsc::sync_channel(1);
+    runtime.plugin_operations = Arc::new(BlockScheduledMarketRead {
+        delegate: LocalPluginOperations::new(Arc::clone(&runtime.storage)),
+        entered,
+        release: Mutex::new(wait),
+    });
+    let service = TradeAssemblyService::from_runtime(db, runtime);
+    let activation = activate(&service, "direct-tick-contends-with-scheduler");
+    let activation_id = activation["activationId"].as_str().unwrap();
+    scheduled
+        .recv_timeout(std::time::Duration::from_secs(8))
+        .unwrap();
+    let lease = service
+        .runtime()
+        .leases
+        .current(&format!("execution-tick:{activation_id}:1"))
+        .unwrap()
+        .expect("scheduled worker holds the occurrence");
+    assert!(lease.expires_at_ms > service.runtime().clock.now_ms());
+
+    let response = evaluate_tick(
+        &service,
+        &activation,
+        "competing-explicit-tick",
+        1,
+        source_bound_sim_bar(
+            &activation,
+            "contended-market-bar",
+            101.0,
+            1_784_000_060_000,
+        ),
+    );
+    let order_count_before_release = orders_for_activation(&service, activation_id).len();
+    release.send(()).unwrap();
+    assert_eq!(response.status, 503, "{}", response.body);
+    assert_eq!(
+        response.body["error"]["code"],
+        "execution_occurrence_contended"
+    );
+    assert_eq!(response.body["error"]["retryable"], true);
+    assert_eq!(order_count_before_release, 0);
+}
+
+#[test]
 fn configured_quantity_and_tick_identity_control_the_single_sim_order() {
     let db = test_db("quantity-and-idempotency");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let activation = activate(&service, "quantity-and-idempotency");
     let observation =
         source_bound_sim_bar(&activation, "sim-bar-true-entry", 101.0, 1_784_000_060_000);
@@ -831,7 +919,7 @@ fn configured_quantity_and_tick_identity_control_the_single_sim_order() {
 fn caller_supplied_market_observation_without_durable_plugin_receipt_fails_closed() {
     let db = test_db("forged-observation");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let activation = activate(&service, "forged-observation");
     let activation_id = activation["activationId"].as_str().expect("activation id");
     let forged = source_bound_sim_bar(&activation, "forged-market-event", 101.0, 1_784_000_060_000);
@@ -895,6 +983,12 @@ fn risk_reservation_is_durable_before_broker_plugin_submission() {
         1,
         "the order must have exactly one durable reservation"
     );
+    let risk = service.handle_http("GET", "/risk/status", json!({}));
+    assert_eq!(
+        risk.body["activeCount"], 0,
+        "accounted full fill is no longer pending order risk"
+    );
+    assert_eq!(risk.body["activeNotional"], 0.0);
 }
 
 #[test]
@@ -926,6 +1020,12 @@ fn plugin_reconciliation_required_outcome_never_becomes_a_fill() {
     let orders = orders_for_activation(&service, activation_id);
     assert_eq!(orders.len(), 1, "{orders:#?}");
     assert_eq!(orders[0]["status"], "reconciliation_required");
+    let risk = service.handle_http("GET", "/risk/status", json!({}));
+    assert_eq!(
+        risk.body["activeCount"], 1,
+        "uncertain effect remains reserved"
+    );
+    assert!(risk.body["activeNotional"].is_null());
     assert!(namespace_values(&service, "positions").is_empty());
     let reconciliation = service
         .runtime()
@@ -941,7 +1041,7 @@ fn plugin_reconciliation_required_outcome_never_becomes_a_fill() {
 fn restart_resumes_the_activation_from_its_durable_checkpoint() {
     let db = test_db("restart-checkpoint");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let activation = activate(&service, "restart-checkpoint");
     let first = evaluate_tick(
         &service,
@@ -959,7 +1059,7 @@ fn restart_resumes_the_activation_from_its_durable_checkpoint() {
     let checkpoint_id = first.body["body"]["checkpoint"]["checkpointId"].clone();
     let checkpoint_hash = first.body["body"]["checkpoint"]["checkpointHash"].clone();
 
-    let restarted = TradeAssemblyService::test_local(&db);
+    let restarted = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let resumed = evaluate_tick(
         &restarted,
         &activation,
@@ -988,7 +1088,7 @@ fn restart_resumes_the_activation_from_its_durable_checkpoint() {
 fn resume_restarts_a_deliberately_stopped_activation_and_its_scheduler() {
     let db = test_db("resume-stopped-activation");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let activation = activate(&service, "resume-stopped-activation");
     let activation_id = activation["activationId"].as_str().expect("activation id");
 
@@ -1030,7 +1130,7 @@ fn resume_restarts_a_deliberately_stopped_activation_and_its_scheduler() {
 fn malformed_or_unbound_plugin_evidence_fails_closed_before_any_order_intent() {
     let db = test_db("plugin-evidence-fails-closed");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let activation = activate(&service, "plugin-evidence-fails-closed");
     let activation_id = activation["activationId"].as_str().expect("activation id");
 
@@ -1056,7 +1156,7 @@ fn malformed_or_unbound_plugin_evidence_fails_closed_before_any_order_intent() {
 fn entry_controls_do_not_suppress_exits_and_stop_after_flat_is_durable() {
     let db = test_db("entry-controls");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let activation = activate(&service, "entry-controls");
     let activation_id = activation["activationId"].as_str().expect("activation id");
 
@@ -1171,7 +1271,7 @@ fn entry_controls_do_not_suppress_exits_and_stop_after_flat_is_durable() {
 
     let durable_positions = positions.clone();
     drop(service);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let recovered = namespace_values(&service, "positions")
         .into_iter()
         .filter(|position| position["activation_id"] == activation_id)
@@ -1197,7 +1297,7 @@ fn entry_controls_do_not_suppress_exits_and_stop_after_flat_is_durable() {
 fn activation_tick_watch_reconciliation_and_hash_chain_are_durable() {
     let db = test_db("durable-records-and-hash-chain");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let activation = activate(&service, "durable-records-and-hash-chain");
     let activation_id = activation["activationId"].as_str().expect("activation id");
     let correlation_id = activation["run"]["correlationId"]
@@ -1295,7 +1395,7 @@ fn activation_tick_watch_reconciliation_and_hash_chain_are_durable() {
 fn concurrent_execution_events_append_without_overwrite_or_hash_chain_break() {
     let db = test_db("concurrent-event-append");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let activation = activate(&service, "concurrent-event-append");
     let activation_id = activation["activationId"]
         .as_str()
@@ -1353,7 +1453,7 @@ fn concurrent_execution_events_append_without_overwrite_or_hash_chain_break() {
 fn capability_drift_pauses_before_order_submission_and_records_the_blocked_tick() {
     let db = test_db("capability-drift");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let activation = activate(&service, "capability-drift");
     let activation_id = activation["activationId"].as_str().expect("activation id");
 
@@ -1509,7 +1609,7 @@ fn capability_drift_pauses_before_order_submission_and_records_the_blocked_tick(
 fn scheduler_fail_closed_cycle_advances_without_effects_and_recovers_next_cycle() {
     let db = test_db("capability-drift-scheduler-recovery");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let activation = activate(&service, "capability-drift-scheduler-recovery");
     let activation_id = activation["activationId"].as_str().expect("activation id");
     let run_id = activation["executionRunId"]
@@ -1640,7 +1740,7 @@ fn scheduler_fail_closed_cycle_advances_without_effects_and_recovers_next_cycle(
 fn saving_execution_config_materializes_the_seed_strategy_version() {
     let db = test_db("materialized-seed-version");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     assert!(namespace_values(&service, "strategy_versions").is_empty());
 
     let activation = activate(&service, "materialized-seed-version");
@@ -1658,7 +1758,7 @@ fn saving_execution_config_materializes_the_seed_strategy_version() {
 fn risk_and_reconciliation_blocks_are_factual_terminal_decisions() {
     let db = test_db("risk-and-reconciliation-blocks");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let activation = activate_with_risk(&service, "risk-and-reconciliation-blocks", 0.001, 0.00017);
     let activation_id = activation["activationId"].as_str().expect("activation id");
 
@@ -1748,7 +1848,7 @@ fn risk_and_reconciliation_blocks_are_factual_terminal_decisions() {
 fn distinct_strategies_symbols_checkpoints_and_order_identities_never_share_state() {
     let db = test_db("strategy-symbol-isolation");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let btc = activate(&service, "strategy-symbol-isolation-btc");
     let eth_strategy = duplicate_published_strategy(&service, "ETH continuous paper", "ETH/USD");
     let eth = activate_strategy(
@@ -1836,7 +1936,7 @@ fn distinct_strategies_symbols_checkpoints_and_order_identities_never_share_stat
 fn bounded_virtual_time_soak_survives_restart_without_duplicate_side_effects() {
     let db = test_db("virtual-time-soak");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let activation = activate(&service, "virtual-time-soak");
     let activation_id = activation["activationId"].as_str().expect("activation id");
     let correlation_id = activation["run"]["correlationId"]
@@ -1863,7 +1963,7 @@ fn bounded_virtual_time_soak_survives_restart_without_duplicate_side_effects() {
     );
     drop(service);
 
-    let restarted = TradeAssemblyService::test_local(&db);
+    let restarted = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let second_half = restarted.handle_http_from_source(
         "scheduler",
         "POST",
@@ -1957,7 +2057,7 @@ fn bounded_virtual_time_soak_survives_restart_without_duplicate_side_effects() {
 fn continuous_and_session_calendars_gate_evaluation_from_bound_event_time() {
     let db = test_db("calendar-gating");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
 
     let continuous = activate(&service, "calendar-continuous");
     let weekend_ms = 1_784_991_600_000_i64;
@@ -2261,7 +2361,7 @@ fn broker_failures_before_and_after_submission_recover_the_same_order_by_reconci
 }
 
 #[test]
-fn active_activation_reconciles_a_legacy_receipt_without_operator_intervention() {
+fn unverifiable_legacy_receipt_stays_paused_without_a_rekeyed_submission() {
     let db = test_db("legacy-receipt-reconciliation");
     let _ = std::fs::remove_file(&db);
     let service = service_with_legacy_receipt_until_rekey(&db);
@@ -2288,7 +2388,7 @@ fn active_activation_reconciles_a_legacy_receipt_without_operator_intervention()
         .expect("required reconciliation state");
     assert_eq!(required["state"], "required");
 
-    let recovered = service.handle_http_from_source(
+    let repolled = service.handle_http_from_source(
         "scheduler",
         "POST",
         "/scheduler/run",
@@ -2299,9 +2399,13 @@ fn active_activation_reconciles_a_legacy_receipt_without_operator_intervention()
             "leaseTtlSeconds": 30,
         }),
     );
-    assert_eq!(recovered.status, 200, "{:#}", recovered.body);
-    assert_eq!(recovered.body["body"]["ticks"][0]["status"], "idle");
-    assert_eq!(recovered.body["body"]["ticks"][1]["status"], "complete");
+    assert_eq!(repolled.status, 200, "{:#}", repolled.body);
+    assert_eq!(repolled.body["body"]["ticks"][0]["status"], "idle");
+    assert_eq!(
+        repolled.body["body"]["ticks"][1]["reason"], "broker_reconciliation_failed",
+        "{:#}",
+        repolled.body
+    );
 
     let reconciliation = service
         .runtime()
@@ -2309,8 +2413,8 @@ fn active_activation_reconciles_a_legacy_receipt_without_operator_intervention()
         .get_json("execution_reconciliation", activation_id)
         .expect("read reconciliation")
         .expect("reconciliation state");
-    assert_eq!(reconciliation["state"], "clear");
-    assert_eq!(reconciliation["newEntriesPaused"], false);
+    assert_eq!(reconciliation["state"], "required");
+    assert_eq!(reconciliation["newEntriesPaused"], true);
     let run = service
         .runtime()
         .storage
@@ -2318,17 +2422,22 @@ fn active_activation_reconciles_a_legacy_receipt_without_operator_intervention()
         .expect("read run")
         .expect("execution run");
     assert_eq!(run["state"], "active");
-    assert_eq!(run["paperPositionMicros"], 170);
-    assert!(namespace_values(&service, "plugin_operation_receipts")
-        .iter()
-        .any(|receipt| receipt["schemaRef"] == "schema://broker/order-receipt@1"));
+    assert!(namespace_values(&service, "positions").is_empty());
+    let orders = orders_for_activation(&service, activation_id);
+    assert_eq!(orders.len(), 1, "{orders:#?}");
+    assert_eq!(orders[0]["status"], "submission_failed");
+    let receipts = namespace_values(&service, "plugin_operation_receipts")
+        .into_iter()
+        .filter(|receipt| receipt["schemaRef"] == "schema://broker/order-receipt@1")
+        .collect::<Vec<_>>();
+    assert_eq!(receipts.len(), 1, "{receipts:#?}");
 }
 
 #[test]
 fn expired_worker_lease_transfers_one_tick_and_one_side_effect_to_the_new_owner() {
     let db = test_db("lease-transfer");
     let _ = std::fs::remove_file(&db);
-    let service = TradeAssemblyService::test_local(&db);
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(&db);
     let activation = activate(&service, "lease-transfer");
     let activation_id = activation["activationId"].as_str().expect("activation id");
     let now_ms = service.runtime().clock.now_ms();
@@ -2388,4 +2497,110 @@ fn expired_worker_lease_transfers_one_tick_and_one_side_effect_to_the_new_owner(
     assert_eq!(attempts[0]["owner"], "worker-recovery");
     assert_eq!(attempts[0]["state"], "completed");
     assert_eq!(orders_for_activation(&service, activation_id).len(), 1);
+}
+
+fn two_background_deployments_progress(reopen: bool) {
+    let suffix = if reopen {
+        "two-background-reopen"
+    } else {
+        "two-background-start"
+    };
+    let db = test_db(suffix);
+    let _ = std::fs::remove_file(&db);
+    let setup = if reopen {
+        TradeAssemblyService::test_local_with_explicit_execution_driver(&db)
+    } else {
+        TradeAssemblyService::test_local(&db)
+    };
+    let first = activate_strategy_with_interval(
+        &setup,
+        "strat_local_btc_demo",
+        "BTC/USD",
+        &format!("{suffix}-first"),
+        1,
+    );
+    let strategy = duplicate_published_strategy(&setup, suffix, "BTC/USD");
+    let second = activate_strategy_with_interval(
+        &setup,
+        &strategy,
+        "BTC/USD",
+        &format!("{suffix}-second"),
+        1,
+    );
+    let ids = [
+        first["activationId"].as_str().unwrap().to_owned(),
+        second["activationId"].as_str().unwrap().to_owned(),
+    ];
+    let service = if reopen {
+        drop(setup);
+        TradeAssemblyService::test_local(&db)
+    } else {
+        setup
+    };
+    let cycle = |id: &str| {
+        service
+            .runtime()
+            .storage
+            .get_json("execution_runs", &format!("run_{id}"))
+            .unwrap()
+            .unwrap()["cycle"]
+            .as_u64()
+            .unwrap_or(0)
+    };
+    let baseline = [cycle(&ids[0]), cycle(&ids[1])];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    while (cycle(&ids[0]) < baseline[0] + 2 || cycle(&ids[1]) < baseline[1] + 2)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let observed = [cycle(&ids[0]), cycle(&ids[1])];
+    let stopped = service.handle_http(
+        "POST",
+        "/product/strategy-execution-activations/control",
+        json!({"activationId":ids[0],"action":"stop"}),
+    );
+    let second_before = cycle(&ids[1]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while cycle(&ids[1]) <= second_before && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let second_after = cycle(&ids[1]);
+    let state_first = service
+        .runtime()
+        .storage
+        .get_json("scheduler_state", &ids[0])
+        .unwrap();
+    let state_second = service
+        .runtime()
+        .storage
+        .get_json("scheduler_state", &ids[1])
+        .unwrap();
+    // Stop both workers before assertions, including on a regression failure.
+    service.handle_http(
+        "POST",
+        "/product/strategy-execution-activations/control",
+        json!({"activationId":ids[1],"action":"stop"}),
+    );
+    assert_eq!(stopped.status, 200);
+    assert!(
+        observed[0] >= baseline[0] + 2 && observed[1] >= baseline[1] + 2,
+        "both deployments must advance: baseline={baseline:?}, observed={observed:?}"
+    );
+    assert!(
+        second_after > second_before,
+        "stopping one deployment must leave the other running"
+    );
+    assert_eq!(state_first.unwrap()["running"], false);
+    assert_eq!(state_second.unwrap()["running"], true);
+}
+
+#[test]
+fn two_background_deployments_continue_after_second_start() {
+    two_background_deployments_progress(false);
+}
+
+#[test]
+fn restart_resumes_both_background_deployments() {
+    two_background_deployments_progress(true);
 }

@@ -12,9 +12,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 mod agent_deployment;
+mod agent_orders;
 mod attribution_journal;
 mod backtest;
+mod backtest_batches;
 pub mod backtest_lifecycle;
+pub(crate) mod backtest_recomputations;
 mod broker_onboarding;
 mod broker_recovery;
 mod capability_graph;
@@ -23,25 +26,52 @@ pub mod connected_runner;
 mod contracts;
 pub mod core_runner;
 mod credentials;
+pub(crate) mod data_binding;
+pub mod data_captures;
+pub mod data_collections;
+pub mod data_evaluation;
+pub mod data_plans;
+pub mod data_recipes;
+pub mod data_runner;
+pub mod data_strategy;
 mod dataset_ingestion;
+mod dataset_projections;
+mod default_free_plugins;
 mod derivatives;
 mod execution;
+mod research_admission;
+pub(crate) use execution::read_scheduler_handoff;
+mod external_agent_session;
 mod external_broker_evidence;
 mod fill_quality;
+mod graph_metadata;
+pub(crate) mod indicator_context;
+pub mod instrument_screens;
 mod journal_view;
 mod lifecycle_calendar;
 mod live_authorization;
+pub(crate) mod managed_data_streams;
+pub(crate) mod managed_stream_evaluation;
+pub mod management_windows;
 mod marketdata;
 mod object_authorization;
 mod onboarding;
+pub mod option_selections;
 mod options;
+pub mod order_plans;
 mod orders;
+mod original_cycle_recovery;
+mod package_validation;
 pub mod paper_runner;
 mod plugin_lifecycle;
 mod plugin_oauth;
 mod positions;
 mod providers;
+pub mod public_workspace;
 pub mod reach;
+pub mod reach_data;
+pub mod reach_data_consumer;
+pub mod reach_data_proofs;
 mod replay;
 mod research;
 mod research_notebook;
@@ -49,8 +79,13 @@ mod risk;
 mod robustness;
 pub mod robustness_lifecycle;
 mod scheduler;
+pub mod selection_plans;
+pub mod session_dispatch;
+pub mod session_schedules;
+mod sharing;
 mod sightline;
 mod strategy;
+pub(crate) mod typed_backtest;
 mod workers;
 mod workspace;
 
@@ -253,8 +288,18 @@ pub struct TradeAssemblyService {
     runtime_manifest: Option<ResolvedRuntimeManifest>,
     invocation_principal: Option<auth::SessionPrincipal>,
     oauth_config: Option<RuntimeConfig>,
+    connection_profile: Option<crate::connection_profile::ConnectionProfile>,
+    hosted_oauth_actor: Option<String>,
     invocation_actor_kind: &'static str,
     agent_mcp_execution_context: Option<crate::agent_runner::VerifiedAgentMcpExecutionContext>,
+    // Private, one-public-request lifetime; never serialized or shared by roots.
+    data_step_request: Option<Arc<data_evaluation::DataStepRequest>>,
+    // Immutable package metadata only, scoped to one pure validation callback.
+    package_validation_round: bool,
+    graph_metadata: Option<Arc<graph_metadata::GraphMetadata>>,
+    // Restrictive, in-memory worker provenance; never caller supplied or stored.
+    background_worker_job: Option<String>,
+    automatic_execution_worker: bool,
 }
 
 impl fmt::Debug for TradeAssemblyService {
@@ -273,6 +318,35 @@ impl Default for TradeAssemblyService {
 }
 
 impl TradeAssemblyService {
+    pub(crate) fn cancel_broker_connection_attempt(
+        &self,
+        instance: &str,
+        connection: &str,
+    ) -> Result<(), String> {
+        plugin_oauth::cancel_attempt(self, instance, connection)
+    }
+    pub(crate) fn broker_connection_descriptor(&self, instance: &str) -> Result<Value, String> {
+        let record = plugin_lifecycle::require_instance(self, instance)
+            .map_err(|_| "onboarding_instance_unavailable")?;
+        let manifest = plugin_lifecycle::get_manifest(
+            self,
+            record["pluginRef"]
+                .as_str()
+                .ok_or("onboarding_plugin_unavailable")?,
+        );
+        Ok(manifest.body["manifest"]["configuration"]["oauth"].clone())
+    }
+    pub(crate) fn with_hosted_connection(
+        mut self,
+        config: RuntimeConfig,
+        actor: String,
+        profile: Option<crate::connection_profile::ConnectionProfile>,
+    ) -> Self {
+        self.oauth_config = Some(config);
+        self.hosted_oauth_actor = Some(actor);
+        self.connection_profile = profile;
+        self
+    }
     pub fn new(db: impl Into<String>) -> Self {
         Self::local(db)
     }
@@ -307,11 +381,19 @@ impl TradeAssemblyService {
             db,
             runtime_manifest: Some(manifest),
             oauth_config: Some(config),
+            connection_profile: None,
+            hosted_oauth_actor: None,
             invocation_principal: None,
             invocation_actor_kind: "user",
             agent_mcp_execution_context: None,
+            data_step_request: None,
+            package_validation_round: false,
+            graph_metadata: None,
+            background_worker_job: None,
+            automatic_execution_worker: true,
         };
         execution::resume_local_scheduler_workers(&service);
+        session_dispatch::resume_local_workers(&service);
         service
     }
 
@@ -319,7 +401,30 @@ impl TradeAssemblyService {
     pub fn test_local(db: impl Into<String>) -> Self {
         let db = db.into();
         assert_test_database_is_owned(&db);
-        Self::test_local_with_config(RuntimeConfig::local(db))
+        Self::test_local_with_config(RuntimeConfig::local(db), true)
+    }
+
+    /// Construct an owned fixture that drives scheduler notices and observations explicitly.
+    #[doc(hidden)]
+    pub fn test_local_with_explicit_execution_driver(db: impl Into<String>) -> Self {
+        let db = db.into();
+        assert_test_database_is_owned(&db);
+        Self::test_local_with_config(RuntimeConfig::local(db), false)
+    }
+
+    /// Register an owned fixture before configuring its explicit driver and adapters.
+    #[doc(hidden)]
+    pub fn test_local_with_explicit_execution_adapter(
+        db: impl Into<String>,
+        configure: impl FnOnce(&mut ServiceRuntime),
+    ) -> Self {
+        let db = db.into();
+        assert_test_database_is_owned(&db);
+        let mut runtime = crate::adapters::local::test_runtime(db.clone());
+        configure(&mut runtime);
+        let mut service = Self::from_runtime(db, runtime);
+        service.automatic_execution_worker = false;
+        service
     }
 
     /// Mint a bounded cross-process fixture handoff for an already-owned test
@@ -333,7 +438,7 @@ impl TradeAssemblyService {
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let identity = test_database_identity(&metadata);
+        let identity = test_database_identity(&metadata, &path);
         if registry.get(&path) != Some(&identity) {
             return Err("test_database_handoff_requires_owned_fixture".to_string());
         }
@@ -370,6 +475,17 @@ impl TradeAssemblyService {
         token: impl AsRef<str>,
     ) -> Result<Self, String> {
         let db = db.into();
+        Self::register_test_local_handoff(&db, token)?;
+        Ok(Self::test_local(db))
+    }
+
+    /// Verify fixture ownership without constructing a runtime or starting workers.
+    #[doc(hidden)]
+    pub fn register_test_local_handoff(
+        db: impl Into<String>,
+        token: impl AsRef<str>,
+    ) -> Result<(), String> {
+        let db = db.into();
         let path = test_database_path(&db)?;
         let metadata = std::fs::metadata(&path).map_err(|_| "test_database_unavailable")?;
         let sidecar = test_database_handoff_path(&path);
@@ -391,7 +507,7 @@ impl TradeAssemblyService {
         let expected = format!("sha256:{:x}", Sha256::digest(token.as_ref().as_bytes()));
         if record["dbPath"] != path.to_string_lossy().to_string()
             || record["tokenHash"] != expected
-            || record["identity"] != json!(test_database_identity(&metadata))
+            || record["identity"] != json!(test_database_identity(&metadata, &path))
         {
             return Err("test_database_handoff_invalid".to_string());
         }
@@ -399,9 +515,10 @@ impl TradeAssemblyService {
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        registry.insert(path, test_database_identity(&metadata));
+        let identity = test_database_identity(&metadata, &path);
+        registry.insert(path, identity);
         drop(registry);
-        Ok(Self::test_local(db))
+        Ok(())
     }
 
     #[doc(hidden)]
@@ -410,10 +527,10 @@ impl TradeAssemblyService {
         assert_test_database_is_owned(&db);
         let mut config = RuntimeConfig::local(db);
         config.plugin_sandbox_allow_local_egress = true;
-        Self::test_local_with_config(config)
+        Self::test_local_with_config(config, true)
     }
 
-    fn test_local_with_config(config: RuntimeConfig) -> Self {
+    fn test_local_with_config(config: RuntimeConfig, automatic_execution_worker: bool) -> Self {
         broker_onboarding::initialize_process_observation();
         let mut config = config;
         config.oidc_profile = "oidc_test".to_string();
@@ -441,9 +558,16 @@ impl TradeAssemblyService {
             db,
             runtime_manifest: Some(manifest),
             oauth_config: Some(config),
+            connection_profile: None,
+            hosted_oauth_actor: None,
             invocation_principal: None,
             invocation_actor_kind: "user",
             agent_mcp_execution_context: None,
+            data_step_request: None,
+            package_validation_round: false,
+            graph_metadata: None,
+            background_worker_job: None,
+            automatic_execution_worker,
         };
         execution::resume_local_scheduler_workers(&service);
         service
@@ -453,6 +577,12 @@ impl TradeAssemblyService {
         let service = Self::from_config_without_local_scheduler_resume(config)?;
         service.resume_local_scheduler_workers();
         Ok(service)
+    }
+
+    /// Explicit bounded-computation host: opening it does not resume existing
+    /// scheduler workers. This factory does not authenticate or grant permission.
+    pub fn from_config_data_only(config: RuntimeConfig) -> Result<Self, String> {
+        Self::from_config_without_local_scheduler_resume(config)
     }
 
     pub(crate) fn from_config_without_local_scheduler_resume(
@@ -472,9 +602,16 @@ impl TradeAssemblyService {
             runtime: Arc::new(runtime),
             runtime_manifest: Some(manifest),
             oauth_config: Some(config),
+            connection_profile: None,
+            hosted_oauth_actor: None,
             invocation_principal: None,
             invocation_actor_kind: "user",
             agent_mcp_execution_context: None,
+            data_step_request: None,
+            package_validation_round: false,
+            graph_metadata: None,
+            background_worker_job: None,
+            automatic_execution_worker: true,
         })
     }
 
@@ -485,6 +622,7 @@ impl TradeAssemblyService {
             .is_some_and(|manifest| manifest.profile == "local")
         {
             execution::resume_local_scheduler_workers(self);
+            session_dispatch::resume_local_workers(self);
         }
     }
 
@@ -495,10 +633,23 @@ impl TradeAssemblyService {
             runtime: Arc::new(runtime),
             runtime_manifest: None,
             oauth_config: None,
+            connection_profile: None,
+            hosted_oauth_actor: None,
             invocation_principal: None,
             invocation_actor_kind: "user",
             agent_mcp_execution_context: None,
+            data_step_request: None,
+            package_validation_round: false,
+            graph_metadata: None,
+            background_worker_job: None,
+            automatic_execution_worker: true,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_runtime(mut self, runtime: ServiceRuntime) -> Self {
+        self.runtime = Arc::new(runtime);
+        self
     }
 
     pub fn for_authenticated_invocation(
@@ -622,6 +773,15 @@ impl TradeAssemblyService {
             .collect()
     }
 
+    fn retain_command_response(envelope: &control_plane::ControlPlaneCommandEnvelope) -> bool {
+        // These reads always reproject consent. The command receipt records
+        // the audit status without retaining a copy of selected context.
+        !matches!(
+            envelope.command_name.as_str(),
+            "sightline.context.get" | "sightline.session.get"
+        )
+    }
+
     fn complete_prepared_command_with_body(
         &self,
         envelope: &Option<control_plane::ControlPlaneCommandEnvelope>,
@@ -634,7 +794,7 @@ impl TradeAssemblyService {
                 self.runtime.finance_authority.as_ref(),
                 envelope,
                 status,
-                body,
+                body.filter(|_| Self::retain_command_response(envelope)),
             )?;
         }
         Ok(())
@@ -796,6 +956,14 @@ impl TradeAssemblyService {
             Ok(claims) => claims,
             Err(_) => return Err(ServiceResponse::unauthorized("studio_identity_invalid")),
         };
+        // Typed execution and background work resolve this exact verified actor.
+        // Project only authenticated claims; never synthesize or extend expiry.
+        self.register_verified_invocation_identity(
+            &claims.subject,
+            &claims,
+            self.runtime.clock.now_ms(),
+        )
+        .map_err(|_| ServiceResponse::unauthorized("studio_identity_projection_unavailable"))?;
         let principal = auth::SessionPrincipal {
             provider: "oidc".to_string(),
             issuer: claims.issuer,
@@ -818,6 +986,167 @@ impl TradeAssemblyService {
         Ok((service, session))
     }
 
+    /// The browser operation is bound by durable, non-secret intent. Credential
+    /// values go only to the owning custody adapter, never into a command hash.
+    pub(crate) fn store_browser_onboarding_credentials(
+        &self,
+        instance_ref: &str,
+        onboarding_id: &str,
+        package_sha256: &str,
+        prior_revision_ref: &str,
+        credentials: Value,
+    ) -> ServiceResponse {
+        self.store_browser_local_credentials(
+            instance_ref,
+            onboarding_id,
+            package_sha256,
+            prior_revision_ref,
+            credentials,
+            "api-keys",
+        )
+    }
+
+    /// Serialize restoration with normal OAuth handoffs. Even expired or
+    /// ambiguous unacknowledged handoffs require explicit cancellation first.
+    pub(crate) fn saved_paper_token_lock(
+        &self,
+        instance_ref: &str,
+    ) -> Result<std::fs::File, String> {
+        let lock = plugin_oauth::oauth_lock(self).map_err(str::to_owned)?;
+        let attempts = self
+            .runtime
+            .storage
+            .list_json("plugin_oauth_attempts")
+            .map_err(|_| "onboarding_oauth_state_unavailable")?;
+        if attempts.iter().any(|(_, attempt)| {
+            attempt["instanceRef"] == instance_ref
+                && attempt["invalidated"] != true
+                && attempt["acknowledged"] != true
+        }) {
+            return Err("onboarding_oauth_pending".into());
+        }
+        Ok(lock)
+    }
+
+    pub(crate) fn store_browser_saved_paper_token(
+        &self,
+        instance_ref: &str,
+        onboarding_id: &str,
+        package_sha256: &str,
+        prior_revision_ref: &str,
+        access_token: String,
+    ) -> ServiceResponse {
+        self.store_browser_local_credentials(
+            instance_ref,
+            onboarding_id,
+            package_sha256,
+            prior_revision_ref,
+            json!({"access_token":access_token}),
+            "saved-paper-token",
+        )
+    }
+
+    fn store_browser_local_credentials(
+        &self,
+        instance_ref: &str,
+        onboarding_id: &str,
+        package_sha256: &str,
+        prior_revision_ref: &str,
+        credentials: Value,
+        operation: &str,
+    ) -> ServiceResponse {
+        let Some(principal) = self
+            .invocation_principal
+            .as_ref()
+            .filter(|p| p.issuer == "local-owner")
+        else {
+            return ServiceResponse::forbidden("onboarding_local_owner_required");
+        };
+        let source = "browser_onboarding_ui";
+        let path = format!("/plugins/instances/{instance_ref}/credentials");
+        let binding = bind_authenticated_invocation_value(
+            json!({"instanceRef":instance_ref,"onboardingId":onboarding_id,
+                "packageSha256":package_sha256,"priorRevisionRef":prior_revision_ref,
+                "idempotency_key":format!("{onboarding_id}:{operation}")}),
+            principal,
+            source,
+            self.invocation_actor_kind,
+            false,
+            None,
+        );
+        if let Some(response) =
+            object_authorization::authorize_private_request(self, "POST", &path, &binding)
+        {
+            return response;
+        }
+        let envelope = match control_plane::http_envelope(source, "POST", &path, &binding) {
+            Ok(envelope) => envelope,
+            Err(_) => return ServiceResponse::bad_request("invalid_command_envelope"),
+        };
+        let prepared = match control_plane::prepare_command(
+            self.runtime.storage.as_ref(),
+            self.runtime.finance_authority.as_ref(),
+            envelope.clone(),
+        ) {
+            Ok(record) => record,
+            Err(_) => return ServiceResponse::conflict("onboarding_credentials_command_failed"),
+        };
+        if prepared.duplicate {
+            return prepared.response_body.map_or_else(
+                || ServiceResponse::conflict("onboarding_credentials_outcome_unknown"),
+                |body| {
+                    ServiceResponse::duplicate_with_body(
+                        prepared.response_status.unwrap_or(409),
+                        &envelope.command_id,
+                        body,
+                    )
+                },
+            );
+        }
+        // Reject unrelated or ambiguous writes before entering the custody adapter.
+        let current = plugin_lifecycle::get_instance(self, instance_ref);
+        let status = plugin_lifecycle::credential_status_for(self, instance_ref);
+        if current.status != 200
+            || status.status != 200
+            || current.body["activePackageSha256"] != package_sha256
+            || status.body["credentialStatus"]["configured"] == true
+            || status.body["credentialStatus"]["revisionRef"] != prior_revision_ref
+        {
+            return ServiceResponse::conflict("onboarding_credentials_outcome_unknown");
+        }
+        let response = plugin_lifecycle::store_credentials(
+            self,
+            instance_ref,
+            json!({"credentials":credentials}),
+        );
+        if response.status != 200 {
+            // An unsuccessful cross-store write can have an unknown outcome.
+            // Preserve the prepared receipt and require reconciliation to prove it.
+            return response;
+        }
+        if control_plane::complete_command_with_body(
+            self.runtime.storage.as_ref(),
+            self.runtime.finance_authority.as_ref(),
+            &envelope,
+            response.status,
+            Some(response.body.clone()),
+        )
+        .is_err()
+        {
+            return ServiceResponse::internal_error("onboarding_credentials_receipt_failed");
+        }
+        response
+    }
+
+    /// Restricts a worker clone after every potentially long nested phase.
+    /// Manual invocations have no worker context and retain normal authority.
+    pub(super) fn require_background_worker_current(&self) -> Result<(), String> {
+        if let Some(job) = &self.background_worker_job {
+            session_dispatch::health_worker_intent_current(self, job)?;
+        }
+        Ok(())
+    }
+
     pub fn handle_http_from_source(
         &self,
         source_interface: &str,
@@ -825,8 +1154,54 @@ impl TradeAssemblyService {
         path: &str,
         body: Value,
     ) -> ServiceResponse {
+        if matches!(
+            backtest_recomputations::route(method, path),
+            Some(backtest_recomputations::Route::Inspect(..))
+        ) {
+            return backtest_recomputations::dispatch(self, method, path, &body)
+                .expect("matched finite inspect route");
+        }
+        let recompute_request = match backtest_recomputations::capture_http(method, path, &body) {
+            Ok(request) => request,
+            Err(response) => return response,
+        };
+        let timing_route = method.eq_ignore_ascii_case("POST")
+            && (matches!(
+                path,
+                "/scheduler/run"
+                    | "/product/strategies/positions/advance"
+                    | "/product/strategies/order-plans/prepare"
+                    | "/product/strategies/order-plans/decide"
+                    | "/product/strategies/order-plans/submit"
+                    | "/product/strategies/data-collections/create"
+            ) || (path.starts_with("/plugins/instances/")
+                && path.ends_with("/health:refresh")));
+        let _timing = order_plans::financial_timing(if timing_route { "c3.http" } else { "" });
+        if let Err(code) = self.require_background_worker_current() {
+            return ServiceResponse::conflict(&code);
+        }
+        if method.eq_ignore_ascii_case("POST") && normalize_path(path) == indicator_context::PATH {
+            // Closed owned read: preserve exact request bytes, perform no C3
+            // mutation/audit write, and let the reader enforce current ownership.
+            return indicator_context::inspect(self, &body);
+        }
         if method.eq_ignore_ascii_case("POST")
-            && normalize_path(path) == "/orders/broker-recovery"
+            && matches!(
+                normalize_path(path).as_str(),
+                "/product/strategies/data-recipes/step"
+                    | "/product/strategies/data-runs/step"
+                    | "/product/strategies/managed-data-runs/step"
+            )
+            && self.data_step_request.is_none()
+        {
+            let scoped = data_evaluation::request_service(self);
+            return scoped.handle_http_from_source(source_interface, method, path, body);
+        }
+        if method.eq_ignore_ascii_case("POST")
+            && matches!(
+                normalize_path(path).as_str(),
+                "/orders/broker-recovery" | "/execution/recover-original"
+            )
             && !broker_recovery::valid_request(&body)
         {
             return ServiceResponse::error(400, "broker_recovery_request_invalid", false);
@@ -835,7 +1210,8 @@ impl TradeAssemblyService {
         // order. Do not silently rewrite a requested Live config to Paper.
         let preserve_config_mode = method.eq_ignore_ascii_case("POST")
             && normalize_path(path) == "/product/strategy-execution-configs/save";
-        let body = self
+        let backtest_context = readonly_backtest_path(method, path, &body);
+        let mut body = self
             .invocation_principal
             .as_ref()
             .map_or(body.clone(), |principal| {
@@ -848,11 +1224,84 @@ impl TradeAssemblyService {
                     None,
                 )
             });
+        if backtest_context {
+            // Evaluation context is not financial account authority. All
+            // authenticated actor/account/authority fields remain bound above.
+            body["mode"] = json!("backtest");
+        }
+        if let Some(request) = recompute_request {
+            backtest_recomputations::bind_body(&mut body, request);
+        }
         let normalized_method = method.to_ascii_uppercase();
         let normalized_path = normalize_path(path);
         if let Some(response) =
             object_authorization::authorize_private_request(self, method, path, &body)
         {
+            return response;
+        }
+        if let Some(refusal) =
+            providers::entitlement_preflight(self, &normalized_method, &normalized_path, &body)
+        {
+            return ServiceResponse::ok(refusal);
+        }
+        if let Some(response) =
+            backtest::preflight(self, &normalized_method, &normalized_path, &body)
+        {
+            return response;
+        }
+        if let Some(response) = option_selections::preflight(self, &normalized_path, &body) {
+            return response;
+        }
+        if let Some(response) = order_plans::management::preflight(self, &normalized_path, &body) {
+            return response;
+        }
+        if let Some(response) =
+            order_plans::management::ownership::preflight(self, &normalized_path, &body)
+        {
+            return response;
+        }
+        if let Some(response) = order_plans::preflight(self, &normalized_path, &body) {
+            return response;
+        }
+        if let Some(response) = managed_data_streams::preflight(self, &normalized_path, &body) {
+            return response;
+        }
+        if let Some(response) = managed_stream_evaluation::preflight(self, &normalized_path, &body)
+        {
+            return response;
+        }
+        if let Some(response) = selection_plans::preflight(self, &normalized_path, &body) {
+            return response;
+        }
+        if let Some(response) =
+            backtest_recomputations::preflight(self, &normalized_method, &normalized_path, &body)
+        {
+            return response;
+        }
+        if let Some(response) = management_windows::preflight(self, &normalized_path, &body) {
+            return response;
+        }
+        if let Some(response) = session_schedules::preflight(self, &normalized_path, &body) {
+            return response;
+        }
+        if let Some(response) = instrument_screens::preflight(self, &normalized_path, &body) {
+            return response;
+        }
+        if let Some(response) = data_collections::preflight(self, &normalized_path, &body) {
+            return response;
+        }
+        if let Some(response) =
+            dataset_projections::preflight(self, &normalized_method, &normalized_path, &body)
+        {
+            return response;
+        }
+        if let Some(response) = data_captures::preflight(self, &normalized_path, &body) {
+            return response;
+        }
+        if let Some(response) = data_recipes::preflight(self, &normalized_path, &body) {
+            return response;
+        }
+        if let Some(response) = data_strategy::preflight(self, &normalized_path, &body) {
             return response;
         }
         if normalized_method == "POST"
@@ -877,16 +1326,64 @@ impl TradeAssemblyService {
             return self.dispatch_http(method, path, body);
         }
 
+        // Observer authentication and immutable original authority are rechecked by
+        // this continuation. Its atomic result is the retry boundary; a generic
+        // in-progress command must not strand a crash between lookup and commit.
+        if normalized_method == "POST" && normalized_path == "/execution/recover-original" {
+            return self.dispatch_http(method, path, body);
+        }
+        if normalized_method == "POST" && normalized_path == sightline::REVOKE_SELECTION_PATH {
+            if let Some(code) = sightline::revoke_selection_refusal(self, &body) {
+                return ServiceResponse::forbidden(code);
+            }
+        }
         let body = self.enrich_control_plane_body(&normalized_path, body);
         let envelope = match control_plane::http_envelope(source_interface, method, path, &body) {
             Ok(envelope) => inherit_trusted_correlation(envelope, &body),
             Err(_) => return ServiceResponse::bad_request("invalid_command_envelope"),
         };
-        match control_plane::prepare_command(
-            self.runtime.storage.as_ref(),
-            self.runtime.finance_authority.as_ref(),
-            envelope.clone(),
+        match research::cached_metadata_projection(
+            self,
+            "http",
+            &format!("{normalized_method} {normalized_path}"),
+            &body,
+            &envelope,
         ) {
+            Ok(Some(projected)) => {
+                return ServiceResponse::duplicate_with_body(
+                    projected.status,
+                    &envelope.command_id,
+                    projected.body,
+                )
+            }
+            Ok(None) => {}
+            Err(response) => return response,
+        }
+        match order_plans::measured(if timing_route { "c3.prepare" } else { "" }, || {
+            control_plane::prepare_command(
+                self.runtime.storage.as_ref(),
+                self.runtime.finance_authority.as_ref(),
+                envelope.clone(),
+            )
+        }) {
+            Ok(record)
+                if record.duplicate
+                    && envelope.side_effect_class.as_str() == "read"
+                    && matches!(
+                        normalized_path.as_str(),
+                        "/product/strategies/share-workspace"
+                            | "/product/share-snapshots/view"
+                            | "/product/share-snapshots/export"
+                    ) =>
+            {
+                // Preserve normal authentication/authority preparation, but
+                // recheck current grants and revocation on every snapshot read.
+            }
+            Ok(record) if record.duplicate && normalized_path == "/plugins/oauth/start" => {
+                // The audit response redacts the authorization URL. The owning
+                // OAuth handler rechecks the caller, request binding and expiry
+                // before returning the durable attempt without another start.
+            }
             Ok(record) if record.duplicate => {
                 return record
                     .response_status
@@ -923,17 +1420,21 @@ impl TradeAssemblyService {
             Err(_) => return ServiceResponse::internal_error("control plane persistence failed"),
         }
         let dispatch_body = with_control_plane_metadata(body, &envelope);
-        let response = self.dispatch_http(method, path, dispatch_body);
+        let response = order_plans::measured(if timing_route { "c3.dispatch" } else { "" }, || {
+            self.dispatch_http(method, path, dispatch_body)
+        });
         if response.status == 503 && response.body["error"]["retryable"].as_bool() == Some(true) {
             return response;
         }
-        if control_plane::complete_command_with_body(
-            self.runtime.storage.as_ref(),
-            self.runtime.finance_authority.as_ref(),
-            &envelope,
-            response.status,
-            Some(response.body.clone()),
-        )
+        if order_plans::measured(if timing_route { "c3.complete" } else { "" }, || {
+            control_plane::complete_command_with_body(
+                self.runtime.storage.as_ref(),
+                self.runtime.finance_authority.as_ref(),
+                &envelope,
+                response.status,
+                Self::retain_command_response(&envelope).then(|| response.body.clone()),
+            )
+        })
         .is_err()
         {
             return ServiceResponse::internal_error("control plane persistence failed");
@@ -1023,13 +1524,19 @@ impl TradeAssemblyService {
                 map.insert("activationId".to_string(), json!(activation_id));
             }
         }
-        if let Some(config_id) = map_string(map, &["configId", "config_id"]) {
-            if let Ok(Some(config)) = self
-                .runtime
-                .storage
-                .get_json("execution_configs", &config_id)
-            {
-                copy_execution_context(map, &config);
+        // Configuration authoring hashes the caller's intent. Inheriting the
+        // configuration written by the first call would change an identical
+        // retry's payload and reject its original idempotency key. Runtime
+        // actions still inherit the saved configuration's authority context.
+        if path != "/product/strategy-execution-configs/save" {
+            if let Some(config_id) = map_string(map, &["configId", "config_id"]) {
+                if let Ok(Some(config)) = self
+                    .runtime
+                    .storage
+                    .get_json("execution_configs", &config_id)
+                {
+                    copy_execution_context(map, &config);
+                }
             }
         }
         if path != "/product/strategy-execution-activations/activate" {
@@ -1049,6 +1556,9 @@ impl TradeAssemblyService {
     }
 
     fn dispatch_http(&self, method: &str, path: &str, body: Value) -> ServiceResponse {
+        if let Some(response) = backtest_recomputations::dispatch(self, method, path, &body) {
+            return response;
+        }
         let normalized_method = method.to_ascii_uppercase();
         let normalized_path = normalize_path(path);
         if let Some(response) =
@@ -1057,6 +1567,109 @@ impl TradeAssemblyService {
             return response;
         }
         match (normalized_method.as_str(), normalized_path.as_str()) {
+            ("POST", "/product/strategies/option-selections/create") => {
+                option_selections::create(self, body)
+            }
+            ("POST", "/product/strategies/provider-positions/inspect") => {
+                order_plans::management::provider_remote::inspect_response(self, &body)
+            }
+            ("POST", "/product/strategies/positions/inspect") => {
+                order_plans::management::remote::inspect_response(self, &body)
+            }
+            (
+                "POST",
+                control @ (order_plans::management::ownership::CONTROL
+                | order_plans::management::ownership::PREVIEW),
+            ) => order_plans::management::ownership::response(self, control, body),
+            (
+                "POST",
+                "/product/strategies/positions/register" | "/product/strategies/positions/advance",
+            ) => order_plans::management::response(self, &normalized_path, body),
+            ("GET", path) if path.starts_with("/product/strategies/positions/") => {
+                match order_plans::management::inspect(
+                    self,
+                    path.trim_start_matches("/product/strategies/positions/"),
+                ) {
+                    Ok(v) => ServiceResponse::ok(v),
+                    Err(_) => ServiceResponse::object_unavailable(),
+                }
+            }
+            ("POST", "/product/strategies/order-plans/prepare") => {
+                order_plans::response(self, order_plans::PREPARE, body)
+            }
+            ("POST", "/product/strategies/order-plans/reserve") => {
+                order_plans::response(self, order_plans::RESERVE, body)
+            }
+            ("POST", "/product/strategies/order-plans/release") => {
+                order_plans::response(self, order_plans::RELEASE, body)
+            }
+            ("POST", "/product/strategies/order-plans/decide") => {
+                order_plans::response(self, order_plans::DECIDE, body)
+            }
+            ("POST", "/product/strategies/order-plans/select") => {
+                order_plans::response(self, order_plans::SELECT, body)
+            }
+            ("POST", "/product/strategies/order-plans/submit") => {
+                order_plans::response(self, order_plans::SUBMIT, body)
+            }
+            ("POST", "/product/strategies/order-plans/settle") => {
+                order_plans::response(self, order_plans::SETTLE, body)
+            }
+            ("POST", "/product/strategies/order-plans/reconcile") => {
+                order_plans::response(self, order_plans::RECONCILE, body)
+            }
+            ("GET", path) if path.starts_with("/product/strategies/order-plans/") => {
+                match order_plans::transport::status(
+                    self,
+                    path.trim_start_matches("/product/strategies/order-plans/"),
+                ) {
+                    Ok(v) => ServiceResponse::ok(v),
+                    Err(_) => ServiceResponse::object_unavailable(),
+                }
+            }
+            ("POST", managed_data_streams::CREATE | managed_data_streams::APPEND) => {
+                managed_data_streams::response(self, path, body)
+            }
+            ("POST", managed_stream_evaluation::PATH) => {
+                managed_stream_evaluation::response(self, body)
+            }
+            ("POST", "/product/strategies/managed-position-plans/prepare") => {
+                selection_plans::prepare_managed_response(self, body)
+            }
+            ("POST", "/product/strategies/selection-plans/prepare") => {
+                selection_plans::prepare_response(self, body)
+            }
+            ("POST", "/product/strategies/management-windows/prepare") => {
+                management_windows::prepare_response(self, body)
+            }
+            ("POST", session_schedules::PREPARE_PATH) => {
+                session_schedules::prepare_response(self, body)
+            }
+            ("POST", session_schedules::GET_PATH) => session_schedules::get_response(self, body),
+            ("POST", instrument_screens::CREATE_PATH) => {
+                instrument_screens::create_response(self, body)
+            }
+            ("POST", instrument_screens::GET_PATH) => instrument_screens::read_response(self, body),
+            ("POST", "/product/strategies/data-collections/create") => {
+                data_collections::create_response(self, body)
+            }
+            ("POST", "/product/strategies/data-collections/get") => {
+                data_collections::read_response(self, body)
+            }
+            ("POST", "/product/strategies/data-captures/create") => {
+                data_captures::create(self, body)
+            }
+            ("POST", "/product/strategies/data-captures/get") => data_captures::read(self, body),
+            ("POST", "/product/strategies/data-recipes/step") => {
+                data_recipes::step_response(self, body)
+            }
+            ("POST", "/product/strategies/data-recipes/prepare") => {
+                data_recipes::prepare_response(self, body)
+            }
+            ("POST", "/product/strategies/data-plans/prepare") => {
+                data_strategy::prepare(self, body)
+            }
+            ("POST", "/product/strategies/data-runs/step") => data_strategy::evaluate(self, body),
             ("POST", "/product/live-mandates/issue") => live_authorization::issue(self, body),
             ("POST", "/product/live-mandates/revoke") => live_authorization::revoke(self, body),
             ("POST", "/product/live-mandates/status") => live_authorization::status(self, body),
@@ -1072,6 +1685,9 @@ impl TradeAssemblyService {
             ("GET", "/ready") => ServiceResponse::ok(json!({"status": "ready"})),
             ("GET", "/workspace/shell") => ServiceResponse::ok(self.workspace_shell()),
             ("GET", "/workspace") => ServiceResponse::ok(self.workspace()),
+            ("GET", "/workspace/operational") => {
+                ServiceResponse::ok(workspace::operational_workspace(self))
+            }
             ("POST", "/graphql") => ServiceResponse::ok(self.execute_graphql(body)),
             ("POST", "/demo/btc-exit") => ServiceResponse::ok(self.seed_btc_demo()),
             ("POST", "/demo/reset") | ("POST", "/demo/reset-btc") => {
@@ -1092,11 +1708,16 @@ impl TradeAssemblyService {
                 }
             }
             ("GET", "/strategies") => ServiceResponse::ok(json!(self.strategies())),
+            ("POST", "/product/strategies/preview-import") => strategy::preview_import(&body),
             ("POST", "/strategies") | ("POST", "/product/strategies/create") => {
                 let result = self.create_strategy(body);
                 if result["ok"].as_bool() == Some(false) {
+                    let code = result["error"]["code"]
+                        .as_str()
+                        .filter(|code| code.starts_with("strategy_import_"))
+                        .unwrap_or("strategy_draft_invalid");
                     ServiceResponse::bad_request_with_details(
-                        "strategy_draft_invalid",
+                        code,
                         json!({
                             "validation": result["body"]["validation"],
                             "persistenceViolations": result["body"]["persistenceViolations"],
@@ -1145,6 +1766,9 @@ impl TradeAssemblyService {
             }
             ("POST", "/product/sightline/presence/update") => {
                 ServiceResponse::ok(sightline::update_presence(self, body))
+            }
+            ("POST", sightline::REVOKE_SELECTION_PATH) => {
+                ServiceResponse::ok(sightline::revoke_selection(self, body))
             }
             ("POST", "/product/sightline/navigation/request") => {
                 ServiceResponse::ok(sightline::request_navigation(self, body))
@@ -1221,9 +1845,12 @@ impl TradeAssemblyService {
             ("POST", "/entitlements/deny") => {
                 ServiceResponse::ok(providers::deny_entitlement(self, body))
             }
+            ("POST", providers::SCOPED_DENY_PATH) => {
+                ServiceResponse::ok(providers::deny_instance_entitlement(self, body))
+            }
             ("GET", "/entitlements") => ServiceResponse::ok(providers::list_entitlements(self)),
             ("DELETE", path) if path.starts_with("/entitlements/") => {
-                ServiceResponse::ok(providers::revoke_entitlement(self, path_id(path)))
+                ServiceResponse::ok(providers::revoke_entitlement(self, path_id(path), &body))
             }
             ("POST", "/entitlements/grant") => {
                 ServiceResponse::ok(providers::grant_entitlement(self, body))
@@ -1414,6 +2041,20 @@ impl TradeAssemblyService {
                     json!({"path": path, "workspacePrimitive": "plugins"}),
                 )
             }
+            ("POST", "/backtest-batches") => backtest_batches::create(self, body),
+            ("GET", "/backtest-batches") => backtest_batches::list(self, &body),
+            ("GET", path) if path.starts_with("/backtest-batches/") => {
+                backtest_batches::get(self, path.trim_start_matches("/backtest-batches/"))
+            }
+            ("POST", path)
+                if path.starts_with("/backtest-batches/") && path.ends_with("/process") =>
+            {
+                backtest_batches::process(
+                    self,
+                    path.trim_start_matches("/backtest-batches/")
+                        .trim_end_matches("/process"),
+                )
+            }
             ("POST", "/strategies/{strategy_id}/backtests") | ("POST", "/backtests") => {
                 backtest_lifecycle::create(self, body)
             }
@@ -1426,6 +2067,15 @@ impl TradeAssemblyService {
             // status, validation, idempotency, and queued response.
             ("POST", "/product/strategies/research-runs/create") => {
                 backtest_lifecycle::create(self, body)
+            }
+            ("POST", "/dataset-projections") => dataset_projections::create(self, body),
+            ("POST", path)
+                if path.starts_with("/dataset-projections/") && path.ends_with("/advance") =>
+            {
+                dataset_projections::advance(self, path, body)
+            }
+            ("GET", path) if path.starts_with("/dataset-projections/") => {
+                dataset_projections::read(self, path.trim_start_matches("/dataset-projections/"))
             }
             ("POST", "/dataset-ingestions") => {
                 dataset_ingestion_response(dataset_ingestion::create(self, body), 201)
@@ -1505,11 +2155,14 @@ impl TradeAssemblyService {
                     .unwrap_or("reportJson"),
             ),
             ("POST", "/robustness-runs") => robustness::create(self, body),
-            ("POST", "/robustness-runs:process") => robustness::process(
+            ("POST", "/robustness-runs:process") => robustness::process_request(
                 self,
                 body.get("worker")
                     .and_then(Value::as_str)
                     .unwrap_or("local-robustness-worker"),
+                body.get("runId")
+                    .or_else(|| body.get("run_id"))
+                    .and_then(Value::as_str),
             ),
             ("GET", "/robustness-runs") => robustness::list(self),
             ("GET", path) if path.starts_with("/robustness-runs/") && path.ends_with("/report") => {
@@ -1600,7 +2253,7 @@ impl TradeAssemblyService {
                 ServiceResponse::ok(json!(research::list_universes(self)))
             }
             ("POST", "/research/jobs") | ("POST", "/product/strategies/research/jobs/create") => {
-                ServiceResponse::ok(api_result(research::create_job(self, body)))
+                research::create_job(self, body)
             }
             ("GET", "/research/jobs") => ServiceResponse::ok(json!(research::list_jobs(self))),
             ("POST", "/product/strategies/research/jobs/status") => {
@@ -1612,7 +2265,7 @@ impl TradeAssemblyService {
             ("GET", "/research/sweeps") => ServiceResponse::ok(json!(research::list_sweeps(self))),
             ("POST", "/research/sweeps") => robustness::create(self, body),
             ("POST", "/product/strategies/research/promote-to-paper") => {
-                ServiceResponse::ok(api_result(research::promote_to_paper(&body)))
+                ServiceResponse::ok(api_result(research::promote_to_paper(self, &body)))
             }
             ("POST", "/run") | ("POST", "/product/run-center/run-once") => {
                 orders::run_once_response(self, body)
@@ -1628,6 +2281,7 @@ impl TradeAssemblyService {
             }
             ("POST", "/orders/reconcile") => ServiceResponse::ok(json!(orders::reconcile(self))),
             ("POST", "/orders/broker-recovery") => broker_recovery::recover(self, body),
+            ("POST", "/execution/recover-original") => original_cycle_recovery::recover(self, body),
             ("GET", "/exit-watches") => ServiceResponse::ok(json!([])),
             ("POST", "/exit-watches/process") => ServiceResponse::ok(
                 json!({"processed": 0, "submit_orders": body.get("submit_orders").and_then(Value::as_bool).unwrap_or(false)}),
@@ -1747,7 +2401,9 @@ impl TradeAssemblyService {
                 Ok(events) => ServiceResponse::ok(json!(events)),
                 Err(response) => response,
             },
+            ("GET", "/journal/cursor") => journal_view::cursor(self),
             ("GET", "/journal/export") => journal_view::export(self),
+            ("GET", "/journal/export-page") => journal_view::export_page(self, body),
             ("POST", "/journal/replay") => replay::journal_replay(self),
             ("POST", "/journal/replay-report") => replay::journal_replay(self),
             ("POST", "/journal/replay-harness") => replay::journal_replay_harness(self, body),
@@ -1840,7 +2496,13 @@ impl TradeAssemblyService {
                 credentials::test(self, &provider_ref_from(&body), body),
             )),
             ("POST", "/product/strategies/research-workspace") => {
-                ServiceResponse::ok(self.research_workspace(&strategy_id_from(&body)))
+                ServiceResponse::ok(research::workspace_projection(
+                    self,
+                    &strategy_id_from(&body),
+                    body.get("includeJournal")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                ))
             }
             ("POST", "/product/research/rollup") => ServiceResponse::ok(research::rollup(self)),
             ("POST", "/product/alerts/center") => ServiceResponse::ok(json!({
@@ -1862,19 +2524,11 @@ impl TradeAssemblyService {
             ("POST", "/product/discover-workspace") => ServiceResponse::ok(
                 json!({"starters": demos::demo_descriptors().into_iter().map(|item| json!({"id": item.id, "title": item.title})).collect::<Vec<_>>(), "proofPackages": []}),
             ),
-            ("POST", "/product/strategies/share-workspace") => ServiceResponse::ok(
-                json!({"strategy": self.strategy_value(&strategy_id_from(&body)), "snapshots": [], "evidence": workspace_evidence(self)}),
-            ),
-            ("POST", "/product/strategies/share-snapshots/create") => {
-                ServiceResponse::error(501, "durable_share_snapshots_unavailable", false)
-            }
-            ("POST", "/product/strategies/share-snapshots/revoke") => {
-                ServiceResponse::error(404, "snapshot_unavailable", false)
-            }
+            ("POST", "/product/strategies/share-workspace") => sharing::workspace(self, body),
+            ("POST", "/product/strategies/share-snapshots/create") => sharing::create(self, body),
+            ("POST", "/product/strategies/share-snapshots/revoke") => sharing::revoke(self, body),
             ("POST", "/product/share-snapshots/view")
-            | ("POST", "/product/share-snapshots/export") => {
-                ServiceResponse::error(404, "snapshot_unavailable", false)
-            }
+            | ("POST", "/product/share-snapshots/export") => sharing::view(self, body),
             ("POST", "/product/reports/envelope") => {
                 let kind = body
                     .get("kind")
@@ -1902,15 +2556,18 @@ impl TradeAssemblyService {
                         self.lifecycle_calendar(lifecycle_calendar_body_from(&body)),
                     )
                 } else {
-                    ServiceResponse::ok(report_envelope::report_envelope(
-                        kind,
-                        &strategy_id_from(&body),
-                        body.get("backtestId")
-                            .or_else(|| body.get("backtest_id"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("backtest-local"),
-                        "http://127.0.0.1:3001",
-                    ))
+                    ServiceResponse {
+                        status: 501,
+                        body: report_envelope::report_envelope(
+                            kind,
+                            &strategy_id_from(&body),
+                            body.get("backtestId")
+                                .or_else(|| body.get("backtest_id"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("backtest-local"),
+                            "http://127.0.0.1:3001",
+                        ),
+                    }
                 }
             }
             ("POST", "/product/strategies/scenario-valuation") => derivatives::create(self, body),
@@ -1955,6 +2612,37 @@ impl TradeAssemblyService {
     ) -> Value {
         let op = graphql_operation_name(&request);
         let request = self.enrich_graphql_request(&request, &op);
+        if op == "RevokeSightlineSelection" {
+            if let Some(code) = sightline::revoke_selection_refusal(self, &request["variables"]) {
+                return json!({"errors": [{"message": code}]});
+            }
+        }
+        if let Some(response) = graphql_control_route(&op).and_then(|path| {
+            order_plans::management::ownership::preflight(self, path, &request["variables"])
+        }) {
+            return json!({"errors": [{"message": graphql_error_code(&response.body)}]});
+        }
+        let entitlement_refusal = match op.as_str() {
+            "DenyEntitlementOverride" => providers::entitlement_preflight(
+                self,
+                "POST",
+                providers::SCOPED_DENY_PATH,
+                &request["variables"],
+            ),
+            "RevokeEntitlementOverride" => providers::entitlement_preflight(
+                self,
+                "DELETE",
+                &format!(
+                    "/entitlements/{}",
+                    request["variables"]["grantId"].as_str().unwrap_or_default()
+                ),
+                &request["variables"],
+            ),
+            _ => None,
+        };
+        if let Some(refusal) = entitlement_refusal {
+            return json!({"data": {graphql_field(&op): refusal}});
+        }
         if let Some(path) = graphql_object_authorization_route(&op) {
             let variables = request
                 .get("variables")
@@ -1967,12 +2655,83 @@ impl TradeAssemblyService {
                 path,
                 &authorization_body,
             ) {
+                if matches!(
+                    op.as_str(),
+                    "CreateBacktestBatch"
+                        | "BacktestBatches"
+                        | "BacktestBatch"
+                        | "ProcessBacktestBatch"
+                ) {
+                    let code = service_error_code(&response.body)
+                        .unwrap_or_else(|| "object_not_available".into());
+                    return json!({"errors":[{"message":code,"extensions":{"code":code}}]});
+                }
                 return response.body;
             }
         }
-        let command_envelope = match control_plane::graphql_envelope(&request)
-            .map(|envelope| inherit_trusted_graphql_correlation(envelope, &request))
+        // Retired constructed research cannot replay an old completed C3 body.
+        // Ownership above still applies; this path grants no execution effect.
+        if matches!(
+            op.as_str(),
+            "QueueStrategyResearchJob" | "StrategyResearchJobStatus"
+        ) {
+            let path = if op == "QueueStrategyResearchJob" {
+                "/product/strategies/research/jobs/create"
+            } else {
+                "/product/strategies/research/jobs/status"
+            };
+            let variables = request
+                .get("variables")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if let Some(response) = backtest::preflight(self, "POST", path, &variables) {
+                if response.status >= 400 {
+                    return json!({"errors":[{"message":graphql_error_code(&response.body)}]});
+                }
+                let field = graphql_field(&op);
+                return json!({"data":{field:response.body}});
+            }
+        }
+        let current_envelope = control_plane::graphql_envelope(&request)
+            .map(|envelope| inherit_trusted_graphql_correlation(envelope, &request));
+        if let Some(
+            path @ (instrument_screens::CREATE_PATH
+            | instrument_screens::GET_PATH
+            | session_schedules::PREPARE_PATH
+            | session_schedules::GET_PATH),
+        ) = graphql_control_route(&op)
         {
+            let Ok(envelope) = &current_envelope else {
+                return json!({"errors": [{"message": "command_envelope_invalid"}]});
+            };
+            let variables = with_control_plane_metadata(request["variables"].clone(), envelope);
+            // Both receipt families recheck currentness before replaying a cached response.
+            if let Some(response) = instrument_screens::preflight(self, path, &variables)
+                .or_else(|| session_schedules::preflight(self, path, &variables))
+            {
+                return json!({"errors": [{"message": graphql_error_code(&response.body)}]});
+            }
+        }
+        if let Ok(envelope) = &current_envelope {
+            match research::cached_metadata_projection(
+                self,
+                "graphql",
+                &op,
+                &request["variables"],
+                envelope,
+            ) {
+                Ok(Some(projected)) => {
+                    return json!({"data": {
+                        graphql_field(&op): projected.body, "_duplicate": true,
+                    }})
+                }
+                Ok(None) => {}
+                Err(response) => {
+                    return json!({"errors":[{"message":graphql_error_code(&response.body)}]})
+                }
+            }
+        }
+        let command_envelope = match current_envelope {
             Ok(envelope) => match control_plane::prepare_command(
                 self.runtime.storage.as_ref(),
                 self.runtime.finance_authority.as_ref(),
@@ -1983,6 +2742,7 @@ impl TradeAssemblyService {
                     // current durable state rather than replaying a previous snapshot.
                     Some(envelope)
                 }
+                Ok(record) if record.duplicate && op == "StartPluginOAuth" => Some(envelope),
                 Ok(record) if record.duplicate => {
                     return record
                         .response_status
@@ -2054,6 +2814,22 @@ impl TradeAssemblyService {
                 json!({"strategy": self.strategy_value(&strategy_id), "versions": [{"id": "ver_local", "version": 1, "spec": spec::btc_exit_demo_spec_payload()}]})
             }
             "StrategyBuilder" => self.builder_state(&strategy_id),
+            "InstrumentScreen" => {
+                self.dispatch_http("POST", instrument_screens::GET_PATH, variables)
+                    .body
+            }
+            "CreateInstrumentScreen" => {
+                self.dispatch_http("POST", instrument_screens::CREATE_PATH, variables)
+                    .body
+            }
+            "SessionSchedule" => {
+                self.dispatch_http("POST", session_schedules::GET_PATH, variables)
+                    .body
+            }
+            "PrepareSessionSchedule" => {
+                self.dispatch_http("POST", session_schedules::PREPARE_PATH, variables)
+                    .body
+            }
             "StrategyContractMetadata" => json!({
                 "stages": self.dispatch_http("GET", "/strategy/contracts/stages", json!({})).body,
                 "substeps": self.dispatch_http("GET", "/strategy/contracts/substeps", json!({})).body,
@@ -2308,6 +3084,10 @@ impl TradeAssemblyService {
                 )
                 .body
             }
+            "DenyEntitlementOverride" => {
+                self.dispatch_http("POST", providers::SCOPED_DENY_PATH, variables)
+                    .body
+            }
             "RevokeEntitlementOverride" => {
                 self.dispatch_http(
                     "DELETE",
@@ -2318,6 +3098,10 @@ impl TradeAssemblyService {
                     variables,
                 )
                 .body
+            }
+            "PreviewStrategyImport" => {
+                self.dispatch_http("POST", "/product/strategies/preview-import", variables)
+                    .body
             }
             "CreateStrategy" => {
                 self.dispatch_http("POST", "/product/strategies/create", variables)
@@ -2397,6 +3181,10 @@ impl TradeAssemblyService {
             }
             "SightlineGetContext" => {
                 self.dispatch_http("POST", "/product/sightline/context/get", variables)
+                    .body
+            }
+            "RevokeSightlineSelection" => {
+                self.dispatch_http("POST", sightline::REVOKE_SELECTION_PATH, variables)
                     .body
             }
             "ConnectSightlineAgent" => {
@@ -2482,6 +3270,17 @@ impl TradeAssemblyService {
                 )
                 .body
             }
+            "CreateBacktestBatch" => {
+                backtest_batches::create(self, nested_graphql_request(&variables)).body
+            }
+            "BacktestBatches" => backtest_batches::list(self, &variables).body,
+            "BacktestBatch" => {
+                backtest_batches::get(self, variables["batchId"].as_str().unwrap_or_default()).body
+            }
+            "ProcessBacktestBatch" => {
+                backtest_batches::process(self, variables["batchId"].as_str().unwrap_or_default())
+                    .body
+            }
             "BacktestRuns" => self.dispatch_http("GET", "/backtests", variables).body,
             "BacktestRun" => {
                 backtest_lifecycle::get(self, variables["runId"].as_str().unwrap_or_default()).body
@@ -2528,20 +3327,14 @@ impl TradeAssemblyService {
                 robustness::report(self, variables["runId"].as_str().unwrap_or_default()).body
             }
             "ProcessRobustnessRun" => {
-                let run_id = variables["runId"].as_str().unwrap_or_default().to_string();
-                if let Err(response) = self.require_object("robustness_run", &run_id) {
-                    response.body
-                } else {
-                    let mut worker_service = self.clone();
-                    worker_service.invocation_principal = None;
-                    let processed =
-                        worker_service.dispatch_http("POST", "/robustness-runs:process", variables);
-                    if processed.body["runId"].as_str() == Some(run_id.as_str()) {
-                        processed.body
-                    } else {
-                        robustness::get(self, &run_id).body
-                    }
-                }
+                robustness::process_request(
+                    self,
+                    variables["worker"]
+                        .as_str()
+                        .unwrap_or("studio-local-robustness-worker"),
+                    Some(variables["runId"].as_str().unwrap_or_default()),
+                )
+                .body
             }
             "CancelRobustnessRun" => {
                 let run_id = variables["runId"].as_str().unwrap_or_default().to_string();
@@ -2880,6 +3673,14 @@ impl TradeAssemblyService {
                 )
                 .body
             }
+            "ControlManagedPosition" | "PreviewManagedPositionReassignment" => {
+                self.dispatch_http(
+                    "POST",
+                    graphql_control_route(&op).unwrap_or_default(),
+                    variables,
+                )
+                .body
+            }
             "ControlStrategyExecution" => {
                 self.dispatch_http(
                     "POST",
@@ -3002,9 +3803,37 @@ impl TradeAssemblyService {
     }
 
     pub fn call_mcp_tool(&self, name: &str, arguments: Value) -> Value {
+        // Authenticated-variable enrichment is for invocation authority, not this
+        // closed data selector. Keep the exact request but still run the normal
+        // agent allowlist/current-lease binding below before dispatching it.
+        let recompute_request = match backtest_recomputations::capture_mcp(self, name, &arguments) {
+            Ok(request) => request,
+            Err(response) => {
+                return mcp::tool_error(
+                    name,
+                    service_error_code(&response.body)
+                        .as_deref()
+                        .unwrap_or("typed_recompute_command_invalid"),
+                    "Typed recompute command refused.",
+                    Some(json!({"httpStatus":response.status})),
+                )
+            }
+        };
+        let indicator_request =
+            (name == indicator_context::TOOL).then(|| arguments["request"].clone());
+        if matches!(
+            name,
+            "tradeassembly.strategy.data_recipe.step" | "tradeassembly.strategy.data_run.step"
+        ) && self.data_step_request.is_none()
+        {
+            return data_evaluation::request_service(self).call_mcp_tool(name, arguments);
+        }
         if matches!(
             name,
             "tradeassembly.account.login"
+                | "tradeassembly.onboarding.start"
+                | "tradeassembly.onboarding.status"
+                | "tradeassembly.onboarding.cancel"
                 | "tradeassembly.account.login.status"
                 | "tradeassembly.account.status"
                 | "tradeassembly.setup.inspect"
@@ -3059,6 +3888,23 @@ impl TradeAssemblyService {
             }
         }
         let arguments = self.enrich_mcp_arguments(name, arguments);
+        // Capability queries select an evaluation mode, not broker authority.
+        // Keep that selector separate from the trusted account mode below.
+        let capability_query_mode = matches!(
+            name,
+            "tradeassembly.plugin.capability_graph_resolve"
+                | "tradeassembly.plugin.capability_revision_save"
+                | "tradeassembly.plugin.capability_resolve"
+        )
+        .then(|| {
+            arguments
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .flatten();
+        let backtest_plan_context =
+            name == "tradeassembly.strategy.data_plan.prepare" && arguments["mode"] == "backtest";
         let trusted_runner_mode = self
             .agent_mcp_execution_context
             .as_ref()
@@ -3082,7 +3928,7 @@ impl TradeAssemblyService {
                     trusted_runner_mode.as_deref(),
                 )
             });
-        let arguments = if let Some(context) = &self.agent_mcp_execution_context {
+        let mut arguments = if let Some(context) = &self.agent_mcp_execution_context {
             match crate::agent_runner::bind_mcp_execution_context(
                 self.runtime.as_ref(),
                 context,
@@ -3102,6 +3948,65 @@ impl TradeAssemblyService {
         } else {
             arguments
         };
+        if let Some(request) = recompute_request {
+            if name == backtest_recomputations::INSPECT_TOOL {
+                arguments["request"] = request;
+                let response = backtest_recomputations::mcp_response(self, name, &arguments)
+                    .expect("finite recompute inspect");
+                return if response.status >= 400 {
+                    mcp::tool_error(
+                        name,
+                        service_error_code(&response.body)
+                            .as_deref()
+                            .unwrap_or("typed_recompute_refused"),
+                        "Typed recompute inspection refused.",
+                        Some(json!({"httpStatus":response.status})),
+                    )
+                } else {
+                    mcp::call_tool_with_payload(name, response.body)
+                };
+            }
+            backtest_recomputations::bind_body(&mut arguments, request);
+            if let Some(response) = backtest_recomputations::mcp_preflight(self, name, &arguments) {
+                return mcp::tool_error(
+                    name,
+                    service_error_code(&response.body)
+                        .as_deref()
+                        .unwrap_or("typed_recompute_refused"),
+                    "Typed recompute command refused.",
+                    Some(json!({"httpStatus":response.status})),
+                );
+            }
+        }
+        if let Some(request) = indicator_request {
+            if let Err(code) = self.require_background_worker_current() {
+                return mcp::tool_error(
+                    name,
+                    &code,
+                    "Background worker is no longer current.",
+                    None,
+                );
+            }
+            let response = indicator_context::inspect(self, &request);
+            return if response.status == 200 {
+                mcp::call_tool_with_payload(name, response.body)
+            } else {
+                let code = service_error_code(&response.body)
+                    .unwrap_or_else(|| "indicator_context_inspection_failed".into());
+                mcp::tool_error(
+                    name,
+                    &code,
+                    "Owned contextual evidence is not available.",
+                    None,
+                )
+            };
+        }
+        if let Some(mode) = capability_query_mode {
+            arguments["mode"] = json!(mode);
+        }
+        if backtest_plan_context {
+            arguments["mode"] = json!("backtest");
+        }
         if broker_onboarding_call {
             if let Some(code) = broker_onboarding::validate_mcp_arguments(name, &arguments) {
                 return mcp::tool_error(name, code, "Broker setup requires explicit account mode and authority. Enter credentials only in the browser connection screen.", None);
@@ -3119,13 +4024,153 @@ impl TradeAssemblyService {
             if let Some(response) =
                 object_authorization::authorize_private_request(self, "POST", path, &arguments)
             {
+                if matches!(
+                    name,
+                    "tradeassembly.backtest.batch.create"
+                        | "tradeassembly.backtest.batch.list"
+                        | "tradeassembly.backtest.batch.get"
+                        | "tradeassembly.backtest.batch.process"
+                        | "tradeassembly.strategy.option_selection.create"
+                        | "tradeassembly.strategy.data_collection.create"
+                        | "tradeassembly.strategy.order_plan.prepare"
+                        | "tradeassembly.strategy.order_plan.reserve"
+                        | "tradeassembly.strategy.order_plan.release"
+                        | "tradeassembly.strategy.order_plan.decide"
+                        | "tradeassembly.strategy.order_plan.select"
+                        | "tradeassembly.strategy.order_plan.submit"
+                        | "tradeassembly.strategy.order_plan.reconcile"
+                        | "tradeassembly.strategy.order_plan.settle"
+                        | "tradeassembly.strategy.order_plan.status"
+                        | "tradeassembly.strategy.instrument_screen.create"
+                        | "tradeassembly.strategy.data_recipe.prepare"
+                        | "tradeassembly.strategy.data_recipe.step"
+                        | "tradeassembly.strategy.session_schedule.prepare"
+                        | "tradeassembly.strategy.selection_plan.prepare"
+                        | "tradeassembly.strategy.data_capture.create"
+                        | "tradeassembly.strategy.data_plan.prepare"
+                        | "tradeassembly.strategy.data_run.step"
+                ) {
+                    let code = service_error_code(&response.body)
+                        .unwrap_or_else(|| "option_selection_not_available".into());
+                    return mcp::tool_error(
+                        name,
+                        &code,
+                        "Owned strategy data operation is not available.",
+                        None,
+                    );
+                }
                 return response.body;
             }
+        }
+        if let Some(path) = mcp_object_authorization_route(name) {
+            if let Some(response) = option_selections::preflight(self, path, &arguments) {
+                let code = service_error_code(&response.body)
+                    .unwrap_or_else(|| "option_selection_preflight_failed".into());
+                return mcp::tool_error(name, &code, "Option selection failed closed.", None);
+            }
+            if let Some(response) = order_plans::preflight(self, path, &arguments) {
+                let code = service_error_code(&response.body)
+                    .unwrap_or_else(|| "order_plan_preflight_failed".into());
+                return mcp::tool_error(name, &code, &code, None);
+            }
+            if let Some(response) = selection_plans::preflight(self, path, &arguments) {
+                let code = service_error_code(&response.body)
+                    .unwrap_or_else(|| "selection_plan_preflight_failed".into());
+                return mcp::tool_error(
+                    name,
+                    &code,
+                    "Selection-bound plan preparation failed closed.",
+                    None,
+                );
+            }
+            if let Some(response) = session_schedules::preflight(self, path, &arguments) {
+                let code = service_error_code(&response.body)
+                    .unwrap_or_else(|| "session_schedule_preflight_failed".into());
+                return mcp::tool_error(name, &code, "Session scheduling failed closed.", None);
+            }
+            if let Some(response) = instrument_screens::preflight(self, path, &arguments) {
+                let code = service_error_code(&response.body)
+                    .unwrap_or_else(|| "instrument_screen_preflight_failed".into());
+                return mcp::tool_error(name, &code, "Instrument screening failed closed.", None);
+            }
+            if let Some(response) = data_collections::preflight(self, path, &arguments) {
+                let code = service_error_code(&response.body)
+                    .unwrap_or_else(|| "data_collection_preflight_failed".into());
+                return mcp::tool_error(name, &code, "Collection admission failed closed.", None);
+            }
+            if let Some(response) = data_captures::preflight(self, path, &arguments) {
+                let code = service_error_code(&response.body)
+                    .unwrap_or_else(|| "data_capture_preflight_failed".into());
+                return mcp::tool_error(name, &code, "Data capture failed closed.", None);
+            }
+            if let Some(response) = data_recipes::preflight(self, path, &arguments) {
+                let code = service_error_code(&response.body)
+                    .unwrap_or_else(|| "data_recipe_preflight_failed".into());
+                let details = response
+                    .body
+                    .get("diagnostics")
+                    .filter(|value| value.is_array())
+                    .map(|diagnostics| json!({"diagnostics":diagnostics}));
+                return mcp::tool_error(
+                    name,
+                    &code,
+                    "Recipe data operation failed closed.",
+                    details,
+                );
+            }
+            if let Some(response) = data_strategy::preflight(self, path, &arguments) {
+                let code = service_error_code(&response.body)
+                    .unwrap_or_else(|| "data_strategy_preflight_failed".into());
+                return mcp::tool_error(
+                    name,
+                    &code,
+                    "Strategy data evaluation failed closed.",
+                    None,
+                );
+            }
+        }
+        if name == "tradeassembly.report.envelope"
+            && report_envelope::requires_verified_report(
+                arguments["kind"].as_str().unwrap_or("backtest"),
+            )
+        {
+            // The ordinary MCP invocation/agent and object guards above still
+            // run. An old cached generic placeholder is never a current report.
+            return mcp::tool_error(
+                name,
+                "durable_backtest_report_required",
+                "Read an integrity-verified canonical backtest report.",
+                Some(report_envelope::report_envelope(
+                    arguments["kind"].as_str().unwrap_or("backtest"),
+                    &strategy_id_from(&arguments),
+                    arguments["backtest_id"]
+                        .as_str()
+                        .unwrap_or("backtest-local"),
+                    arguments["studio_base_url"]
+                        .as_str()
+                        .unwrap_or(mcp::DEFAULT_STUDIO_BASE_URL),
+                )),
+            );
         }
         // Export remains a protected action, but an implicit retry must observe
         // a newly completed run instead of replaying a cached pre-completion error.
         // Explicit caller idempotency keys keep their existing replay semantics.
         let mut arguments = arguments;
+        if name == "tradeassembly.strategy.draft.select_node"
+            && arguments.get("idempotency_key").is_none()
+            && arguments.get("idempotencyKey").is_none()
+        {
+            let id = strategy_id_from(&arguments);
+            let draft = strategy::draft_value(self, &id);
+            let node = arguments
+                .get("node_ref")
+                .or_else(|| arguments.get("nodeRef"));
+            let binding = json!([id, draft["draftHash"], node]);
+            if let Ok(bytes) = serde_json_canonicalizer::to_vec(&binding) {
+                arguments["idempotency_key"] =
+                    json!(format!("strategy-selection:{:x}", Sha256::digest(bytes)));
+            }
+        }
         if name == "tradeassembly.backtest.export"
             && arguments.get("idempotency_key").is_none()
             && arguments.get("idempotencyKey").is_none()
@@ -3140,60 +4185,97 @@ impl TradeAssemblyService {
                 }
             }
         }
-        let command_envelope = match control_plane::mcp_envelope(name, &arguments)
-            .map(|envelope| inherit_trusted_correlation(envelope, &arguments))
-        {
-            Ok(envelope) => match control_plane::prepare_command(
-                self.runtime.storage.as_ref(),
-                self.runtime.finance_authority.as_ref(),
-                envelope.clone(),
-            ) {
-                Ok(record) if record.duplicate => {
-                    return record
-                        .response_status
-                        .map(|status| {
-                            record.response_body.clone().map_or_else(
-                                || mcp_duplicate_response(name, status),
-                                |body| mcp_duplicate_response_with_body(name, status, body),
-                            )
-                        })
-                        .unwrap_or_else(|| {
-                            mcp::tool_error(
-                                name,
-                                "idempotency_in_progress",
-                                "MCP command is already in progress for this idempotency key.",
-                                None,
-                            )
-                        });
+        // Broker order tools have their own durable request/dispatch claims and
+        // mandatory C5 Warden admission. A second generic MCP command would
+        // misclassify the request before those exact authority bindings exist.
+        // Only the explicit bound handlers below may use this path.
+        let broker_order_tool = matches!(
+            name,
+            "tradeassembly.order.submit" | "tradeassembly.order.reconcile"
+        );
+        let command_envelope = if broker_order_tool {
+            None
+        } else {
+            let current_envelope = control_plane::mcp_envelope(name, &arguments)
+                .map(|envelope| inherit_trusted_correlation(envelope, &arguments));
+            if let Ok(envelope) = &current_envelope {
+                match research::cached_metadata_projection(self, "mcp", name, &arguments, envelope)
+                {
+                    Ok(Some(projected)) => {
+                        let mut body = projected.body;
+                        body["duplicate"] = json!(true);
+                        return mcp::call_tool_with_payload(name, body);
+                    }
+                    Ok(None) => {}
+                    Err(response) => {
+                        return mcp::tool_error(
+                            name,
+                            &service_error_code(&response.body)
+                                .unwrap_or_else(|| "metadata_replay_failed".into()),
+                            "Historical metadata replay is unavailable.",
+                            None,
+                        )
+                    }
                 }
-                Ok(_) => Some(envelope),
-                Err(error) if error == "idempotency_conflict" => {
-                    return mcp::tool_error(
-                        name,
-                        "idempotency_conflict",
-                        "MCP command idempotency key was reused with a different payload.",
-                        None,
-                    );
-                }
-                Err(error) if error.starts_with("finance_authority:") => {
-                    let details = if name == "tradeassembly.execution.activate" {
-                        Some(execution::activation_blocked_preflight(
-                            self,
-                            arguments.clone(),
-                        ))
-                    } else {
-                        None
-                    };
-                    return mcp::tool_error(
-                        name,
-                        "finance_authority_denied",
-                        "MCP command failed TradeAssembly finance authority checks.",
-                        details,
-                    );
-                }
+            }
+            match current_envelope {
+                Ok(envelope) => match control_plane::prepare_command(
+                    self.runtime.storage.as_ref(),
+                    self.runtime.finance_authority.as_ref(),
+                    envelope.clone(),
+                ) {
+                    Ok(record)
+                        if record.duplicate && name == "tradeassembly.plugin.oauth.start" =>
+                    {
+                        Some(envelope)
+                    }
+                    Ok(record) if record.duplicate => {
+                        return record
+                            .response_status
+                            .map(|status| {
+                                record.response_body.clone().map_or_else(
+                                    || mcp_duplicate_response(name, status),
+                                    |body| mcp_duplicate_response_with_body(name, status, body),
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                mcp::tool_error(
+                                    name,
+                                    "idempotency_in_progress",
+                                    "MCP command is already in progress for this idempotency key.",
+                                    None,
+                                )
+                            });
+                    }
+                    Ok(_) => Some(envelope),
+                    Err(error) if error == "idempotency_conflict" => {
+                        return mcp::tool_error(
+                            name,
+                            "idempotency_conflict",
+                            "MCP command idempotency key was reused with a different payload.",
+                            None,
+                        );
+                    }
+                    Err(error) if error.starts_with("finance_authority:") => {
+                        let details = if name == "tradeassembly.execution.activate" {
+                            Some(execution::activation_blocked_preflight(
+                                self,
+                                arguments.clone(),
+                            ))
+                        } else {
+                            None
+                        };
+                        return mcp::tool_error(
+                            name,
+                            "finance_authority_denied",
+                            "MCP command failed TradeAssembly finance authority checks.",
+                            details,
+                        );
+                    }
+                    Err(_) => None,
+                },
                 Err(_) => None,
-            },
-            Err(_) => None,
+            }
         };
         let arguments = command_envelope
             .as_ref()
@@ -3212,6 +4294,8 @@ impl TradeAssemblyService {
             "tradeassembly.broker.connect" => broker_onboarding::connect(self, arguments.clone()),
             "tradeassembly.broker.status" => broker_onboarding::status(self, arguments.clone()),
             "tradeassembly.broker.verify" => broker_onboarding::verify(self, arguments.clone()),
+            "tradeassembly.order.submit" => agent_orders::submit(self, arguments.clone()),
+            "tradeassembly.order.reconcile" => agent_orders::reconcile(self, arguments.clone()),
             "tradeassembly.health" => {
                 let mut body = self.handle_http("GET", "/health", json!({})).body;
                 body["ok"] = json!(true);
@@ -3323,6 +4407,12 @@ impl TradeAssemblyService {
                 self.handle_http_from_source("mcp", "POST", "/journal/replay-report", arguments)
                     .body
             }
+            "tradeassembly.strategy.schema" => json!({
+                "ok": true,
+                "schema": spec::strategy_spec_schema(),
+                "evaluators": [crate::strategy_kernel::portfolio_program::discovery(), crate::data_strategy::discovery()],
+                "guidance": "Encode only owner-supplied strategy rules. Blank drafts are incomplete. Validate before requesting owner publication; publication does not activate execution."
+            }),
             "tradeassembly.strategy.create" => self.create_strategy(arguments),
             "tradeassembly.strategy.save_draft" | "tradeassembly.strategy.draft.save" => {
                 self.save_builder_draft(arguments)
@@ -3330,7 +4420,13 @@ impl TradeAssemblyService {
             "tradeassembly.strategy.draft.select_node" => {
                 self.select_strategy_semantic_node(arguments)
             }
-            "tradeassembly.strategy.draft.propose_patch" => self.propose_strategy_patch(arguments),
+            "tradeassembly.strategy.draft.propose_patch" => {
+                let mut args = arguments;
+                // Preserve the authenticated principal, but identify the actual
+                // proposing surface rather than presenting agent edits as human edits.
+                args["actor"]["kind"] = json!("agent");
+                self.propose_strategy_patch(args)
+            }
             "tradeassembly.strategy.draft.review_patch"
             | "tradeassembly.strategy.draft.apply_patch" => {
                 let mut args = arguments;
@@ -3360,12 +4456,158 @@ impl TradeAssemblyService {
                 );
                 return self.complete_mcp_command_or_error(name, &command_envelope, 403, response);
             }
-            "tradeassembly.strategy.validate" => self.validate_builder_draft(arguments),
+            "tradeassembly.strategy.validate" => {
+                if let Some(payload) = arguments.get("spec") {
+                    let report = spec::validate_strategy_spec_report(payload);
+                    json!({"ok": true, "valid": report.valid, "compilation": crate::strategy_kernel::portfolio_program::compilation_report(payload, report.valid), "report": report})
+                } else if arguments
+                    .get("strategy_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty())
+                {
+                    self.validate_builder_draft(arguments)
+                } else {
+                    return mcp::tool_error(name, "strategy_validation_input_required", "Supply spec JSON directly or strategy_id for an owned saved draft. File paths are not loaded by this tool.", None);
+                }
+            }
             "tradeassembly.plugin.list" => {
                 json!({"ok": true, "workspacePrimitive": "plugins", "plugins": self.plugins_providers()["plugins"].clone()})
             }
             "tradeassembly.plugin.capability_resolve" => {
                 providers::resolve_capability(self, providers::requirement_from_body(&arguments))
+            }
+            "tradeassembly.strategy.option_selection.create" => {
+                self.dispatch_http(
+                    "POST",
+                    "/product/strategies/option-selections/create",
+                    arguments,
+                )
+                .body
+            }
+            "tradeassembly.strategy.order_plan.prepare" => {
+                self.dispatch_http("POST", order_plans::PREPARE, arguments)
+                    .body
+            }
+            "tradeassembly.strategy.order_plan.reserve" => {
+                self.dispatch_http("POST", order_plans::RESERVE, arguments)
+                    .body
+            }
+            "tradeassembly.strategy.order_plan.release" => {
+                self.dispatch_http("POST", order_plans::RELEASE, arguments)
+                    .body
+            }
+            "tradeassembly.strategy.order_plan.decide" => {
+                self.dispatch_http("POST", order_plans::DECIDE, arguments)
+                    .body
+            }
+            "tradeassembly.strategy.order_plan.select" => {
+                self.dispatch_http("POST", order_plans::SELECT, arguments)
+                    .body
+            }
+            "tradeassembly.strategy.order_plan.submit" => {
+                self.dispatch_http("POST", order_plans::SUBMIT, arguments)
+                    .body
+            }
+            "tradeassembly.strategy.order_plan.settle" => {
+                self.dispatch_http("POST", order_plans::SETTLE, arguments)
+                    .body
+            }
+            "tradeassembly.strategy.order_plan.reconcile" => {
+                self.dispatch_http("POST", order_plans::RECONCILE, arguments)
+                    .body
+            }
+            "tradeassembly.strategy.order_plan.status" => {
+                match order_plans::transport::status(
+                    self,
+                    arguments["planId"].as_str().unwrap_or_default(),
+                ) {
+                    Ok(v) => v,
+                    Err(e) => ServiceResponse::conflict(&e).body,
+                }
+            }
+            "tradeassembly.strategy.selection_plan.prepare" => {
+                self.dispatch_http("POST", selection_plans::PATH, arguments)
+                    .body
+            }
+            "tradeassembly.strategy.session_schedule.prepare" => {
+                self.dispatch_http(
+                    "POST",
+                    "/product/strategies/session-schedules/prepare",
+                    arguments,
+                )
+                .body
+            }
+            "tradeassembly.strategy.session_schedule.get" => {
+                self.dispatch_http(
+                    "POST",
+                    "/product/strategies/session-schedules/get",
+                    arguments,
+                )
+                .body
+            }
+            "tradeassembly.strategy.instrument_screen.create" => {
+                self.dispatch_http(
+                    "POST",
+                    "/product/strategies/instrument-screens/create",
+                    arguments,
+                )
+                .body
+            }
+            "tradeassembly.strategy.instrument_screen.get" => {
+                self.dispatch_http(
+                    "POST",
+                    "/product/strategies/instrument-screens/get",
+                    arguments,
+                )
+                .body
+            }
+            "tradeassembly.strategy.data_collection.create" => {
+                self.dispatch_http(
+                    "POST",
+                    "/product/strategies/data-collections/create",
+                    arguments,
+                )
+                .body
+            }
+            "tradeassembly.strategy.data_collection.get" => {
+                self.dispatch_http(
+                    "POST",
+                    "/product/strategies/data-collections/get",
+                    arguments,
+                )
+                .body
+            }
+            "tradeassembly.strategy.data_capture.create" => {
+                self.dispatch_http(
+                    "POST",
+                    "/product/strategies/data-captures/create",
+                    arguments,
+                )
+                .body
+            }
+            "tradeassembly.strategy.data_capture.get" => {
+                self.dispatch_http("POST", "/product/strategies/data-captures/get", arguments)
+                    .body
+            }
+            "tradeassembly.strategy.data_recipe.step" => {
+                self.dispatch_http("POST", "/product/strategies/data-recipes/step", arguments)
+                    .body
+            }
+            "tradeassembly.strategy.data_recipe.prepare" => {
+                self.dispatch_http(
+                    "POST",
+                    "/product/strategies/data-recipes/prepare",
+                    arguments,
+                )
+                .body
+            }
+            "tradeassembly.strategy.data_plan.prepare" => {
+                self.dispatch_http("POST", "/product/strategies/data-plans/prepare", arguments)
+                    .body
+            }
+            "tradeassembly.strategy.data_run.step" => {
+                self.dispatch_http("POST", "/product/strategies/data-runs/step", arguments)
+                    .body
             }
             "tradeassembly.plugin.capability_graph_resolve" => {
                 capability_graph::resolve(self, arguments)
@@ -3428,6 +4670,73 @@ impl TradeAssemblyService {
             }
             "tradeassembly.plugin.status" => self.plugins_providers(),
             "tradeassembly.indicator.status" => json!({"ok": true, "indicators": ["sma", "rsi"]}),
+            backtest_recomputations::START_TOOL | backtest_recomputations::ADVANCE_TOOL => {
+                let response = backtest_recomputations::mcp_response(self, name, &arguments)
+                    .expect("finite recompute mutation");
+                let payload = if response.status >= 400 {
+                    mcp::tool_error(
+                        name,
+                        service_error_code(&response.body)
+                            .as_deref()
+                            .unwrap_or("typed_recompute_refused"),
+                        "Typed recompute command refused.",
+                        Some(json!({"httpStatus":response.status})),
+                    )
+                } else {
+                    mcp::call_tool_with_payload(name, response.body.clone())
+                };
+                if response.status == 503 && response.body["error"]["retryable"] == true {
+                    return payload;
+                }
+                return self.complete_mcp_command_or_error(
+                    name,
+                    &command_envelope,
+                    response.status,
+                    payload,
+                );
+            }
+            "tradeassembly.backtest.batch.create"
+            | "tradeassembly.backtest.batch.list"
+            | "tradeassembly.backtest.batch.get"
+            | "tradeassembly.backtest.batch.process" => {
+                let response = match name {
+                    "tradeassembly.backtest.batch.create" => backtest_batches::create(
+                        self,
+                        json!({"requests":arguments["requests"],"idempotencyKey":arguments["idempotency_key"]}),
+                    ),
+                    "tradeassembly.backtest.batch.list" => backtest_batches::list(
+                        self,
+                        &json!({"strategyId":arguments["strategy_id"]}),
+                    ),
+                    "tradeassembly.backtest.batch.get" => backtest_batches::get(
+                        self,
+                        arguments["batch_id"].as_str().unwrap_or_default(),
+                    ),
+                    _ => backtest_batches::process(
+                        self,
+                        arguments["batch_id"].as_str().unwrap_or_default(),
+                    ),
+                };
+                let payload = if response.status >= 400 {
+                    mcp::tool_error_with_retryability(
+                        name,
+                        service_error_code(&response.body)
+                            .as_deref()
+                            .unwrap_or("backtest_batch_refused"),
+                        "The research batch request could not be completed.",
+                        Some(json!({"httpStatus":response.status})),
+                        response.body["error"]["retryable"] == true,
+                    )
+                } else {
+                    mcp::call_tool_with_payload(name, response.body)
+                };
+                return self.complete_mcp_command_or_error(
+                    name,
+                    &command_envelope,
+                    response.status,
+                    payload,
+                );
+            }
             "tradeassembly.backtest.run" => {
                 backtest_lifecycle::create(self, nested_graphql_request(&arguments)).body
             }
@@ -3472,28 +4781,67 @@ impl TradeAssemblyService {
                 .body
             }
             "tradeassembly.backtest.replay" => {
-                backtest_lifecycle::replay(
+                let response = backtest_lifecycle::replay(
                     self,
                     arguments["run_id"]
                         .as_str()
                         .or_else(|| arguments["backtest_id"].as_str())
                         .unwrap_or_default(),
-                )
-                .body
+                );
+                if response.status >= 400 {
+                    let payload = mcp::tool_error(
+                        name,
+                        service_error_code(&response.body)
+                            .as_deref()
+                            .unwrap_or("backtest_replay_refused"),
+                        "Backtest replay refused.",
+                        Some(json!({"httpStatus":response.status})),
+                    );
+                    return self.complete_mcp_command_or_error(
+                        name,
+                        &command_envelope,
+                        response.status,
+                        payload,
+                    );
+                }
+                response.body
             }
+
             "tradeassembly.robustness.run" => {
-                robustness::create(self, nested_graphql_request(&arguments)).body
+                let response = robustness::create(self, nested_graphql_request(&arguments));
+                if response.status >= 400 {
+                    let payload = mcp::tool_error_with_retryability(
+                        name,
+                        service_error_code(&response.body)
+                            .as_deref()
+                            .unwrap_or("research_admission_refused"),
+                        "The research study request could not be completed.",
+                        Some(json!({"httpStatus":response.status})),
+                        response.body["error"]["retryable"] == true,
+                    );
+                    return self.complete_mcp_command_or_error(
+                        name,
+                        &command_envelope,
+                        response.status,
+                        payload,
+                    );
+                }
+                response.body
             }
             "tradeassembly.robustness.list" => robustness::list(self).body,
             "tradeassembly.robustness.get" => {
                 robustness::get(self, arguments["run_id"].as_str().unwrap_or_default()).body
             }
             "tradeassembly.robustness.process" => {
-                robustness::process(
+                robustness::process_request(
                     self,
                     arguments["worker"]
                         .as_str()
                         .unwrap_or("local-robustness-worker"),
+                    arguments
+                        .get("run_id")
+                        .or_else(|| arguments.get("runId"))
+                        .and_then(Value::as_str),
                 )
                 .body
             }
@@ -3505,24 +4853,50 @@ impl TradeAssemblyService {
                 let run_id = arguments["run_id"].as_str().unwrap_or_default().to_string();
                 robustness::retry(self, &run_id, arguments).body
             }
-            "tradeassembly.dataset_ingestion.create" => {
+            "tradeassembly.dataset_ingestion.create" => dataset_ingestion::mcp_page(
                 self.dispatch_http("POST", "/dataset-ingestions", arguments)
-                    .body
-            }
-            "tradeassembly.dataset_ingestion.list" => {
+                    .body,
+                0,
+                0,
+            ),
+            "tradeassembly.dataset_ingestion.list" => dataset_ingestion::mcp_page(
                 self.dispatch_http("GET", "/dataset-ingestions", arguments)
-                    .body
-            }
+                    .body,
+                0,
+                0,
+            ),
             "tradeassembly.dataset_ingestion.get" | "tradeassembly.dataset_ingestion.status" => {
-                self.dispatch_http(
-                    "GET",
-                    &format!(
-                        "/dataset-ingestions/{}",
-                        arguments["ingestion_id"].as_str().unwrap_or_default()
-                    ),
-                    arguments,
-                )
-                .body
+                let offset = arguments
+                    .get("observation_offset")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let limit = arguments
+                    .get("observation_limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if limit > 1000
+                    || usize::try_from(offset).is_err()
+                    || ["observation_offset", "observation_limit"]
+                        .iter()
+                        .any(|key| {
+                            arguments
+                                .get(key)
+                                .is_some_and(|value| value.as_u64().is_none())
+                        })
+                {
+                    return mcp::tool_error(name, "dataset_observation_page_invalid", "Observation offset must be a nonnegative integer and limit must be between zero and 1000.", None);
+                }
+                let response = self
+                    .dispatch_http(
+                        "GET",
+                        &format!(
+                            "/dataset-ingestions/{}",
+                            arguments["ingestion_id"].as_str().unwrap_or_default()
+                        ),
+                        arguments,
+                    )
+                    .body;
+                dataset_ingestion::mcp_page(response, offset as usize, limit as usize)
             }
             "tradeassembly.dataset_ingestion.cancel" => {
                 self.dispatch_http(
@@ -3738,7 +5112,16 @@ impl TradeAssemblyService {
                     .body
             }
             "tradeassembly.execution.scheduler.run" => {
-                self.dispatch_http("POST", "/scheduler/run", arguments).body
+                let session = arguments.get("sessionDispatch").is_some();
+                let response = self.dispatch_http("POST", "/scheduler/run", arguments).body;
+                if session && response["ok"] == false {
+                    let code = service_error_code(&response)
+                        .unwrap_or_else(|| "session_dispatch_failed".into());
+                    let error = mcp::tool_error(name, &code, &code, None);
+                    return self.complete_mcp_command_or_error(name, &command_envelope, 400, error);
+                } else {
+                    response
+                }
             }
             "tradeassembly.execution.scheduler.stop" => {
                 self.dispatch_http("POST", "/product/scheduler/stop", arguments)
@@ -3815,6 +5198,10 @@ impl TradeAssemblyService {
         ) || name.starts_with("tradeassembly.robustness.")
             || name.starts_with("tradeassembly.derivatives.")
             || name.starts_with("tradeassembly.comparison.")
+            || name.starts_with("tradeassembly.strategy.data_")
+            || name.starts_with("tradeassembly.strategy.instrument_screen.")
+            || name.starts_with("tradeassembly.strategy.selection_plan.")
+            || name.starts_with("tradeassembly.strategy.session_schedule.")
         {
             if let Some(code) = service_error_code(&payload) {
                 let response = mcp::tool_error(
@@ -3861,6 +5248,28 @@ impl TradeAssemblyService {
                 return self.complete_mcp_command_or_error(name, &command_envelope, 400, response);
             }
         }
+        if matches!(
+            name,
+            "tradeassembly.strategy.option_selection.create"
+                | "tradeassembly.strategy.selection_plan.prepare"
+                | "tradeassembly.strategy.order_plan.prepare"
+                | "tradeassembly.strategy.order_plan.reserve"
+                | "tradeassembly.strategy.order_plan.release"
+                | "tradeassembly.strategy.order_plan.decide"
+                | "tradeassembly.strategy.order_plan.select"
+                | "tradeassembly.strategy.order_plan.submit"
+                | "tradeassembly.strategy.order_plan.reconcile"
+                | "tradeassembly.strategy.order_plan.settle"
+                | "tradeassembly.strategy.order_plan.status"
+                | "tradeassembly.strategy.data_recipe.prepare"
+                | "tradeassembly.strategy.data_recipe.step"
+        ) {
+            if let Some(code) = service_error_code(&payload) {
+                let response =
+                    mcp::tool_error(name, &code, "Strategy data operation failed closed.", None);
+                return self.complete_mcp_command_or_error(name, &command_envelope, 409, response);
+            }
+        }
         if name.starts_with("tradeassembly.dataset_ingestion.") {
             let status = dataset_ingestion_status(&payload, 200);
             if status >= 400 {
@@ -3883,6 +5292,11 @@ impl TradeAssemblyService {
         if name.starts_with("tradeassembly.journal.") {
             if let Some(code) = service_error_code(&payload) {
                 return mcp::tool_error(name, &code, "Journal access failed.", None);
+            }
+        }
+        if name.starts_with("tradeassembly.order.") {
+            if let Some(code) = service_error_code(&payload) {
+                return mcp::tool_error(name, &code, "Order operation failed closed.", None);
             }
         }
         let response = mcp::call_tool_with_payload(name, payload);
@@ -4048,9 +5462,7 @@ fn validate_studio_origin(origin: &str) -> Result<(), String> {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 struct TestDatabaseIdentity {
-    #[cfg(unix)]
     device: u64,
-    #[cfg(unix)]
     inode: u64,
 }
 
@@ -4126,7 +5538,7 @@ fn assert_test_database_is_owned(db: &str) {
         panic!("test database factory refuses an existing unregistered database");
     }
 
-    let identity = test_database_identity(&metadata);
+    let identity = test_database_identity(&metadata, &path);
     match registry.get(&path) {
         Some(expected) if expected == &identity => {}
         Some(_) => panic!("test database fixture identity changed"),
@@ -4137,7 +5549,7 @@ fn assert_test_database_is_owned(db: &str) {
 }
 
 #[cfg(unix)]
-fn test_database_identity(metadata: &std::fs::Metadata) -> TestDatabaseIdentity {
+fn test_database_identity(metadata: &std::fs::Metadata, _path: &Path) -> TestDatabaseIdentity {
     use std::os::unix::fs::MetadataExt;
     TestDatabaseIdentity {
         device: metadata.dev(),
@@ -4145,8 +5557,19 @@ fn test_database_identity(metadata: &std::fs::Metadata) -> TestDatabaseIdentity 
     }
 }
 
-#[cfg(not(unix))]
-fn test_database_identity(_metadata: &std::fs::Metadata) -> TestDatabaseIdentity {
+#[cfg(windows)]
+fn test_database_identity(_metadata: &std::fs::Metadata, path: &Path) -> TestDatabaseIdentity {
+    let file = std::fs::File::open(path).expect("test database identity requires an existing file");
+    let identity =
+        winapi_util::file::information(&file).expect("test database identity cannot be inspected");
+    TestDatabaseIdentity {
+        device: identity.volume_serial_number(),
+        inode: identity.file_index(),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn test_database_identity(_metadata: &std::fs::Metadata, _path: &Path) -> TestDatabaseIdentity {
     panic!("file-backed test database ownership is unsupported on this platform; use :memory:")
 }
 
@@ -4178,11 +5601,14 @@ fn validate_mcp_publish_arguments(name: &str, arguments: &Value) -> Option<Value
 pub const GRAPHQL_OPERATIONS: &[&str] = &[
     "LocalWorkspace",
     "StrategyLibrary",
+    "PreviewStrategyImport",
     "StrategyHome",
     "StrategyDetail",
     "StrategyInstrumentContext",
     "StrategyVersionHistory",
     "StrategyBuilder",
+    "InstrumentScreen",
+    "SessionSchedule",
     "StrategyContractMetadata",
     "StrategyResearch",
     "StrategyResearchWorkspace",
@@ -4236,10 +5662,13 @@ pub const GRAPHQL_OPERATIONS: &[&str] = &[
     "DisconnectPluginOAuth",
     "RevokePluginCredentials",
     "RefreshPluginHealth",
+    "DenyEntitlementOverride",
     "RevokeEntitlementOverride",
     "CreateStrategy",
     "CreateStrategyAiDraft",
     "SaveBuilderDraft",
+    "CreateInstrumentScreen",
+    "PrepareSessionSchedule",
     "SelectStrategySemanticNode",
     "ProposeStrategyPatch",
     "ReviewStrategyPatch",
@@ -4251,6 +5680,7 @@ pub const GRAPHQL_OPERATIONS: &[&str] = &[
     "ShareSightlineSelection",
     "SightlineGetContext",
     "ConnectSightlineAgent",
+    "RevokeSightlineSelection",
     "SightlineUpdatePresence",
     "SightlineCreateProposal",
     "SightlineRequestApproval",
@@ -4302,6 +5732,8 @@ pub const GRAPHQL_OPERATIONS: &[&str] = &[
     "SaveExecutionConfig",
     "ActivationReadiness",
     "ActivateExecution",
+    "ControlManagedPosition",
+    "PreviewManagedPositionReassignment",
     "ControlStrategyExecution",
     "DeactivateStrategyExecution",
     "UpdateProviderInstance",
@@ -4311,6 +5743,10 @@ pub const GRAPHQL_OPERATIONS: &[&str] = &[
     "CreateStrategyShareSnapshot",
     "RevokeStrategyShareSnapshot",
     "RunBacktest",
+    "CreateBacktestBatch",
+    "BacktestBatches",
+    "BacktestBatch",
+    "ProcessBacktestBatch",
     "CreateRobustnessRun",
     "ProcessRobustnessRun",
     "CancelRobustnessRun",
@@ -4453,6 +5889,8 @@ type Query {
   strategyInstrumentContext(strategyId: String!): JSON!
   strategyVersionHistory(strategyId: String!): JSON!
   strategyBuilder(strategyId: String!): JSON!
+  instrumentScreen(selectionId: String!): JSON!
+  sessionSchedule(occurrenceId: String!): JSON!
   strategyContractMetadata: JSON!
   strategyResearchWorkspace(strategyId: String!): JSON!
   strategyExecutionWorkspace(strategyId: String!): JSON!
@@ -4462,6 +5900,8 @@ type Query {
   datasetIngestionGet(ingestionId: String!): JSON!
   datasetIngestionStatus(ingestionId: String!): JSON!
   verifyDatasetIngestion(ingestionId: String!): JSON!
+  backtestBatches(strategyId: String!): JSON!
+  backtestBatch(batchId: String!): JSON!
   backtestRuns: JSON!
   backtestRun(runId: String!): JSON!
   backtestReport(runId: String!): JSON!
@@ -4511,10 +5951,13 @@ type Mutation {
   disconnectPluginOAuth(instanceRef: String!, idempotencyKey: String): JSON!
   revokePluginCredentials(instanceRef: String!, idempotencyKey: String): JSON!
   refreshPluginHealth(instanceRef: String!, idempotencyKey: String): JSON!
+  denyEntitlementOverride(pluginInstanceRef: String!, capability: String!, expiresAt: String): JSON!
   revokeEntitlementOverride(grantId: String!): JSON!
   createStrategy(mode: String!, templateId: String, name: String): JSON!
   createStrategyAiDraft(strategyId: String, brief: String!, market: String, horizon: String): JSON!
   saveBuilderDraft(strategyId: String!, name: String!, spec: JSON, capabilityBindings: JSON): JSON!
+  createInstrumentScreen(screen: JSON!, idempotencyKey: String!): JSON!
+  prepareSessionSchedule(schedule: JSON!, idempotencyKey: String!): JSON!
   selectStrategySemanticNode(strategyId: String!, nodeRef: String!): JSON!
   proposeStrategyPatch(strategyId: String!, expectedDraftHash: String, selectionRef: String, specPatch: JSON, summary: String, actor: JSON, purpose: String, evidenceRefs: JSON): JSON!
   reviewStrategyPatch(strategyId: String!, proposalId: String!, decision: String!, actor: JSON): JSON!
@@ -4522,7 +5965,8 @@ type Mutation {
   publishSightlineStrategyEditorSurface(strategyId: String!, route: String): JSON!
   publishSightlineStudioSurface(route: String!): JSON!
   setSightlineSelection(strategyId: String, surfaceId: String, nodeId: String, nodeRef: String, shared: Boolean, actor: JSON): JSON!
-  shareSightlineSelection(strategyId: String!, selectionId: String, actor: JSON): JSON!
+  shareSightlineSelection(strategyId: String, selectionId: String, surfaceId: String, expectedRevocationId: String, idempotencyKey: String, actor: JSON): JSON!
+  revokeSightlineSelection(surfaceId: String!, selectionId: String!, idempotencyKey: String): JSON!
   connectSightlineAgent(strategyId: String, agentId: String, displayName: String, capabilities: JSON): JSON!
   sightlineUpdatePresence(strategyId: String, actor: JSON, state: String): JSON!
   sightlineCreateProposal(strategyId: String!, selectionId: String, summary: String, purpose: String, patch: JSON!, actor: JSON, sightlineRefs: JSON): JSON!
@@ -4574,6 +6018,8 @@ type Mutation {
   observeStudioSetup(instanceRef: String!, mode: String!, idempotencyKey: String!): JSON!
   cancelBacktest(runId: String!, idempotencyKey: String): JSON!
   retryBacktest(runId: String!, idempotencyKey: String): JSON!
+  createBacktestBatch(request: JSON!): JSON!
+  processBacktestBatch(batchId: String!): JSON!
   processBacktest(runId: String!, worker: String): JSON!
   replayBacktest(runId: String!): JSON!
   backtestReportExport(backtestId: String!, exportKind: String): JSON!
@@ -4581,8 +6027,10 @@ type Mutation {
   activationReadiness(configId: String!): JSON!
   activateExecution(configId: String, strategyId: String, acknowledgementIds: [String!]): JSON!
   controlStrategyExecution(activationId: String!, action: String!, idempotencyKey: String): JSON!
+  controlManagedPosition(control: JSON!, idempotencyKey: String!): JSON!
+  previewManagedPositionReassignment(control: JSON!, idempotencyKey: String!): JSON!
   deactivateStrategyExecution(activationId: String!): JSON!
-  schedulerRun(activationId: String, intervalSeconds: Int, maxCycles: Int): JSON!
+  schedulerRun(activationId: String, intervalSeconds: Int, maxCycles: Int, sessionDispatch: JSON, accountMode: String, idempotencyKey: String): JSON!
 }
 "#
 }
@@ -4678,6 +6126,12 @@ fn control_plane_needs_execution_context(path: &str) -> bool {
 
 fn graphql_control_route(operation: &str) -> Option<&'static str> {
     match operation {
+        "ControlManagedPosition" => Some(order_plans::management::ownership::CONTROL),
+        "PreviewManagedPositionReassignment" => Some(order_plans::management::ownership::PREVIEW),
+        "InstrumentScreen" => Some(instrument_screens::GET_PATH),
+        "CreateInstrumentScreen" => Some(instrument_screens::CREATE_PATH),
+        "SessionSchedule" => Some(session_schedules::GET_PATH),
+        "PrepareSessionSchedule" => Some(session_schedules::PREPARE_PATH),
         "CreateDatasetIngestion" => Some("/dataset-ingestions"),
         "CancelDatasetIngestion" => Some("/dataset-ingestions/{ingestion_id}/cancel"),
         "InstallPluginManifest" => Some("/plugins/manifests"),
@@ -4695,7 +6149,8 @@ fn graphql_control_route(operation: &str) -> Option<&'static str> {
         "DisconnectPluginOAuth" => Some("/plugins/oauth/disconnect"),
         "RevokePluginCredentials" => Some("/plugins/instances/{instance_ref}/credentials"),
         "RefreshPluginHealth" => Some("/plugins/instances/{instance_ref}/health:refresh"),
-        "RevokeEntitlementOverride" => Some("/entitlements/{grant_id}"),
+        "DenyEntitlementOverride" => Some(providers::SCOPED_DENY_PATH),
+        "RevokeEntitlementOverride" => Some(providers::REVOKE_OVERRIDE_ROUTE),
         "PublishStrategy" => Some("/product/strategies/publish"),
         "SightlineSessionState" => Some("/product/sightline/session-state"),
         "PublishSightlineStrategyEditorSurface" => {
@@ -4706,6 +6161,7 @@ fn graphql_control_route(operation: &str) -> Option<&'static str> {
         "ShareSightlineSelection" => Some("/product/sightline/selections/share"),
         "SightlineGetContext" => Some("/product/sightline/context/get"),
         "ConnectSightlineAgent" => Some("/product/sightline/agents/connect"),
+        "RevokeSightlineSelection" => Some(sightline::REVOKE_SELECTION_PATH),
         "SightlineUpdatePresence" => Some("/product/sightline/presence/update"),
         "SightlineCreateProposal" => Some("/product/sightline/proposals/create"),
         "SightlineRequestApproval" => Some("/product/sightline/approvals/request"),
@@ -4773,6 +6229,48 @@ fn mcp_control_route(name: &str) -> Option<&'static str> {
 
 fn mcp_object_authorization_route(name: &str) -> Option<&'static str> {
     match name {
+        "tradeassembly.strategy.option_selection.create" => {
+            Some("/product/strategies/option-selections/create")
+        }
+        "tradeassembly.strategy.order_plan.prepare" => Some(order_plans::PREPARE),
+        "tradeassembly.strategy.order_plan.reserve" => Some(order_plans::RESERVE),
+        "tradeassembly.strategy.order_plan.release" => Some(order_plans::RELEASE),
+        "tradeassembly.strategy.order_plan.decide" => Some(order_plans::DECIDE),
+        "tradeassembly.strategy.order_plan.select" => Some(order_plans::SELECT),
+        "tradeassembly.strategy.order_plan.submit" => Some(order_plans::SUBMIT),
+        "tradeassembly.strategy.order_plan.reconcile" => Some(order_plans::RECONCILE),
+        "tradeassembly.strategy.order_plan.settle" => Some(order_plans::SETTLE),
+        "tradeassembly.strategy.selection_plan.prepare" => Some(selection_plans::PATH),
+        "tradeassembly.strategy.session_schedule.prepare" => {
+            Some("/product/strategies/session-schedules/prepare")
+        }
+        "tradeassembly.strategy.session_schedule.get" => {
+            Some("/product/strategies/session-schedules/get")
+        }
+        "tradeassembly.strategy.instrument_screen.create" => {
+            Some("/product/strategies/instrument-screens/create")
+        }
+        "tradeassembly.strategy.instrument_screen.get" => {
+            Some("/product/strategies/instrument-screens/get")
+        }
+        "tradeassembly.strategy.data_collection.create" => {
+            Some("/product/strategies/data-collections/create")
+        }
+        "tradeassembly.strategy.data_collection.get" => {
+            Some("/product/strategies/data-collections/get")
+        }
+        "tradeassembly.strategy.data_capture.create" => {
+            Some("/product/strategies/data-captures/create")
+        }
+        "tradeassembly.strategy.data_capture.get" => Some("/product/strategies/data-captures/get"),
+        "tradeassembly.strategy.data_recipe.step" => Some("/product/strategies/data-recipes/step"),
+        "tradeassembly.strategy.data_recipe.prepare" => {
+            Some("/product/strategies/data-recipes/prepare")
+        }
+        "tradeassembly.strategy.data_plan.prepare" => {
+            Some("/product/strategies/data-plans/prepare")
+        }
+        "tradeassembly.strategy.data_run.step" => Some("/product/strategies/data-runs/step"),
         "tradeassembly.strategy.get" => Some("/product/strategies/get"),
         "tradeassembly.strategy.save_draft" | "tradeassembly.strategy.draft.save" => {
             Some("/product/strategies/save-draft")
@@ -4794,6 +6292,12 @@ fn mcp_object_authorization_route(name: &str) -> Option<&'static str> {
         }
         "tradeassembly.dataset_ingestion.cancel" => {
             Some("/dataset-ingestions/{ingestion_id}/cancel")
+        }
+        "tradeassembly.backtest.batch.create" | "tradeassembly.backtest.batch.list" => {
+            Some("/backtest-batches")
+        }
+        "tradeassembly.backtest.batch.get" | "tradeassembly.backtest.batch.process" => {
+            Some("/backtest-batches/{batch_id}")
         }
         "tradeassembly.backtest.run" => Some("/backtests"),
         "tradeassembly.backtest.get"
@@ -4877,6 +6381,8 @@ fn graphql_object_authorization_route(operation: &str) -> Option<&'static str> {
         | "DatasetIngestionStatus"
         | "CancelDatasetIngestion"
         | "VerifyDatasetIngestion" => Some("/dataset-ingestions/{ingestion_id}"),
+        "CreateBacktestBatch" | "BacktestBatches" => Some("/backtest-batches"),
+        "BacktestBatch" | "ProcessBacktestBatch" => Some("/backtest-batches/{batch_id}"),
         "RunBacktest" => Some("/backtests"),
         "CreateResearchComparison" => Some("/research-comparisons"),
         "CreateRobustnessRun" | "CreateDerivativesAnalysis" => Some("/backtests/{source_run_id}"),
@@ -5109,10 +6615,26 @@ fn map_string(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
         .map(str::to_string)
 }
 
+fn readonly_backtest_path(method: &str, path: &str, body: &Value) -> bool {
+    method.eq_ignore_ascii_case("POST")
+        && body["mode"] == "backtest"
+        && matches!(
+            normalize_path(path).as_str(),
+            "/product/strategies/data-plans/prepare"
+                | "/capability-graph-revisions"
+                | "/capabilities/graph/resolve"
+                | "/strategy/contracts/capability:resolve"
+        )
+}
+
 fn bind_authenticated_studio_request(
     mut request: Value,
     session: &auth::SessionValidationResult,
 ) -> Value {
+    let computation = matches!(
+        graphql_operation_name(&request).as_str(),
+        "ResolveCapability" | "ResolveCapabilityGraph" | "SaveCapabilityGraphRevision"
+    );
     let Some(principal) = session.principal.as_ref().filter(|_| session.authenticated) else {
         return request;
     };
@@ -5120,9 +6642,17 @@ fn bind_authenticated_studio_request(
         return request;
     };
     variables.remove("_studioSession");
+    let backtest = computation && variables.get("mode").is_some_and(|mode| mode == "backtest");
     bind_authenticated_studio_variables(variables, principal);
+    if backtest {
+        variables.insert("mode".into(), json!("backtest"));
+    }
     if let Some(nested) = variables.get_mut("request").and_then(Value::as_object_mut) {
+        let backtest = computation && nested.get("mode").is_some_and(|mode| mode == "backtest");
         bind_authenticated_studio_variables(nested, principal);
+        if backtest {
+            nested.insert("mode".into(), json!("backtest"));
+        }
     }
     request
 }
@@ -5255,11 +6785,16 @@ fn graphql_field(operation: &str) -> &'static str {
     match operation {
         "LocalWorkspace" => "localWorkspace",
         "StrategyLibrary" => "strategyLibrary",
+        "PreviewStrategyImport" => "previewStrategyImport",
         "StrategyHome" => "strategyHome",
         "StrategyDetail" => "strategyDetail",
         "StrategyInstrumentContext" => "strategyInstrumentContext",
         "StrategyVersionHistory" => "strategyVersionHistory",
         "StrategyBuilder" => "strategyBuilder",
+        "InstrumentScreen" => "instrumentScreen",
+        "CreateInstrumentScreen" => "createInstrumentScreen",
+        "SessionSchedule" => "sessionSchedule",
+        "PrepareSessionSchedule" => "prepareSessionSchedule",
         "StrategyContractMetadata" => "strategyContractMetadata",
         "StrategyResearch" | "StrategyResearchWorkspace" => "strategyResearchWorkspace",
         "StrategyExecution" | "StrategyExecutionWorkspace" => "strategyExecutionWorkspace",
@@ -5310,6 +6845,7 @@ fn graphql_field(operation: &str) -> &'static str {
         "DisconnectPluginOAuth" => "disconnectPluginOAuth",
         "RevokePluginCredentials" => "revokePluginCredentials",
         "RefreshPluginHealth" => "refreshPluginHealth",
+        "DenyEntitlementOverride" => "denyEntitlementOverride",
         "RevokeEntitlementOverride" => "revokeEntitlementOverride",
         "CreateStrategy" => "createStrategy",
         "CreateStrategyAiDraft" => "createStrategyAiDraft",
@@ -5325,6 +6861,7 @@ fn graphql_field(operation: &str) -> &'static str {
         "ShareSightlineSelection" => "shareSightlineSelection",
         "SightlineGetContext" => "sightlineGetContext",
         "ConnectSightlineAgent" => "connectSightlineAgent",
+        "RevokeSightlineSelection" => "revokeSightlineSelection",
         "SightlineUpdatePresence" => "sightlineUpdatePresence",
         "SightlineCreateProposal" => "sightlineCreateProposal",
         "SightlineRequestApproval" => "sightlineRequestApproval",
@@ -5376,6 +6913,8 @@ fn graphql_field(operation: &str) -> &'static str {
         "SaveExecutionConfig" => "saveExecutionConfig",
         "ActivationReadiness" => "activationReadiness",
         "ActivateExecution" => "activateExecution",
+        "ControlManagedPosition" => "controlManagedPosition",
+        "PreviewManagedPositionReassignment" => "previewManagedPositionReassignment",
         "ControlStrategyExecution" => "controlStrategyExecution",
         "DeactivateStrategyExecution" => "deactivateStrategyExecution",
         "UpdateProviderInstance" => "updateProviderInstance",
@@ -5384,6 +6923,10 @@ fn graphql_field(operation: &str) -> &'static str {
         "AcknowledgeAlert" => "acknowledgeAlert",
         "CreateStrategyShareSnapshot" => "createStrategyShareSnapshot",
         "RevokeStrategyShareSnapshot" => "revokeStrategyShareSnapshot",
+        "CreateBacktestBatch" => "createBacktestBatch",
+        "BacktestBatches" => "backtestBatches",
+        "BacktestBatch" => "backtestBatch",
+        "ProcessBacktestBatch" => "processBacktestBatch",
         "RunBacktest" => "runBacktest",
         "CreateRobustnessRun" => "createRobustnessRun",
         "ProcessRobustnessRun" => "processRobustnessRun",
@@ -6011,10 +7554,14 @@ fn performance_summary() -> Value {
 }
 
 pub(crate) fn execution_body(service: &TradeAssemblyService) -> Value {
+    execution_body_with_journal(journal_events(service))
+}
+
+pub(crate) fn execution_body_with_journal(events: Value) -> Value {
     json!({
         "activation": {"status": "idle"},
         "activationHistory": [],
-        "journal": {"rows": journal_events(service), "totals": {}},
+        "journal": {"rows": events, "totals": {}},
         "positions": {"items": [sample_position()], "summary": {"openPositions": 1}},
         "positionLifecycle": {"summary": {"status": "open"}, "timeline": []},
         "accountImpact": {"openPositions": 1, "grossExposure": 8.6, "netExposure": 8.6},
@@ -6084,6 +7631,97 @@ mod finance_authority_diagnostic_tests {
 }
 
 #[cfg(test)]
+mod backtest_computation_context_tests {
+    use super::*;
+
+    fn principal() -> auth::SessionPrincipal {
+        auth::SessionPrincipal {
+            provider: "fixture".into(),
+            issuer: "fixture".into(),
+            subject: "actual-owner".into(),
+            email: None,
+            email_verified: None,
+            name: None,
+            picture: None,
+        }
+    }
+    #[test]
+    fn finite_backtest_context_keeps_authenticated_financial_authority_and_actor() {
+        let body = json!({"mode":"backtest","actor":{"id":"forged"},"accountMode":"live",
+            "authorityContext":{"actor":"forged","accountMode":"live"},"idempotencyKey":"context-only"});
+        let path = "/product/strategies/data-plans/prepare";
+        assert!(readonly_backtest_path("POST", path, &body));
+        for forbidden in [
+            "/product/strategies/order-plans/submit",
+            "/product/strategy-execution-activations/activate",
+            "/scheduler/run",
+        ] {
+            assert!(!readonly_backtest_path("POST", forbidden, &body));
+        }
+        assert!(!readonly_backtest_path("GET", path, &body));
+        assert!(!readonly_backtest_path(
+            "POST",
+            path,
+            &json!({"mode":"live"})
+        ));
+        let mut bound =
+            bind_authenticated_invocation_value(body, &principal(), "http", "user", false, None);
+        let original = bound.clone();
+        bound["mode"] = json!("backtest");
+        for key in [
+            "actor",
+            "actorKind",
+            "principalUser",
+            "accountMode",
+            "account_mode",
+            "authorityContext",
+            "authority_context",
+        ] {
+            assert_eq!(bound[key], original[key], "{key}");
+        }
+        assert_eq!(bound["accountMode"], "paper");
+        assert_eq!(bound["actor"]["id"], "actual-owner");
+        let envelope = control_plane::http_envelope("http", "POST", path, &bound).unwrap();
+        assert_eq!(envelope.authority.account_mode, "paper");
+        assert_eq!(envelope.authority.actor, "actual-owner");
+    }
+    #[test]
+    fn studio_graph_backtest_selector_changes_no_other_bound_authority_fields() {
+        let session = auth::SessionValidationResult {
+            authenticated: true,
+            reason: "fixture".into(),
+            principal: Some(principal()),
+        };
+        let input = json!({"operationName":"SaveCapabilityGraphRevision","variables":{
+            "mode":"backtest","actor":{"id":"forged"},"authorityContext":{"actor":"forged","accountMode":"paper"},
+            "request":{"mode":"backtest"}}});
+        let mut expected = input.clone();
+        let variables = expected["variables"].as_object_mut().unwrap();
+        bind_authenticated_studio_variables(variables, session.principal.as_ref().unwrap());
+        bind_authenticated_studio_variables(
+            variables["request"].as_object_mut().unwrap(),
+            session.principal.as_ref().unwrap(),
+        );
+        let bound = bind_authenticated_studio_request(input, &session);
+        assert_eq!(bound["variables"]["mode"], "backtest");
+        assert_eq!(bound["variables"]["request"]["mode"], "backtest");
+        for key in [
+            "accountMode",
+            "account_mode",
+            "authorityContext",
+            "actor",
+            "principalUser",
+        ] {
+            assert_eq!(bound["variables"][key], expected["variables"][key], "{key}");
+        }
+        assert_eq!(
+            bound["variables"]["authorityContext"]["accountMode"],
+            "paper"
+        );
+    }
+}
+
+#[cfg(test)]
 mod local_setup_identity_tests {
     use super::*;
 
@@ -6121,6 +7759,26 @@ mod test_database_factory_safety_tests {
     use super::assert_test_database_is_owned;
     use std::fs;
     use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    #[cfg(windows)]
+    #[test]
+    fn replaced_windows_file_does_not_gain_fixture_authority() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("fixture.db");
+        assert_test_database_is_owned(path.to_str().expect("utf8 path"));
+        let replacement = directory.path().join("replacement.db");
+        fs::write(&replacement, b"replacement sentinel").expect("write replacement");
+        fs::remove_file(&path).expect("remove owned fixture");
+        fs::rename(&replacement, &path).expect("replace fixture");
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            assert_test_database_is_owned(path.to_str().expect("utf8 path"));
+        }))
+        .is_err());
+        assert_eq!(
+            fs::read(&path).expect("read replacement"),
+            b"replacement sentinel"
+        );
+    }
 
     #[test]
     fn fresh_fixture_can_reopen_but_unregistered_populated_file_is_untouched() {
@@ -6195,5 +7853,91 @@ mod snapshot_identity_tests {
                 assert!(response.body.get("factsheet").is_none());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod studio_identity_projection_tests {
+    use super::*;
+    use crate::adapters::local::system::LocalOidcIdentity;
+    use crate::ports::{IdentityPort, TrustedStudioSession};
+
+    #[test]
+    fn verified_studio_identity_survives_restart_refresh_and_rejects_invalid_assertions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("studio.db");
+        let db = db.to_str().unwrap();
+        let base = TradeAssemblyService::test_local(db);
+        let token = "synthetic-studio-projection-token-with-32-bytes";
+        let issuer = "https://studio-projection.example.test";
+        let audience = "studio-projection";
+        let identity = || {
+            LocalOidcIdentity::with_trusted_studio_credential(
+                db,
+                issuer,
+                audience,
+                Some(token.into()),
+            )
+            .unwrap()
+        };
+        let mut runtime = (*base.runtime()).clone();
+        runtime.identity = Arc::new(identity());
+        let service = TradeAssemblyService::from_runtime(db, runtime);
+        let now = service.runtime().clock.now_ms();
+        let actor = crate::adapters::studio_identity::stable_actor(issuer, "alice");
+        let mut assertion = TrustedStudioSession {
+            issuer: issuer.into(),
+            subject: "alice".into(),
+            actor: actor.clone(),
+            audience: vec![audience.into()],
+            display_name: "Synthetic Alice".into(),
+            email: None,
+            expires_at_ms: now + 60_000,
+        };
+        assert!(identity().resolve(&actor, now).is_err());
+        let (signed_in, _) = service
+            .authenticated_studio_invocation(Some(token), Some(assertion.clone()))
+            .unwrap();
+        assert_eq!(
+            signed_in.responsible_human_identity(),
+            Some((issuer, actor.as_str()))
+        );
+        let original = identity().resolve(&actor, now).unwrap();
+        assert_eq!(original.expires_at_ms, assertion.expires_at_ms);
+        assert_eq!(original.subject, actor);
+        assert!(identity().resolve(&actor, assertion.expires_at_ms).is_err());
+        // Reload the owning adapter and refresh only through verified transport.
+        assertion.expires_at_ms += 60_000;
+        service
+            .authenticated_studio_invocation(Some(token), Some(assertion.clone()))
+            .unwrap();
+        let refreshed = identity().resolve(&actor, now).unwrap();
+        assert_eq!(refreshed.expires_at_ms, assertion.expires_at_ms);
+        for case in 0..5 {
+            let mut bad = assertion.clone();
+            let mut credential = token;
+            match case {
+                0 => credential = "wrong-synthetic-transport",
+                1 => bad.expires_at_ms = now - 1,
+                2 => bad.actor = "forged-actor".into(),
+                3 => bad.issuer = "https://foreign.example.test".into(),
+                _ => bad.audience = vec!["foreign-audience".into()],
+            }
+            assert!(service
+                .authenticated_studio_invocation(Some(credential), Some(bad))
+                .is_err());
+            assert_eq!(identity().resolve(&actor, now).unwrap(), refreshed);
+        }
+        let mut bob = assertion;
+        bob.subject = "bob".into();
+        bob.actor = crate::adapters::studio_identity::stable_actor(issuer, "bob");
+        service
+            .authenticated_studio_invocation(Some(token), Some(bob.clone()))
+            .unwrap();
+        assert_eq!(
+            identity().resolve(&bob.actor, now).unwrap().subject,
+            bob.actor
+        );
+        assert_eq!(identity().resolve(&actor, now).unwrap(), refreshed);
     }
 }

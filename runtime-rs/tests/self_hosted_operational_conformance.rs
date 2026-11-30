@@ -443,15 +443,31 @@ fn self_hosted_operational_conformance_against_docker() {
         usize::from(left_claim.is_some()) + usize::from(right_claim.is_some()),
         1
     );
+    let first = left_claim.or(right_claim).expect("one lease claimant wins");
+    assert_eq!(
+        peer.leases.current(&lease_resource).unwrap(),
+        Some(first.clone())
+    );
     restarted
         .leases
-        .release(
-            left_claim
-                .as_ref()
-                .or(right_claim.as_ref())
-                .expect("one lease claimant wins"),
-        )
+        .release(&first)
         .expect("release raced lease fixture");
+    assert_eq!(peer.leases.current(&lease_resource).unwrap(), None);
+    assert!(restarted.leases.renew(&first, now + 1, 1_000).is_err());
+    let next = peer
+        .leases
+        .acquire(&lease_resource, &first.owner, now + 1, 1_000)
+        .unwrap()
+        .expect("released occurrence is available to a new claim");
+    assert!(next.fencing_token > first.fencing_token);
+    assert!(restarted.leases.release(&first).is_err());
+    assert_eq!(
+        restarted.leases.current(&lease_resource).unwrap(),
+        Some(next.clone())
+    );
+    peer.leases
+        .release(&next)
+        .expect("release replacement claim");
 
     let failing_resolver = Arc::new(TestSecretResolver {
         postgres_url: std::env::var("TRADEASSEMBLY_TEST_POSTGRES_URL").expect("test postgres URL"),

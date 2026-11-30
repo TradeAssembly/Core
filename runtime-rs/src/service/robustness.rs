@@ -114,6 +114,14 @@ pub fn create(service: &TradeAssemblyService, body: Value) -> ServiceResponse {
     {
         return ServiceResponse::object_unavailable();
     }
+    if let Err(code) = super::research_admission::reserve(
+        service,
+        crate::ports::ResearchAdmissionKind::RobustnessStudy,
+        &run_id,
+        &request_hash,
+    ) {
+        return super::research_admission::refusal(&code);
+    }
     match robustness_lifecycle::create(
         service.runtime().as_ref(),
         robustness_lifecycle::CreateRobustnessRun {
@@ -208,6 +216,7 @@ pub fn list(service: &TradeAssemblyService) -> ServiceResponse {
                 .map(|run| run_value(service, run, false))
                 .collect::<Vec<_>>(),
             "noAdvice": LEGAL_BOUNDARY,
+            "capacity": super::research_admission::status(service, crate::ports::ResearchAdmissionKind::RobustnessStudy),
         })),
         Err(code) => ServiceResponse::conflict(&code),
     }
@@ -310,13 +319,13 @@ pub fn export(service: &TradeAssemblyService, run_id: &str, format: &str) -> Ser
         Err(code) if code == "robustness_not_found" => return ServiceResponse::bad_request(&code),
         Err(code) => return ServiceResponse::conflict(&code),
     };
-    let (media_type, extension, bytes) = match format {
+    let (media_type, extension, content) = match format {
         "json" => {
             let evidence = match crate::robustness_projection::public_evidence(&manifest, &result) {
                 Ok(value) => value,
                 Err(code) => return ServiceResponse::conflict(&code),
             };
-            match serde_json_canonicalizer::to_vec(&json!({
+            match serde_json_canonicalizer::to_string(&json!({
                 "manifest": manifest,
                 "result": result,
                 "evidence": evidence,
@@ -329,7 +338,7 @@ pub fn export(service: &TradeAssemblyService, run_id: &str, format: &str) -> Ser
             }
         }
         "csv" => match robustness_csv(&manifest, &result) {
-            Ok(value) => ("text/csv", "csv", value.into_bytes()),
+            Ok(value) => ("text/csv", "csv", value),
             Err(code) => return ServiceResponse::conflict(&code),
         },
         _ => return ServiceResponse::bad_request("robustness_export_format_invalid"),
@@ -337,12 +346,13 @@ pub fn export(service: &TradeAssemblyService, run_id: &str, format: &str) -> Ser
     match service.runtime().exports.write(
         &format!("robustness/{run_id}/report.{extension}"),
         media_type,
-        &bytes,
+        content.as_bytes(),
     ) {
         Ok(artifact) => ServiceResponse::ok(json!({
             "runId": run_id,
             "format": format,
             "artifact": artifact,
+            "content": content,
             "resultHash": result.result_hash,
             "navigation": navigation(service, &manifest, run_id),
             "noAdvice": LEGAL_BOUNDARY,
@@ -421,12 +431,21 @@ pub fn retry(service: &TradeAssemblyService, run_id: &str, body: Value) -> Servi
     }
 }
 
-pub fn process(service: &TradeAssemblyService, worker: &str) -> ServiceResponse {
-    if service.invocation_owner().is_some() {
+pub fn process_request(
+    service: &TradeAssemblyService,
+    worker: &str,
+    run_id: Option<&str>,
+) -> ServiceResponse {
+    if let Some(id) = run_id {
+        if let Err(response) = service.require_object("robustness_run", id) {
+            return response;
+        }
+    } else if service.invocation_owner().is_some() {
         return ServiceResponse::object_unavailable();
     }
     let runtime = service.runtime();
-    match robustness_lifecycle::process_with(runtime.as_ref(), worker, &|manifest, _| {
+    let execute = |manifest: &crate::robustness_contracts::RobustnessRunManifest,
+                   _: &crate::robustness_contracts::RobustnessAttempt| {
         let sources = std::iter::once(&manifest.content.source)
             .chain(manifest.content.supporting_sources.iter())
             .map(|binding| source_artifacts(runtime.as_ref(), binding))
@@ -436,11 +455,19 @@ pub fn process(service: &TradeAssemblyService, worker: &str) -> ServiceResponse 
             &sources,
             runtime.clock.now_ms(),
         )
-    }) {
+    };
+    let result = match run_id {
+        Some(id) => robustness_lifecycle::process_run_with(runtime.as_ref(), worker, id, &execute),
+        None => robustness_lifecycle::process_with(runtime.as_ref(), worker, &execute),
+    };
+    match result {
         Ok(Some(run)) => ServiceResponse::ok(run_value(service, run, true)),
-        Ok(None) => ServiceResponse {
-            status: 202,
-            body: json!({"state":"idle","noAdvice":LEGAL_BOUNDARY}),
+        Ok(None) => match run_id {
+            Some(id) => get(service, id),
+            None => ServiceResponse {
+                status: 202,
+                body: json!({"state":"idle","noAdvice":LEGAL_BOUNDARY}),
+            },
         },
         Err(code)
             if code == "robustness_not_found" || code == "robustness_source_integrity_failed" =>

@@ -112,6 +112,25 @@ pub fn process_with(
     worker: &str,
     executor: &RobustnessExecutor<'_>,
 ) -> Result<Option<RobustnessRunRecord>, String> {
+    process_selected_with(runtime, worker, None, executor)
+}
+
+/// The service boundary must authorize this exact run before calling.
+pub fn process_run_with(
+    runtime: &ServiceRuntime,
+    worker: &str,
+    run_id: &str,
+    executor: &RobustnessExecutor<'_>,
+) -> Result<Option<RobustnessRunRecord>, String> {
+    process_selected_with(runtime, worker, Some(run_id), executor)
+}
+
+fn process_selected_with(
+    runtime: &ServiceRuntime,
+    worker: &str,
+    selected_run: Option<&str>,
+    executor: &RobustnessExecutor<'_>,
+) -> Result<Option<RobustnessRunRecord>, String> {
     let now = runtime.clock.now_ms();
     let recovery_context = SideEffectContext::new(
         AuthorityContext {
@@ -121,15 +140,28 @@ pub fn process_with(
         },
         IdempotencyKey::new(format!("robustness-recovery:{worker}:{now}"))?,
     );
-    recover(runtime, &recovery_context)?;
-    let Some(delivery) = runtime
-        .queue
-        .claim(QUEUE, worker, now, LEASE_MS, 1)?
-        .into_iter()
-        .next()
-    else {
+    let deliveries = if let Some(run_id) = selected_run {
+        let run = runtime
+            .robustness
+            .get_run(run_id)?
+            .ok_or_else(|| "robustness_not_found".to_string())?;
+        recover_runs(runtime, vec![run], &recovery_context)?;
+        runtime
+            .queue
+            .claim_partition(QUEUE, run_id, worker, now, LEASE_MS)?
+    } else {
+        recover(runtime, &recovery_context)?;
+        runtime.queue.claim(QUEUE, worker, now, LEASE_MS, 1)?
+    };
+    let Some(delivery) = deliveries.into_iter().next() else {
         return Ok(None);
     };
+    if selected_run.is_some_and(|id| {
+        delivery.partition_key.as_deref() != Some(id)
+            || delivery.payload["runId"].as_str() != Some(id)
+    }) {
+        return Err("robustness_queue_binding_invalid".into());
+    }
     let Some((run_id, manifest_hash, attempt_id)) = queue_payload(&delivery.payload) else {
         runtime
             .queue
@@ -441,8 +473,16 @@ pub fn recover(
     runtime: &ServiceRuntime,
     context: &SideEffectContext,
 ) -> Result<Vec<RobustnessRunRecord>, String> {
+    recover_runs(runtime, runtime.robustness.list_runs()?, context)
+}
+
+fn recover_runs(
+    runtime: &ServiceRuntime,
+    runs: Vec<RobustnessRunRecord>,
+    context: &SideEffectContext,
+) -> Result<Vec<RobustnessRunRecord>, String> {
     let mut recovered = Vec::new();
-    for run in runtime.robustness.list_runs()? {
+    for run in runs {
         if run.state == RobustnessRunState::Queued {
             ensure_queued(runtime, &run)?;
             recovered.push(run);

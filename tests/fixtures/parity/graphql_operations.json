@@ -156,5 +156,18 @@
   "UpgradePluginInstance",
   "ValidateBuilderDraft",
   "ValidateStrategyExpression",
-  "VerifyDatasetIngestion"
+  "VerifyDatasetIngestion",
+  "ControlManagedPosition",
+  "CreateInstrumentScreen",
+  "DenyEntitlementOverride",
+  "InstrumentScreen",
+  "PrepareSessionSchedule",
+  "PreviewManagedPositionReassignment",
+  "PreviewStrategyImport",
+  "RevokeSightlineSelection",
+  "SessionSchedule",
+  "BacktestBatch",
+  "BacktestBatches",
+  "CreateBacktestBatch",
+  "ProcessBacktestBatch"
 ]

@@ -114,6 +114,8 @@ fn bar(timestamp: &str, open: f64, close: f64) -> HistoricalObservation {
             low: open.min(close),
             close,
             volume: 100.0,
+            vwap: None,
+            session: None,
         }),
     }
 }
@@ -125,6 +127,7 @@ fn manifest(
     currency: &str,
 ) -> BacktestRunManifest {
     let configuration = BacktestConfiguration {
+        typed_evaluation: None,
         schema: BACKTEST_CONFIGURATION_SCHEMA.to_string(),
         strategy: StrategyVersionBinding {
             strategy_id: "strategy-1".to_string(),
@@ -959,6 +962,145 @@ fn comparison_http_surface_exposes_durable_artifact_and_exports_after_restart() 
         fetched.body["artifact"]["artifact"]["comparisonHash"],
         created.body["artifact"]["artifact"]["comparisonHash"]
     );
+    // A later edited version must not replace the revision bound to the run.
+    let mut reviewed = version.clone();
+    reviewed["version"] = json!(1);
+    let mut changed = reviewed.clone();
+    changed["id"] = json!("version-2");
+    changed["version"] = json!(2);
+    changed["spec"]["name"] = json!("Changed after comparison");
+    for (key, value) in [("strategy-1:1", reviewed), ("strategy-1:2", changed)] {
+        restarted
+            .runtime()
+            .storage
+            .put_json("strategy_versions", key, value, &context("saved-versions"))
+            .unwrap();
+    }
+    let prepare_request = json!({"strategyId":"strategy-1", "comparisonId":comparison_id,
+        "sourceRunId":"backtest-http-a", "manifestHash":created.body["manifest"]["manifestHash"]});
+    let prepared = restarted.handle_http(
+        "POST",
+        "/product/strategies/research/promote-to-paper",
+        prepare_request.clone(),
+    );
+    assert_eq!(prepared.body["body"]["status"], "prepared", "{prepared:?}");
+    let selection = prepared.body["body"]["researchSelection"].clone();
+    assert_eq!(selection["strategyVersionId"], "version-1");
+    assert_eq!(selection["paperSetupKind"], "compiled_price");
+    let setup = json!({"strategyId":"strategy-1", "versionId":"version-1", "mode":"paper",
+        "researchSelection":selection, "providerRef":"sim"});
+    let saved = restarted.handle_http(
+        "POST",
+        "/product/strategy-execution-configs/save",
+        setup.clone(),
+    );
+    assert_eq!(
+        saved.body["body"]["item"]["strategyVersionId"], "version-1",
+        "{saved:?}"
+    );
+    assert_eq!(saved.body["body"]["item"]["researchSelection"], selection);
+    assert_eq!(saved.body["body"]["item"]["symbol"], "SPY");
+    assert_eq!(saved.body["body"]["item"]["timeframe"], "1h");
+    let mut changed_subject = setup.clone();
+    changed_subject["params"] = json!({"symbol":"QQQ", "timeframe":"1m"});
+    let refused_subject = restarted.handle_http(
+        "POST",
+        "/product/strategy-execution-configs/save",
+        changed_subject,
+    );
+    assert_eq!(refused_subject.body["body"]["status"], "blocked");
+    assert_eq!(
+        refused_subject.body["body"]["error"]["code"],
+        "research_execution_binding_mismatch"
+    );
+    assert!(refused_subject.body["body"]["configId"].is_null());
+    let config_id = saved.body["body"]["configId"].as_str().unwrap();
+    assert_eq!(
+        restarted
+            .runtime()
+            .storage
+            .get_json("execution_configs", config_id)
+            .unwrap()
+            .unwrap()["researchSelection"],
+        selection
+    );
+    let retried = restarted.handle_http(
+        "POST",
+        "/product/strategy-execution-configs/save",
+        setup.clone(),
+    );
+    assert_eq!(
+        retried.body["body"]["item"], saved.body["body"]["item"],
+        "retry must recover the stored configuration"
+    );
+    let mut stripped = setup.clone();
+    stripped
+        .as_object_mut()
+        .unwrap()
+        .remove("researchSelection");
+    stripped["configId"] = json!(config_id);
+    let refused =
+        restarted.handle_http("POST", "/product/strategy-execution-configs/save", stripped);
+    assert_eq!(
+        refused.body["body"]["error"]["code"],
+        "research_config_conflict"
+    );
+    assert_eq!(
+        restarted
+            .runtime()
+            .storage
+            .get_json("execution_configs", config_id)
+            .unwrap()
+            .unwrap()["researchSelection"],
+        selection
+    );
+    let mut wrong_version = setup;
+    wrong_version["versionId"] = json!("version-2");
+    let refused = restarted.handle_http(
+        "POST",
+        "/product/strategy-execution-configs/save",
+        wrong_version,
+    );
+    assert_eq!(
+        refused.body["body"]["error"]["code"],
+        "research_execution_binding_mismatch"
+    );
+    let mut stale = prepare_request.clone();
+    stale["manifestHash"] = json!("sha256:stale");
+    let refused = restarted.handle_http(
+        "POST",
+        "/product/strategies/research/promote-to-paper",
+        stale,
+    );
+    assert_eq!(
+        refused.body["body"]["error"]["code"],
+        "research_selection_stale"
+    );
+
+    let mut substituted = version.clone();
+    substituted["spec"]["name"] = json!("Substituted under the same version id");
+    restarted
+        .runtime()
+        .storage
+        .put_json(
+            "strategy_versions",
+            "strategy-1:1",
+            substituted,
+            &context("substituted-version"),
+        )
+        .unwrap();
+    // Repeat the EXACT earlier request: provenance must be revalidated,
+    // not served from the control-plane mutation replay cache.
+    let refused = restarted.handle_http(
+        "POST",
+        "/product/strategies/research/promote-to-paper",
+        prepare_request,
+    );
+    assert_eq!(
+        refused.body["body"]["error"]["code"],
+        "research_revision_mismatch"
+    );
+
     let listed = restarted.handle_http("GET", "/research-comparisons", json!({}));
     assert_eq!(listed.status, 200, "{listed:#?}");
     assert_eq!(listed.body["comparisons"].as_array().map(Vec::len), Some(1));

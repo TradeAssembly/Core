@@ -351,14 +351,65 @@ where
     0
 }
 
+fn unaffected_dalek_build(lock: &str, rustc_version: &str) -> bool {
+    let stable_release = rustc_version
+        .lines()
+        .find_map(|line| line.strip_prefix("release: "))
+        .is_some_and(|release| {
+            let mut parts = release.split('.');
+            (&mut parts)
+                .take(3)
+                .filter(|part| part.parse::<u32>().is_ok())
+                .count()
+                == 3
+                && parts.next().is_none()
+        });
+    let mut dalek = lock.split("\n[[package]]\n").filter(|package| {
+        package
+            .lines()
+            .any(|line| line == "name = \"curve25519-dalek\"")
+    });
+    stable_release
+        && dalek
+            .next()
+            .is_some_and(|package| package.lines().any(|line| line == "version = \"4.1.3\""))
+        && dalek.next().is_none()
+}
+
+fn apply_dalek_audit_disposition(command: &mut Command) {
+    if std::env::var_os("RUSTC_BOOTSTRAP").is_some() {
+        return;
+    }
+    let rustc = std::env::var_os("RUSTC")
+        .or_else(|| std::env::var_os("CARGO_BUILD_RUSTC"))
+        .unwrap_or_else(|| "rustc".into());
+    let (Ok(lock), Ok(version)) = (
+        std::fs::read_to_string("Cargo.lock"),
+        Command::new(rustc).arg("-vV").output(),
+    ) else {
+        return;
+    };
+    let Ok(version_text) = std::str::from_utf8(&version.stdout) else {
+        return;
+    };
+    if version.status.success() && unaffected_dalek_build(&lock, version_text) {
+        eprintln!(
+            "RUSTSEC-2026-0620: Dalek 4.1.3 on stable Rust cannot select the affected backend."
+        );
+        command.args(["--ignore", "RUSTSEC-2026-0620"]);
+    }
+}
+
 fn run_command(check: &Check) -> Result<i32, i32> {
-    let status = Command::new(check.program)
-        .args(check.args)
-        .status()
-        .map_err(|error| {
-            eprintln!("Failed to run {}: {error}", format_command(check));
-            1
-        })?;
+    let mut command = Command::new(check.program);
+    command.args(check.args);
+    if check.program == "cargo" && check.args.first() == Some(&"audit") {
+        apply_dalek_audit_disposition(&mut command);
+    }
+    let status = command.status().map_err(|error| {
+        eprintln!("Failed to run {}: {error}", format_command(check));
+        1
+    })?;
     if status.success() {
         Ok(0)
     } else {
@@ -416,6 +467,24 @@ mod tests {
         assert!(!commands
             .iter()
             .any(|command| command == "cargo test --workspace"));
+    }
+
+    #[test]
+    fn dalek_advisory_disposition_requires_the_stable_locked_backend() {
+        let lock = "\n[[package]]\nname = \"curve25519-dalek\"\nversion = \"4.1.3\"\n";
+        let stable = "release: 1.98.0\n";
+        assert!(super::unaffected_dalek_build(lock, stable));
+        assert!(!super::unaffected_dalek_build(
+            lock,
+            "release: 1.99.0-nightly\n"
+        ));
+        assert!(!super::unaffected_dalek_build(lock, "rustc 1.98.0"));
+        let newer = lock.replace("4.1.3", "5.0.0");
+        assert!(!super::unaffected_dalek_build(&newer, stable));
+        assert!(!super::unaffected_dalek_build(
+            &(lock.to_owned() + &newer),
+            stable
+        ));
     }
 
     #[test]

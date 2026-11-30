@@ -376,9 +376,11 @@ fn unaffected_dalek_build(lock: &str, rustc_version: &str) -> bool {
         && dalek.next().is_none()
 }
 
-fn apply_dalek_audit_disposition(command: &mut Command) {
+const DALEK_AVX512_ADVISORY: &str = "RUSTSEC-2026-0620";
+
+fn unaffected_dalek_in_current_build() -> bool {
     if std::env::var_os("RUSTC_BOOTSTRAP").is_some() {
-        return;
+        return false;
     }
     let rustc = std::env::var_os("RUSTC")
         .or_else(|| std::env::var_os("CARGO_BUILD_RUSTC"))
@@ -387,25 +389,54 @@ fn apply_dalek_audit_disposition(command: &mut Command) {
         std::fs::read_to_string("Cargo.lock"),
         Command::new(rustc).arg("-vV").output(),
     ) else {
-        return;
+        return false;
     };
-    let Ok(version_text) = std::str::from_utf8(&version.stdout) else {
-        return;
-    };
-    if version.status.success() && unaffected_dalek_build(&lock, version_text) {
-        eprintln!(
-            "RUSTSEC-2026-0620: Dalek 4.1.3 on stable Rust cannot select the affected backend."
-        );
-        command.args(["--ignore", "RUSTSEC-2026-0620"]);
-    }
+    version.status.success()
+        && std::str::from_utf8(&version.stdout)
+            .is_ok_and(|text| unaffected_dalek_build(&lock, text))
+}
+
+fn stable_dalek_deny_policy(config: &str) -> String {
+    config.replacen(
+        "ignore = [",
+        &format!(
+            "ignore = [\n  {{ id = \"{DALEK_AVX512_ADVISORY}\", reason = \"Dalek 4.1.3 on stable Rust cannot select the affected backend\" }},"
+        ),
+        1,
+    )
 }
 
 fn run_command(check: &Check) -> Result<i32, i32> {
     let mut command = Command::new(check.program);
     command.args(check.args);
-    if check.program == "cargo" && check.args.first() == Some(&"audit") {
-        apply_dalek_audit_disposition(&mut command);
-    }
+    let scanner = check.args.first().copied();
+    let _deny_policy = if check.program == "cargo"
+        && matches!(scanner, Some("deny" | "audit"))
+        && unaffected_dalek_in_current_build()
+    {
+        eprintln!("{DALEK_AVX512_ADVISORY}: stable Rust and locked Dalek 4.1.3 verified.");
+        if scanner == Some("deny") {
+            // Preserve the committed policy for all other builds and checks.
+            // The pinned cargo-deny accepts advisory IDs and reasons.
+            let temporary = (|| {
+                let original = std::fs::read_to_string("deny.toml")?;
+                let file = tempfile::NamedTempFile::new()?;
+                std::fs::write(file.path(), stable_dalek_deny_policy(&original))?;
+                Ok::<_, std::io::Error>(file)
+            })()
+            .map_err(|error| {
+                eprintln!("Cannot prepare the exact Dalek audit disposition: {error}");
+                1
+            })?;
+            command.arg("--config").arg(temporary.path());
+            Some(temporary)
+        } else {
+            command.args(["--ignore", DALEK_AVX512_ADVISORY]);
+            None
+        }
+    } else {
+        None
+    };
     let status = command.status().map_err(|error| {
         eprintln!("Failed to run {}: {error}", format_command(check));
         1

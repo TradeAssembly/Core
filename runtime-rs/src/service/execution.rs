@@ -7381,11 +7381,44 @@ fn persist(
         AuthorityContext::local_cli(),
         IdempotencyKey::new(format!("{event_type}:{key}")).expect("valid idempotency key"),
     );
-    service
-        .runtime()
-        .storage
-        .put_json(namespace, key, value.clone(), &context)
-        .expect("persist execution state");
+    let storage = &service.runtime().storage;
+    if matches!(namespace, RUNS_NS | ACTIVATIONS_NS)
+        && matches!(value["state"].as_str(), Some("active" | "paused"))
+    {
+        // A worker can finish an occurrence after a concurrent Stop. Its
+        // completion must not make that same activation runnable again.
+        let writes = [StorageWrite::new(
+            namespace,
+            key,
+            value.clone(),
+            context.clone(),
+        )];
+        loop {
+            let current = storage
+                .get_json(namespace, key)
+                .expect("read execution state");
+            if current.as_ref().is_some_and(|current| {
+                matches!(
+                    current["state"].as_str(),
+                    Some("stopped" | "emergency_stopped")
+                )
+            }) {
+                return;
+            }
+            let expected = [StorageExpectation::new(namespace, key, current)];
+            if storage
+                .put_json_batch(&writes, &expected)
+                .expect("persist execution state")
+                == ComparePutOutcome::Updated
+            {
+                break;
+            }
+        }
+    } else {
+        storage
+            .put_json(namespace, key, value.clone(), &context)
+            .expect("persist execution state");
+    }
     let _ = service
         .runtime()
         .record_side_effect(event_type, value, &context);
@@ -7478,6 +7511,45 @@ fn slug(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_blocked_cycle_cannot_restore_a_stopped_activation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy-stop.sqlite");
+        let db = db.to_str().unwrap();
+        let service =
+            TradeAssemblyService::from_runtime(db, crate::adapters::local::test_runtime(db));
+        let activation = "legacy-stopped";
+        let run_id = run_id_for_activation(activation);
+        let mut stale = json!({
+            "activationId": activation,
+            "executionRunId": run_id,
+            "symbol": "SPY",
+            "state": "active",
+            "cycle": 0,
+        });
+        let stopped = json!({"state":"stopped", "stateReason":"deactivated_by_user"});
+        persist(&service, RUNS_NS, &run_id, stopped.clone(), "test.stop");
+        persist(
+            &service,
+            ACTIVATIONS_NS,
+            activation,
+            stopped.clone(),
+            "test.stop",
+        );
+
+        let outcome = complete_effect_free_cycle(
+            &service,
+            &mut stale,
+            1,
+            &json!({}),
+            "market_data_unavailable",
+            json!({}),
+        );
+        assert_eq!(outcome["effectsApplied"], false);
+        assert_eq!(get(&service, RUNS_NS, &run_id), Some(stopped.clone()));
+        assert_eq!(get(&service, ACTIVATIONS_NS, activation), Some(stopped));
+    }
 
     #[test]
     fn legacy_scheduler_recovery_preserves_selected_stop_and_other_run_interval() {

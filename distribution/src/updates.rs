@@ -3,15 +3,23 @@
 //! The signing key is supplied by the trusted release configuration, never the feed.
 
 use crate::{is_digest, Result, TARGETS};
+use aws_lc_rs::{
+    encoding::AsDer,
+    signature::{ParsedPublicKey, ML_DSA_65},
+};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ed25519_dalek::{Signature, VerifyingKey};
 use semver::Version;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use url::Url;
 
 pub(crate) const DOMAIN: &[u8] = b"tradeassembly.binary-update.v1\0";
+pub const HYBRID_UPDATE_DOMAIN: &[u8] = b"tradeassembly.binary-update.hybrid.v2\0";
 const MAX_METADATA: usize = 65_536;
+const ML_DSA_65_SPKI_BYTES: usize = 1_974;
+const ML_DSA_65_SIGNATURE_BYTES: usize = 3_309;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
@@ -61,6 +69,41 @@ pub struct SignedBinaryRelease {
     pub signature: String,
 }
 
+/// Separate envelope for an update feed whose readers require both signatures.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedHybridBinaryRelease {
+    pub schema_version: u32,
+    /// Standard base64 of the exact v1 release payload.
+    pub payload: String,
+    pub ed25519_signature: String,
+    pub ml_dsa65_signature: String,
+}
+
+pub struct HybridUpdateTrust {
+    pub(crate) classical: [u8; 32],
+    pub(crate) pq_trust_sha256: String,
+    pq: ParsedPublicKey,
+}
+
+impl HybridUpdateTrust {
+    pub fn new(classical: [u8; 32], pq_spki: &[u8]) -> Result<Self> {
+        VerifyingKey::from_bytes(&classical).map_err(|_| "update_key_invalid")?;
+        if pq_spki.len() != ML_DSA_65_SPKI_BYTES {
+            return Err("update_pq_key_invalid".into());
+        }
+        let pq = ParsedPublicKey::new(&ML_DSA_65, pq_spki).map_err(|_| "update_pq_key_invalid")?;
+        if pq.as_der().map_err(|_| "update_pq_key_invalid")?.as_ref() != pq_spki {
+            return Err("update_pq_key_invalid".into());
+        }
+        Ok(Self {
+            classical,
+            pq_trust_sha256: format!("{:x}", Sha256::digest(pq_spki)),
+            pq,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "decision", rename_all = "snake_case")]
 pub enum UpdateDecision {
@@ -89,6 +132,27 @@ pub fn plan(
     trusted_public_key: &[u8; 32],
     now: u64,
 ) -> Result<UpdateDecision> {
+    plan_authenticated(installed, now, || {
+        authenticate(envelope, trusted_public_key, now)
+    })
+}
+
+/// Plans from the hybrid feed. The caller supplies the trusted keys from its
+/// release configuration. An Ed25519-only envelope cannot select this path.
+pub fn plan_hybrid(
+    installed: &Installation,
+    envelope: &[u8],
+    trust: &HybridUpdateTrust,
+    now: u64,
+) -> Result<UpdateDecision> {
+    plan_authenticated(installed, now, || authenticate_hybrid(envelope, trust, now))
+}
+
+fn plan_authenticated(
+    installed: &Installation,
+    now: u64,
+    verify: impl FnOnce() -> Result<BinaryRelease>,
+) -> Result<UpdateDecision> {
     let current =
         Version::parse(&installed.version).map_err(|_| "update_installed_version_invalid")?;
     match &installed.profile {
@@ -105,7 +169,7 @@ pub fn plan(
     if !current.pre.is_empty() || !current.build.is_empty() {
         return Err("update_stable_installation_version_invalid".into());
     }
-    let release = authenticate(envelope, trusted_public_key, now)?;
+    let release = verify()?;
     if release.product != installed.product || release.target != installed.target {
         return Err("update_installation_identity_mismatch".into());
     }
@@ -158,16 +222,53 @@ pub(crate) fn authenticate(
     let payload = STANDARD
         .decode(&signed.payload)
         .map_err(|_| "update_payload_invalid")?;
+    verify_ed25519(&payload, &signed.signature, trusted_public_key)?;
+    parse_authenticated_release(&payload, now)
+}
+
+pub(crate) fn authenticate_hybrid(
+    envelope: &[u8],
+    trust: &HybridUpdateTrust,
+    now: u64,
+) -> Result<BinaryRelease> {
+    if envelope.len() > MAX_METADATA {
+        return Err("update_metadata_limit".into());
+    }
+    let signed: SignedHybridBinaryRelease =
+        serde_json::from_slice(envelope).map_err(|_| "update_envelope_invalid")?;
+    if signed.schema_version != 2 {
+        return Err("update_envelope_invalid".into());
+    }
+    let payload = STANDARD
+        .decode(&signed.payload)
+        .map_err(|_| "update_payload_invalid")?;
+    verify_ed25519(&payload, &signed.ed25519_signature, &trust.classical)?;
     let signature = STANDARD
-        .decode(&signed.signature)
+        .decode(&signed.ml_dsa65_signature)
+        .map_err(|_| "update_pq_signature_invalid")?;
+    if signature.len() != ML_DSA_65_SIGNATURE_BYTES {
+        return Err("update_pq_signature_invalid".into());
+    }
+    trust
+        .pq
+        .verify_sig(&[HYBRID_UPDATE_DOMAIN, &payload].concat(), &signature)
+        .map_err(|_| "update_pq_signature_invalid")?;
+    parse_authenticated_release(&payload, now)
+}
+
+fn verify_ed25519(payload: &[u8], signature: &str, trusted_public_key: &[u8; 32]) -> Result<()> {
+    let signature = STANDARD
+        .decode(signature)
         .map_err(|_| "update_signature_invalid")?;
     let signature = Signature::from_slice(&signature).map_err(|_| "update_signature_invalid")?;
     let key = VerifyingKey::from_bytes(trusted_public_key).map_err(|_| "update_key_invalid")?;
-    let message = [DOMAIN, payload.as_slice()].concat();
-    key.verify_strict(&message, &signature)
-        .map_err(|_| "update_signature_invalid")?;
+    key.verify_strict(&[DOMAIN, payload].concat(), &signature)
+        .map_err(|_| "update_signature_invalid".into())
+}
+
+fn parse_authenticated_release(payload: &[u8], now: u64) -> Result<BinaryRelease> {
     let release: BinaryRelease =
-        serde_json::from_slice(&payload).map_err(|_| "update_payload_invalid")?;
+        serde_json::from_slice(payload).map_err(|_| "update_payload_invalid")?;
     validate(&release)?;
     if now < release.issued_at || now >= release.expires_at {
         return Err("update_metadata_expired_or_future".into());
@@ -303,6 +404,70 @@ mod tests {
             signature: STANDARD.encode(signature.to_bytes()),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn hybrid_feed_requires_both_signatures_and_preserves_update_guards() {
+        use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair, ML_DSA_65_SIGNING};
+        let (mut installed, release, classical) = fixture();
+        let pq = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+        let trust = HybridUpdateTrust::new(
+            classical.verifying_key().to_bytes(),
+            pq.public_key().as_der().unwrap().as_ref(),
+        )
+        .unwrap();
+        let payload = serde_json::to_vec(&release).unwrap();
+        let classical_signature = classical.sign(&[DOMAIN, payload.as_slice()].concat());
+        let mut signature = vec![0; ML_DSA_65_SIGNING.signature_len()];
+        let length = pq
+            .sign(
+                &[HYBRID_UPDATE_DOMAIN, payload.as_slice()].concat(),
+                &mut signature,
+            )
+            .unwrap();
+        let mut mixed = SignedHybridBinaryRelease {
+            schema_version: 2,
+            payload: STANDARD.encode(payload),
+            ed25519_signature: STANDARD.encode(classical_signature.to_bytes()),
+            ml_dsa65_signature: STANDARD.encode(&signature[..length]),
+        };
+        let envelope = serde_json::to_vec(&mixed).unwrap();
+        assert!(matches!(
+            plan_hybrid(&installed, &envelope, &trust, 150).unwrap(),
+            UpdateDecision::Stage { sequence: 2, .. }
+        ));
+        assert!(plan_hybrid(&installed, &envelope, &trust, 200).is_err());
+        assert!(plan_hybrid(&installed, &signed(&release, &classical), &trust, 150).is_err());
+        assert!(plan(
+            &installed,
+            &envelope,
+            &classical.verifying_key().to_bytes(),
+            150
+        )
+        .is_err());
+
+        signature[0] ^= 1;
+        mixed.ml_dsa65_signature = STANDARD.encode(&signature[..length]);
+        assert!(plan_hybrid(
+            &installed,
+            &serde_json::to_vec(&mixed).unwrap(),
+            &trust,
+            150
+        )
+        .is_err());
+        signature[0] ^= 1;
+        mixed.ml_dsa65_signature = STANDARD.encode(&signature[..length]);
+        mixed.ed25519_signature = STANDARD.encode([0_u8; 64]);
+        assert!(plan_hybrid(
+            &installed,
+            &serde_json::to_vec(&mixed).unwrap(),
+            &trust,
+            150
+        )
+        .is_err());
+
+        installed.accepted_sequence = 3;
+        assert!(plan_hybrid(&installed, &envelope, &trust, 150).is_err());
     }
 
     #[test]

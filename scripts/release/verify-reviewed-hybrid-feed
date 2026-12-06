@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+[[ $# == 6 ]] || exit 2
+record=$1
+proof=$2
+feed=$3
+verifier=$4
+classical_key=$5
+receipt=$6
+
+jq -e '
+  .schema == "tradeassembly.customer-release-approval/v1"
+  and .updateFeedEnabled == true and .updateFeedProfile == "hybrid-v2"
+  and (.updateFeedSha256 | type == "string" and test("^[0-9a-f]{64}$"))
+  and (.notarizationBindingSha256 | type == "string" and test("^[0-9a-f]{64}$"))
+  and (.sequence | type == "number" and floor == . and . > 0 and . <= 9007199254740991)
+  and (.updateFeedPqPublicKey | type == "string" and length <= 4096 and test("^[A-Za-z0-9+/]+={0,2}$"))
+' "$record" >/dev/null
+digest=$(jq -er .updateFeedSha256 "$record")
+actual=$(shasum -a 256 < "$feed")
+[[ "${actual%% *}" == "$digest" ]]
+
+scratch=$(mktemp -d)
+cleanup() {
+  local path
+  for path in "$scratch"/*; do
+    if [[ -f "$path" ]]; then unlink "$path"; fi
+  done
+  rmdir "$scratch"
+}
+trap cleanup EXIT
+jq -er .updateFeedPqPublicKey "$record" | base64 --decode > "$scratch/pq.der"
+jq -er '. | select(.schema_version == 2) | .payload' "$feed" |
+  base64 --decode > "$scratch/payload.json"
+sequence=$(jq -er .sequence "$record")
+jq -e --argjson sequence "$sequence" '.sequence == $sequence' "$scratch/payload.json" >/dev/null
+"$verifier" update-publication-verify --proof "$proof" \
+  --expected-proof-sha256 "$(jq -er .notarizationBindingSha256 "$record")" \
+  --payload "$scratch/payload.json" >/dev/null
+jq '{profile:{mode:"stable"},product,target,version:"0.0.0",state_compatibility,
+      accepted_sequence:0,archive_sha256:("a"*64),bundle_manifest_sha256:("b"*64)}' \
+  "$scratch/payload.json" > "$scratch/installation.json"
+"$verifier" update-plan --installation "$scratch/installation.json" --manifest "$feed" \
+  --public-key "$classical_key" \
+  --pq-public-key "$scratch/pq.der" > "$receipt"
+jq -e '.decision == "stage"' "$receipt" >/dev/null

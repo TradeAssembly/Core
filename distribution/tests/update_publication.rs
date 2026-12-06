@@ -316,7 +316,11 @@ fn hybrid_cli_requires_independent_signatures_over_the_approved_payload() {
         .unwrap()
     };
     let admitted = admit(&accepted);
-    assert!(admitted.status.success(), "{}", String::from_utf8_lossy(&admitted.stderr));
+    assert!(
+        admitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&admitted.stderr)
+    );
     let mut wrong_digest = accepted.clone();
     wrong_digest["updateFeedSha256"] = json!("f".repeat(64));
     assert!(!admit(&wrong_digest).status.success());
@@ -344,7 +348,11 @@ fn kms_fixture_signature(
     let key = "arn:aws:kms:us-east-1:123456789012:key/11111111-2222-4333-8444-555555555555";
     let payload = fs::read(&f.payload).unwrap();
     let public = fs::read(spki).unwrap();
-    fs::write(root.path().join("message"), [HYBRID_UPDATE_DOMAIN, &payload].concat()).unwrap();
+    fs::write(
+        root.path().join("message"),
+        [HYBRID_UPDATE_DOMAIN, &payload].concat(),
+    )
+    .unwrap();
     fs::write(
         root.path().join("key.json"),
         serde_json::to_vec(&json!({

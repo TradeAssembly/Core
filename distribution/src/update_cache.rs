@@ -3,7 +3,8 @@
 //! Native activation belongs to the owning single/combined delivery installer.
 
 use crate::updates::{
-    authenticate, plan, BinaryRelease, Installation, UpdateDecision, UpdateProfile,
+    authenticate, authenticate_hybrid, plan, plan_hybrid, BinaryRelease, HybridUpdateTrust,
+    Installation, UpdateDecision, UpdateProfile,
 };
 use crate::{atomic_json, digest, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -37,6 +38,8 @@ pub struct TrustIdentity {
 struct State {
     schema: u32,
     identity: TrustIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pq_trust_sha256: Option<String>,
     highest_sequence: u64,
     metadata_sha256: Option<String>,
     staged_archive_sha256: Option<String>,
@@ -59,6 +62,7 @@ impl ReadyArchive {
 pub struct UpdateCache {
     root: PathBuf,
     identity: TrustIdentity,
+    hybrid: Option<HybridUpdateTrust>,
     _lock: File,
 }
 
@@ -102,7 +106,7 @@ impl UpdateCache {
     ) -> Result<UpdateDecision> {
         self.check_installation(installed)?;
         if !matches!(installed.profile, UpdateProfile::Stable {}) {
-            return plan(installed, &[], &self.identity.public_key, now);
+            return self.plan(installed, &[], now);
         }
         let (repo, feed) = match self.identity.product.as_str() {
             "core-relay-customer" => ("Core", "tradeassembly-customer-update"),
@@ -113,8 +117,13 @@ impl UpdateCache {
         if !crate::TARGETS.contains(&self.identity.target.as_str()) {
             return Err("update_feed_target_invalid".into());
         }
+        let suffix = if self.hybrid.is_some() {
+            "-hybrid-v2"
+        } else {
+            ""
+        };
         let url = format!(
-            "https://github.com/TradeAssembly/{repo}/releases/latest/download/{feed}-{}.json",
+            "https://github.com/TradeAssembly/{repo}/releases/latest/download/{feed}-{}{suffix}.json",
             self.identity.target
         );
         let response = transport.get(&url)?;
@@ -136,7 +145,23 @@ impl UpdateCache {
     /// Explicit enrollment into an empty private directory; never replaces trust.
     /// The owning installer must supply the authenticated application identity.
     pub fn enroll(root: &Path, identity: TrustIdentity) -> Result<Self> {
-        let cache = Self::lock(root, identity)?;
+        Self::enroll_with_trust(root, identity, None)
+    }
+
+    pub fn enroll_hybrid(
+        root: &Path,
+        identity: TrustIdentity,
+        trust: HybridUpdateTrust,
+    ) -> Result<Self> {
+        Self::enroll_with_trust(root, identity, Some(trust))
+    }
+
+    fn enroll_with_trust(
+        root: &Path,
+        identity: TrustIdentity,
+        trust: Option<HybridUpdateTrust>,
+    ) -> Result<Self> {
+        let cache = Self::lock(root, identity, trust)?;
         if fs::read_dir(&cache.root)
             .map_err(|_| "update_cache_unavailable")?
             .any(|entry| entry.is_err() || entry.is_ok_and(|e| e.file_name() != "update.lock"))
@@ -146,6 +171,7 @@ impl UpdateCache {
         cache.save(&State {
             schema: 1,
             identity: cache.identity.clone(),
+            pq_trust_sha256: cache.pq_trust_sha256().map(str::to_owned),
             highest_sequence: 0,
             metadata_sha256: None,
             staged_archive_sha256: None,
@@ -154,12 +180,53 @@ impl UpdateCache {
     }
 
     pub fn open(root: &Path, identity: TrustIdentity) -> Result<Self> {
-        let cache = Self::lock(root, identity)?;
+        let cache = Self::lock(root, identity, None)?;
         cache.state()?;
         Ok(cache)
     }
 
-    fn lock(root: &Path, identity: TrustIdentity) -> Result<Self> {
+    pub fn open_hybrid(
+        root: &Path,
+        identity: TrustIdentity,
+        trust: HybridUpdateTrust,
+    ) -> Result<Self> {
+        let cache = Self::lock(root, identity, Some(trust))?;
+        cache.state()?;
+        Ok(cache)
+    }
+
+    /// An authenticated installer opts in under the cache lock. Keep the replay
+    /// watermark, but require fresh hybrid metadata before any later activation.
+    pub fn adopt_hybrid(mut self, trust: HybridUpdateTrust) -> Result<Self> {
+        Self::validate_hybrid_identity(&self.identity, &trust)?;
+        let mut state = self.state()?;
+        if state.pq_trust_sha256.is_some() {
+            return Err("update_hybrid_trust_already_enrolled".into());
+        }
+        state.pq_trust_sha256 = Some(trust.pq_trust_sha256.clone());
+        state.staged_archive_sha256 = None;
+        self.save(&state)?;
+        self.hybrid = Some(trust);
+        Ok(self)
+    }
+
+    fn validate_hybrid_identity(identity: &TrustIdentity, trust: &HybridUpdateTrust) -> Result<()> {
+        if identity.public_key != trust.classical
+            || !matches!(identity.profile, UpdateProfile::Stable {})
+        {
+            return Err("update_hybrid_identity_invalid".into());
+        }
+        Ok(())
+    }
+
+    fn lock(
+        root: &Path,
+        identity: TrustIdentity,
+        hybrid: Option<HybridUpdateTrust>,
+    ) -> Result<Self> {
+        if let Some(trust) = &hybrid {
+            Self::validate_hybrid_identity(&identity, trust)?;
+        }
         if !root.is_absolute()
             || !identity.installation_root.is_absolute()
             || identity
@@ -208,14 +275,36 @@ impl UpdateCache {
         Ok(Self {
             root,
             identity,
+            hybrid,
             _lock: lock,
         })
+    }
+
+    fn pq_trust_sha256(&self) -> Option<&str> {
+        self.hybrid
+            .as_ref()
+            .map(|trust| trust.pq_trust_sha256.as_str())
+    }
+
+    fn plan(&self, installed: &Installation, envelope: &[u8], now: u64) -> Result<UpdateDecision> {
+        match &self.hybrid {
+            Some(trust) => plan_hybrid(installed, envelope, trust, now),
+            None => plan(installed, envelope, &self.identity.public_key, now),
+        }
+    }
+
+    fn authenticate(&self, envelope: &[u8], now: u64) -> Result<BinaryRelease> {
+        match &self.hybrid {
+            Some(trust) => authenticate_hybrid(envelope, trust, now),
+            None => authenticate(envelope, &self.identity.public_key, now),
+        }
     }
 
     fn state(&self) -> Result<State> {
         let state: State = read_json(&self.root.join("trust.json"))?;
         if state.schema != 1
             || state.identity != self.identity
+            || state.pq_trust_sha256.as_deref() != self.pq_trust_sha256()
             || (state.highest_sequence == 0) != state.metadata_sha256.is_none()
             || state
                 .metadata_sha256
@@ -291,11 +380,11 @@ impl UpdateCache {
         transport: &dyn Transport,
     ) -> Result<UpdateDecision> {
         self.check_installation(installed)?;
-        let decision = plan(installed, envelope, &self.identity.public_key, now)?;
+        let decision = self.plan(installed, envelope, now)?;
         if matches!(decision, UpdateDecision::Disabled { .. }) {
             return Ok(decision);
         }
-        let release = authenticate(envelope, &self.identity.public_key, now)?;
+        let release = self.authenticate(envelope, now)?;
         let metadata_sha = format!("{:x}", Sha256::digest(envelope));
         let mut state = self.state()?;
         if release.sequence < state.highest_sequence
@@ -376,9 +465,9 @@ impl UpdateCache {
         if state.metadata_sha256.as_deref() != Some(&format!("{:x}", Sha256::digest(&envelope))) {
             return Err("update_staged_metadata_changed".into());
         }
-        let release = authenticate(&envelope, &self.identity.public_key, now)?;
+        let release = self.authenticate(&envelope, now)?;
         if !matches!(
-            plan(installed, &envelope, &self.identity.public_key, now)?,
+            self.plan(installed, &envelope, now)?,
             UpdateDecision::Stage { .. } | UpdateDecision::Current { .. }
         ) || state.staged_archive_sha256.as_deref() != Some(&release.archive_sha256)
             || state.highest_sequence != release.sequence
@@ -662,6 +751,38 @@ mod tests {
             "cannot replace persisted trust"
         );
     }
+    #[test]
+    fn adopting_hybrid_preserves_replay_watermark_and_invalidates_legacy_stage() {
+        use aws_lc_rs::encoding::AsDer;
+        use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair, ML_DSA_65_SIGNING};
+
+        let temp = tempfile::tempdir().unwrap();
+        let (identity, installed, release, key) = fixture(temp.path());
+        let path = temp.path().join("updates");
+        let bytes = signed(&release, &key);
+        let cache = UpdateCache::enroll(&path, identity.clone()).unwrap();
+        cache
+            .download_with(&installed, &bytes, 150, &transport(b"archive"))
+            .unwrap();
+        let pq = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+        let spki = pq.public_key().as_der().unwrap();
+        let trust = || HybridUpdateTrust::new(identity.public_key, spki.as_ref()).unwrap();
+        let cache = cache.adopt_hybrid(trust()).unwrap();
+        let state = cache.state().unwrap();
+        assert_eq!(state.highest_sequence, release.sequence);
+        assert!(state.staged_archive_sha256.is_none());
+        assert!(cache.with_ready(&installed, 150, |_| Ok(())).is_err());
+        assert!(cache.plan(&installed, &bytes, 150).is_err());
+        drop(cache);
+        assert!(UpdateCache::open(&path, identity.clone()).is_err());
+        assert!(UpdateCache::open_hybrid(&path, identity.clone(), trust()).is_ok());
+
+        let other = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+        let other_spki = other.public_key().as_der().unwrap();
+        let other_trust = HybridUpdateTrust::new(identity.public_key, other_spki.as_ref()).unwrap();
+        assert!(UpdateCache::open_hybrid(&path, identity, other_trust).is_err());
+    }
+
     #[test]
     fn offline_attempt_records_freshness_and_rejects_rebinding() {
         let temp = tempfile::tempdir().unwrap();

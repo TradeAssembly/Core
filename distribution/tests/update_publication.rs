@@ -207,3 +207,211 @@ fn renewal_cli_is_keyless_and_only_prepares_the_same_release() {
     assert!(!run(&sha(&prior), true).status.success());
     assert_eq!(fs::read(&f.output).unwrap(), prior);
 }
+
+#[test]
+fn hybrid_cli_requires_independent_signatures_over_the_approved_payload() {
+    use aws_lc_rs::{
+        encoding::AsDer,
+        signature::{KeyPair, PqdsaKeyPair, ML_DSA_65_SIGNING},
+    };
+    use ed25519_dalek::{Signer, SigningKey};
+    use tradeassembly_distribution::updates::HYBRID_UPDATE_DOMAIN;
+
+    let f = Fixture::new();
+    let root = f.payload.parent().unwrap();
+    let payload = fs::read(&f.payload).unwrap();
+    let classical = SigningKey::from_bytes(&[7; 32]);
+    let pq = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+    let spki = root.join("pq.spki");
+    let ed_signature = root.join("ed.sig");
+    let pq_signature = root.join("pq.sig");
+    fs::write(&spki, pq.public_key().as_der().unwrap().as_ref()).unwrap();
+    fs::write(
+        &ed_signature,
+        classical
+            .sign(&[b"tradeassembly.binary-update.v1\0", payload.as_slice()].concat())
+            .to_bytes(),
+    )
+    .unwrap();
+    let assemble = || {
+        Command::new(env!("CARGO_BIN_EXE_tradeassembly-distribution"))
+            .arg("update-publication-sign-hybrid")
+            .arg("--proof")
+            .arg(&f.proof)
+            .arg("--expected-proof-sha256")
+            .arg(&f.digest)
+            .arg("--payload")
+            .arg(&f.payload)
+            .arg("--output")
+            .arg(&f.output)
+            .arg("--public-key")
+            .arg(STANDARD.encode(classical.verifying_key().to_bytes()))
+            .arg("--pq-public-key")
+            .arg(&spki)
+            .arg("--ed25519-signature")
+            .arg(&ed_signature)
+            .arg("--ml-dsa65-signature")
+            .arg(&pq_signature)
+            .env_remove("TRADEASSEMBLY_BINARY_UPDATE_SIGNING_KEY")
+            .output()
+            .unwrap()
+    };
+    let mut signature = vec![0; ML_DSA_65_SIGNING.signature_len()];
+    fs::write(&pq_signature, &signature).unwrap();
+    let rejected = assemble();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("update_pq_signature_invalid"));
+    assert!(!f.output.exists());
+
+    let size = pq
+        .sign(
+            &[HYBRID_UPDATE_DOMAIN, payload.as_slice()].concat(),
+            &mut signature,
+        )
+        .unwrap();
+    #[cfg(unix)]
+    kms_fixture_signature(&f, &spki, &signature[..size], &pq_signature);
+    #[cfg(not(unix))]
+    fs::write(&pq_signature, &signature[..size]).unwrap();
+    let result = assemble();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let envelope: Value = serde_json::from_slice(&fs::read(&f.output).unwrap()).unwrap();
+    assert_eq!(envelope["schema_version"], 2);
+    assert_eq!(
+        STANDARD
+            .decode(envelope["payload"].as_str().unwrap())
+            .unwrap(),
+        payload
+    );
+
+    let approval = root.join("approval.json");
+    let receipt = root.join("reviewed-feed.json");
+    let accepted = json!({
+        "schema": "tradeassembly.customer-release-approval/v1",
+        "updateFeedEnabled": true,
+        "updateFeedProfile": "hybrid-v2",
+        "updateFeedSha256": sha(&fs::read(&f.output).unwrap()),
+        "updateFeedPqPublicKey": STANDARD.encode(fs::read(&spki).unwrap()),
+        "notarizationBindingSha256": f.digest,
+        "sequence": 1
+    });
+    let admit = |record: &Value| {
+        fs::write(&approval, serde_json::to_vec(record).unwrap()).unwrap();
+        Command::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../scripts/release/verify-reviewed-hybrid-feed"
+        ))
+        .arg(&approval)
+        .arg(&f.proof)
+        .arg(&f.output)
+        .arg(env!("CARGO_BIN_EXE_tradeassembly-distribution"))
+        .arg(STANDARD.encode(classical.verifying_key().to_bytes()))
+        .arg(&receipt)
+        .env_remove("TRADEASSEMBLY_BINARY_UPDATE_SIGNING_KEY")
+        .output()
+        .unwrap()
+    };
+    let admitted = admit(&accepted);
+    assert!(admitted.status.success(), "{}", String::from_utf8_lossy(&admitted.stderr));
+    let mut wrong_digest = accepted.clone();
+    wrong_digest["updateFeedSha256"] = json!("f".repeat(64));
+    assert!(!admit(&wrong_digest).status.success());
+    let mut wrong_sequence = accepted.clone();
+    wrong_sequence["sequence"] = json!(2);
+    assert!(!admit(&wrong_sequence).status.success());
+    let other_key = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+    let mut wrong_key = accepted;
+    wrong_key["updateFeedPqPublicKey"] =
+        json!(STANDARD.encode(other_key.public_key().as_der().unwrap().as_ref()));
+    assert!(!admit(&wrong_key).status.success());
+}
+
+#[cfg(unix)]
+fn kms_fixture_signature(
+    f: &Fixture,
+    spki: &std::path::Path,
+    signature: &[u8],
+    output: &std::path::Path,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    use tradeassembly_distribution::updates::HYBRID_UPDATE_DOMAIN;
+
+    let root = tempfile::tempdir().unwrap();
+    let key = "arn:aws:kms:us-east-1:123456789012:key/11111111-2222-4333-8444-555555555555";
+    let payload = fs::read(&f.payload).unwrap();
+    let public = fs::read(spki).unwrap();
+    fs::write(root.path().join("message"), [HYBRID_UPDATE_DOMAIN, &payload].concat()).unwrap();
+    fs::write(
+        root.path().join("key.json"),
+        serde_json::to_vec(&json!({
+            "KeyId": key, "KeySpec": "ML_DSA_65", "KeyUsage": "SIGN_VERIFY",
+            "SigningAlgorithms": ["ML_DSA_SHAKE_256"], "PublicKey": STANDARD.encode(&public)
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("signature.json"),
+        serde_json::to_vec(&json!({
+            "KeyId": key, "SigningAlgorithm": "ML_DSA_SHAKE_256",
+            "Signature": STANDARD.encode(signature)
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let fake = root.path().join("aws");
+    fs::write(
+        &fake,
+        r#"#!/usr/bin/env bash
+set -eu
+[[ "$1" == --region && "$2" == us-east-1 ]]
+while [[ "$1" != kms ]]; do shift; done
+shift
+case "$1" in
+  get-public-key) cat "$TA_KMS_FIXTURE/key.json" ;;
+  sign)
+    [[ "$2" == --signing-algorithm && "$3" == ML_DSA_SHAKE_256 && "$4" == --message-type && "$5" == RAW && "$6" == --message ]]
+    cmp "${7#fileb://}" "$TA_KMS_FIXTURE/message"
+    touch "$TA_KMS_FIXTURE/signed"
+    cat "$TA_KMS_FIXTURE/signature.json"
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(fake, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut paths = vec![root.path().to_owned()];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    fs::remove_file(output).unwrap();
+    let sign = |digest: &str, public_digest: &str| {
+        Command::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../scripts/release/sign-reviewed-update-kms"
+        ))
+        .arg(env!("CARGO_BIN_EXE_tradeassembly-distribution"))
+        .arg(&f.proof)
+        .arg(&f.digest)
+        .arg(&f.payload)
+        .args([digest, key, public_digest])
+        .arg(output)
+        .env("PATH", std::env::join_paths(&paths).unwrap())
+        .env("TA_KMS_FIXTURE", root.path())
+        .output()
+        .unwrap()
+    };
+    assert!(!sign(&"a".repeat(64), &sha(&public)).status.success());
+    assert!(!sign(&sha(&payload), &"a".repeat(64)).status.success());
+    assert!(!root.path().join("signed").exists());
+    let signed = sign(&sha(&payload), &sha(&public));
+    assert!(
+        signed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&signed.stderr)
+    );
+    assert_eq!(fs::read(output).unwrap(), signature);
+}

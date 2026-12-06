@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 OptionLab LLC. All rights reserved.
+set -euo pipefail
+umask 077
+if [[ $# != 8 ]]; then
+  echo 'Usage: sign-reviewed-update-kms VERIFIER PROOF PROOF_SHA256 PAYLOAD PAYLOAD_SHA256 KEY_ARN PUBLIC_KEY_SHA256 NEW_SIGNATURE' >&2
+  exit 2
+fi
+verifier=$1 proof=$2 proof_digest=$3 payload=$4 payload_digest=$5 key=$6 public_digest=$7 output=$8
+[[ "$proof_digest" =~ ^[0-9a-f]{64}$ && "$payload_digest" =~ ^[0-9a-f]{64}$ && "$public_digest" =~ ^[0-9a-f]{64}$ ]]
+[[ "$key" =~ ^arn:aws:kms:([a-z0-9-]+):[0-9]{12}:key/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]
+region=${BASH_REMATCH[1]}
+[[ ! -e "$output" && ! -L "$output" && -f "$payload" && ! -L "$payload" ]]
+
+scratch=$(mktemp -d)
+cleanup() {
+  local path
+  for path in "$scratch"/*; do
+    if [[ -f "$path" ]]; then unlink "$path"; fi
+  done
+  rmdir "$scratch"
+}
+trap cleanup EXIT
+
+# Snapshot the input before checking it so verification and signing use the same bytes.
+head -c 4097 "$payload" > "$scratch/payload.json"
+actual=$(shasum -a 256 < "$scratch/payload.json")
+[[ "${actual%% *}" == "$payload_digest" ]]
+{
+  printf 'tradeassembly.binary-update.hybrid.v2\0'
+  cat "$scratch/payload.json"
+} > "$scratch/message"
+if (( $(wc -c < "$scratch/message") > 4096 )); then
+  echo 'Approved message exceeds the KMS RAW signing limit.' >&2
+  exit 2
+fi
+"$verifier" update-publication-verify --proof "$proof" \
+  --expected-proof-sha256 "$proof_digest" --payload "$scratch/payload.json" >/dev/null
+
+export AWS_MAX_ATTEMPTS=1
+kms() {
+  aws --region "$region" --no-cli-pager --no-cli-auto-prompt \
+    --cli-connect-timeout 10 --cli-read-timeout 20 kms "$@" --key-id "$key" --output json
+}
+kms get-public-key |
+  jq -er --arg key "$key" '
+    select(.KeyId == $key and .KeySpec == "ML_DSA_65" and .KeyUsage == "SIGN_VERIFY"
+      and (.SigningAlgorithms | index("ML_DSA_SHAKE_256"))) | .PublicKey
+  ' | base64 --decode > "$scratch/public.der"
+actual=$(shasum -a 256 < "$scratch/public.der")
+[[ "${actual%% *}" == "$public_digest" ]]
+
+kms sign --signing-algorithm ML_DSA_SHAKE_256 --message-type RAW --message "fileb://$scratch/message" |
+  jq -er --arg key "$key" '
+    select(.KeyId == $key and .SigningAlgorithm == "ML_DSA_SHAKE_256") | .Signature
+  ' | base64 --decode > "$scratch/signature"
+[[ $(wc -c < "$scratch/signature") -eq 3309 ]]
+(set -o noclobber; cat "$scratch/signature" > "$output")

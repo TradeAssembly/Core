@@ -5,6 +5,7 @@ use crate::ports::{
     PortKind, VerifiedLegalReceipt, VersionedPort, LEGAL_CANONICALIZATION_PROFILE,
     LEGAL_RECEIPT_EXPORT_SCHEMA, LEGAL_RECEIPT_SCHEMA, LEGAL_SIGNING_ALGORITHM,
 };
+use aws_lc_rs::signature::{ParsedPublicKey, ML_DSA_65};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, TimeZone, Utc};
 use ed25519_dalek::{Signature, Verifier as _, VerifyingKey};
@@ -17,6 +18,29 @@ use std::path::{Path, PathBuf};
 const MAX_KEY_FILE_BYTES: u64 = 64 * 1024;
 const MAX_EXPORT_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_CLOCK_SKEW_SECONDS: i64 = 300;
+const ML_DSA_65_SPKI_BASE64URL_BYTES: usize = 2_632;
+
+#[derive(Clone, Copy, Default, Deserialize)]
+enum ReceiptSignatureAlgorithm {
+    #[default]
+    Ed25519,
+    #[serde(rename = "ML-DSA-65")]
+    MlDsa65,
+}
+
+impl ReceiptSignatureAlgorithm {
+    fn wire_name(self) -> &'static str {
+        match self {
+            Self::Ed25519 => LEGAL_SIGNING_ALGORITHM,
+            Self::MlDsa65 => "ML-DSA-65",
+        }
+    }
+}
+
+enum LegalVerificationKey {
+    Ed25519(VerifyingKey),
+    MlDsa65(ParsedPublicKey),
+}
 
 #[derive(Clone)]
 pub struct FileLegalReceiptVerifier {
@@ -56,7 +80,7 @@ impl FileLegalReceiptVerifier {
         Ok((export, body))
     }
 
-    fn load_keys(&self) -> Result<HashMap<String, VerifyingKey>, LegalReceiptFailure> {
+    fn load_keys(&self) -> Result<HashMap<String, LegalVerificationKey>, LegalReceiptFailure> {
         let body = read_bounded(
             &self.trusted_keys_path,
             MAX_KEY_FILE_BYTES,
@@ -73,13 +97,28 @@ impl FileLegalReceiptVerifier {
                 return Err(LegalReceiptFailure::Unavailable);
             }
             let bytes = URL_SAFE_NO_PAD
-                .decode(entry.public_key_base64url)
+                .decode(&entry.public_key_base64url)
                 .map_err(|_| LegalReceiptFailure::Unavailable)?;
-            let bytes: [u8; 32] = bytes
-                .try_into()
-                .map_err(|_| LegalReceiptFailure::Unavailable)?;
-            let key =
-                VerifyingKey::from_bytes(&bytes).map_err(|_| LegalReceiptFailure::Unavailable)?;
+            let key = match entry.signing_algorithm {
+                ReceiptSignatureAlgorithm::Ed25519 => {
+                    let bytes: [u8; 32] = bytes
+                        .try_into()
+                        .map_err(|_| LegalReceiptFailure::Unavailable)?;
+                    LegalVerificationKey::Ed25519(
+                        VerifyingKey::from_bytes(&bytes)
+                            .map_err(|_| LegalReceiptFailure::Unavailable)?,
+                    )
+                }
+                ReceiptSignatureAlgorithm::MlDsa65 => {
+                    if entry.public_key_base64url.len() != ML_DSA_65_SPKI_BASE64URL_BYTES {
+                        return Err(LegalReceiptFailure::Unavailable);
+                    }
+                    LegalVerificationKey::MlDsa65(
+                        ParsedPublicKey::new(&ML_DSA_65, bytes)
+                            .map_err(|_| LegalReceiptFailure::Unavailable)?,
+                    )
+                }
+            };
             keys.insert(entry.key_id, key);
         }
         Ok(keys)
@@ -138,7 +177,7 @@ impl LegalReceiptPort for FileLegalReceiptVerifier {
             .ok_or(LegalReceiptFailure::Invalid)?;
 
         if export.schema_version != LEGAL_RECEIPT_EXPORT_SCHEMA
-            || export.signing_algorithm != LEGAL_SIGNING_ALGORITHM
+            || export.signing_algorithm != policy.export_signing_algorithm.wire_name()
             || export.receipt.acknowledgement.escrow_receipt_id != expectation.receipt_ref
             || export.valid_until <= export.checked_at
             || export.checked_at > now + chrono::Duration::seconds(MAX_CLOCK_SKEW_SECONDS)
@@ -242,7 +281,7 @@ fn read_bounded(
 
 fn verify_export_signature(
     export: &LegalReceiptExport,
-    keys: &HashMap<String, VerifyingKey>,
+    keys: &HashMap<String, LegalVerificationKey>,
 ) -> Result<(), LegalReceiptFailure> {
     let payload = LegalReceiptExportPayload::from(export);
     verify_signed_payload(
@@ -257,10 +296,9 @@ fn verify_export_signature(
 
 fn verify_receipt_signature(
     receipt: &SignedLegalAcknowledgement,
-    keys: &HashMap<String, VerifyingKey>,
+    keys: &HashMap<String, LegalVerificationKey>,
 ) -> Result<(), LegalReceiptFailure> {
-    if receipt.signing_algorithm != LEGAL_SIGNING_ALGORITHM
-        || receipt.acknowledgement.schema_version != LEGAL_RECEIPT_SCHEMA
+    if receipt.acknowledgement.schema_version != LEGAL_RECEIPT_SCHEMA
         || receipt.acknowledgement.canonicalization_profile != LEGAL_CANONICALIZATION_PROFILE
         || !valid_digest(&receipt.acknowledgement.acceptance_request_hash)
     {
@@ -278,11 +316,9 @@ fn verify_receipt_signature(
 
 fn verify_document_signature(
     document: &PublishedLegalDocument,
-    keys: &HashMap<String, VerifyingKey>,
+    keys: &HashMap<String, LegalVerificationKey>,
 ) -> Result<(), LegalReceiptFailure> {
-    if document.signing_algorithm != LEGAL_SIGNING_ALGORITHM
-        || sha256_hex(document.body.as_bytes()) != document.metadata.body_hash
-    {
+    if sha256_hex(document.body.as_bytes()) != document.metadata.body_hash {
         return Err(LegalReceiptFailure::Invalid);
     }
     verify_signed_payload(
@@ -301,12 +337,11 @@ fn verify_document_signature(
 fn verify_lifecycle(
     receipt: &SignedLegalAcknowledgement,
     events: &[SignedLifecycleEvent],
-    keys: &HashMap<String, VerifyingKey>,
+    keys: &HashMap<String, LegalVerificationKey>,
 ) -> Result<(), LegalReceiptFailure> {
     let mut previous = None;
     for (index, signed) in events.iter().enumerate() {
-        if signed.signing_algorithm != LEGAL_SIGNING_ALGORITHM
-            || signed.event.escrow_receipt_id != receipt.acknowledgement.escrow_receipt_id
+        if signed.event.escrow_receipt_id != receipt.acknowledgement.escrow_receipt_id
             || signed.event.sequence != index as u64 + 1
             || signed.event.previous_event_hash != previous
             || lifecycle_event_hash(&signed.event)? != signed.event.event_hash
@@ -332,19 +367,25 @@ fn verify_signed_payload<T: Serialize>(
     algorithm: &str,
     encoded_signature: &str,
     payload: &T,
-    keys: &HashMap<String, VerifyingKey>,
+    keys: &HashMap<String, LegalVerificationKey>,
 ) -> Result<(), LegalReceiptFailure> {
     let key = keys.get(key_id).ok_or(LegalReceiptFailure::Invalid)?;
     let signature_bytes = URL_SAFE_NO_PAD
         .decode(encoded_signature)
         .map_err(|_| LegalReceiptFailure::Invalid)?;
-    let signature =
-        Signature::from_slice(&signature_bytes).map_err(|_| LegalReceiptFailure::Invalid)?;
-    key.verify(
-        &canonical_signed_message(domain, key_id, algorithm, payload)?,
-        &signature,
-    )
-    .map_err(|_| LegalReceiptFailure::Invalid)
+    let message = canonical_signed_message(domain, key_id, algorithm, payload)?;
+    match (key, algorithm) {
+        (LegalVerificationKey::Ed25519(key), LEGAL_SIGNING_ALGORITHM) => {
+            let signature = Signature::from_slice(&signature_bytes)
+                .map_err(|_| LegalReceiptFailure::Invalid)?;
+            key.verify(&message, &signature)
+                .map_err(|_| LegalReceiptFailure::Invalid)
+        }
+        (LegalVerificationKey::MlDsa65(key), "ML-DSA-65") => key
+            .verify_sig(&message, &signature_bytes)
+            .map_err(|_| LegalReceiptFailure::Invalid),
+        _ => Err(LegalReceiptFailure::Invalid),
+    }
 }
 
 fn canonical_message<T: Serialize>(
@@ -420,6 +461,8 @@ struct TrustedKeyFile {
 struct TrustedKey {
     key_id: String,
     public_key_base64url: String,
+    #[serde(default)]
+    signing_algorithm: ReceiptSignatureAlgorithm,
 }
 
 #[derive(Deserialize)]
@@ -433,6 +476,8 @@ struct LegalReceiptPolicy {
     jurisdiction_profile: String,
     escrow_purpose: String,
     max_export_ttl_seconds: i64,
+    #[serde(default)]
+    export_signing_algorithm: ReceiptSignatureAlgorithm,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -847,6 +892,55 @@ pub(crate) mod tests {
         assert_eq!(verified.receipt_ref, RECEIPT_REF);
         assert_eq!(verified.document_version, "2026-07");
         assert!(valid_digest(&verified.export_digest));
+    }
+
+    #[test]
+    fn policy_can_require_pq_export_and_retain_historical_receipt() {
+        use aws_lc_rs::encoding::AsDer;
+        use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair, ML_DSA_65_SIGNING};
+
+        let mut fixture = fixture();
+        let key = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+        let public_key = URL_SAFE_NO_PAD.encode(key.public_key().as_der().unwrap().as_ref());
+        let keys_path = &fixture.verifier.trusted_keys_path;
+        let mut key_file: serde_json::Value =
+            serde_json::from_slice(&fs::read(keys_path).unwrap()).unwrap();
+        key_file["keys"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "keyId": "hub-pq-key",
+                "publicKeyBase64url": public_key,
+                "signingAlgorithm": "ML-DSA-65",
+            }));
+        fs::write(keys_path, serde_json::to_vec(&key_file).unwrap()).unwrap();
+
+        let policy_path = &fixture.verifier.policy_path;
+        let mut policy: serde_json::Value =
+            serde_json::from_slice(&fs::read(policy_path).unwrap()).unwrap();
+        policy["exportSigningAlgorithm"] = "ML-DSA-65".into();
+        fs::write(policy_path, serde_json::to_vec(&policy).unwrap()).unwrap();
+        let now = fixture.now.timestamp_millis();
+        assert!(matches!(
+            fixture.verifier.verify(&fixture.expectation, now),
+            Err(LegalReceiptFailure::Invalid)
+        ));
+
+        let export = &mut fixture.export;
+        export.hub_signing_key_id = "hub-pq-key".into();
+        export.signing_algorithm = "ML-DSA-65".into();
+        let message = canonical_signed_message(
+            "legal-receipt-export",
+            &export.hub_signing_key_id,
+            &export.signing_algorithm,
+            &LegalReceiptExportPayload::from(&*export),
+        )
+        .unwrap();
+        let mut signature = vec![0; ML_DSA_65_SIGNING.signature_len()];
+        let length = key.sign(&message, &mut signature).unwrap();
+        export.hub_signature = URL_SAFE_NO_PAD.encode(&signature[..length]);
+        fs::write(&fixture.receipt_path, serde_json::to_vec(export).unwrap()).unwrap();
+        fixture.verifier.verify(&fixture.expectation, now).unwrap();
     }
 
     #[test]

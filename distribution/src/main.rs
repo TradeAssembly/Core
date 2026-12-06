@@ -90,7 +90,17 @@ fn execute(args: &[String]) -> Result<i32> {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_err(|_| "update_clock_invalid")?
                     .as_secs();
-                tradeassembly_distribution::updates::plan(&installed, &envelope, &key, now)?
+                if let Some(path) = option(args, "--pq-public-key")? {
+                    let trust = tradeassembly_distribution::updates::HybridUpdateTrust::new(
+                        key,
+                        &bounded_file(&path)?,
+                    )?;
+                    tradeassembly_distribution::updates::plan_hybrid(
+                        &installed, &envelope, &trust, now,
+                    )?
+                } else {
+                    tradeassembly_distribution::updates::plan(&installed, &envelope, &key, now)?
+                }
             } else {
                 tradeassembly_distribution::updates::plan(&installed, &[], &[0; 32], 0)?
             };
@@ -154,18 +164,36 @@ fn execute(args: &[String]) -> Result<i32> {
                 now,
             )?
         }
-        "update-publication-verify" | "update-publication-sign" => {
+        "update-publication-verify"
+        | "update-publication-sign"
+        | "update-publication-sign-hybrid" => {
             use std::io::{Read, Write};
-            let signing = command == "update-publication-sign";
-            let allowed = [
+            let hybrid = command == "update-publication-sign-hybrid";
+            let signing = command != "update-publication-verify";
+            let common = [
                 "--proof",
                 "--expected-proof-sha256",
                 "--payload",
                 "--output",
             ];
-            if args.len() != if signing { 9 } else { 7 }
+            let hybrid_options = [
+                "--public-key",
+                "--pq-public-key",
+                "--ed25519-signature",
+                "--ml-dsa65-signature",
+            ];
+            let expected_len = if hybrid {
+                17
+            } else if signing {
+                9
+            } else {
+                7
+            };
+            if args.len() != expected_len
                 || args[1..].as_chunks::<2>().0.iter().any(|pair| {
-                    !allowed.contains(&pair[0].as_str()) || (!signing && pair[0] == "--output")
+                    let flag = pair[0].as_str();
+                    !(common.contains(&flag) && (signing || flag != "--output")
+                        || hybrid && hybrid_options.contains(&flag))
                 })
             {
                 return Err("publication_options_invalid".into());
@@ -208,23 +236,45 @@ fn execute(args: &[String]) -> Result<i32> {
                 if !output.is_absolute() || std::fs::symlink_metadata(&output).is_ok() {
                     return Err("publication_output_exists_or_not_absolute".into());
                 }
-                // This is the only production-key access. It is unreachable until
-                // the exact approved proof and payload have been captured/checked.
-                let signed = verified.sign_with_key(|| {
+                let bytes = if hybrid {
                     use base64::{engine::general_purpose::STANDARD, Engine as _};
-                    let encoded = std::env::var("TRADEASSEMBLY_BINARY_UPDATE_SIGNING_KEY")
-                        .map_err(|_| "publication_signing_key_missing")?;
-                    if encoded.len() != 44 {
-                        return Err("publication_signing_key_invalid".into());
-                    }
-                    STANDARD
-                        .decode(encoded)
-                        .map_err(|_| "publication_signing_key_invalid")?
+                    use tradeassembly_distribution::updates::HybridUpdateTrust;
+                    let public_key = STANDARD
+                        .decode(required(args, "--public-key")?)
+                        .map_err(|_| "update_key_invalid")?
                         .try_into()
-                        .map_err(|_| "publication_signing_key_invalid".into())
-                })?;
-                let bytes =
-                    serde_json::to_vec(&signed).map_err(|_| "publication_output_encode_failed")?;
+                        .map_err(|_| "update_key_invalid")?;
+                    let pq_public_key = bounded(&required(args, "--pq-public-key")?)?;
+                    let trust = HybridUpdateTrust::new(public_key, &pq_public_key)?;
+                    let signed = verified.sign_hybrid(
+                        &trust,
+                        |_| {
+                            bounded(&required(args, "--ed25519-signature")?)?
+                                .try_into()
+                                .map_err(|_| "update_signature_invalid".into())
+                        },
+                        |_| bounded(&required(args, "--ml-dsa65-signature")?),
+                    )?;
+                    serde_json::to_vec(&signed)
+                } else {
+                    // This is the only production-key access. It is unreachable until
+                    // the exact approved proof and payload have been captured/checked.
+                    let signed = verified.sign_with_key(|| {
+                        use base64::{engine::general_purpose::STANDARD, Engine as _};
+                        let encoded = std::env::var("TRADEASSEMBLY_BINARY_UPDATE_SIGNING_KEY")
+                            .map_err(|_| "publication_signing_key_missing")?;
+                        if encoded.len() != 44 {
+                            return Err("publication_signing_key_invalid".into());
+                        }
+                        STANDARD
+                            .decode(encoded)
+                            .map_err(|_| "publication_signing_key_invalid")?
+                            .try_into()
+                            .map_err(|_| "publication_signing_key_invalid".into())
+                    })?;
+                    serde_json::to_vec(&signed)
+                }
+                .map_err(|_| "publication_output_encode_failed")?;
                 let mut options = std::fs::OpenOptions::new();
                 options.create_new(true).write(true);
                 #[cfg(unix)]
@@ -318,7 +368,8 @@ fn execute(args: &[String]) -> Result<i32> {
         )?,
         "help" | "--help" => {
             println!("Offline metadata signer: update-publication-verify --proof JSON --expected-proof-sha256 APPROVED_DIGEST --payload JSON; update-publication-sign with the same inputs plus --output NEW_ABSOLUTE_FILE. The signer reads only the approved metadata key environment variable after proof verification. Neither command publishes or contacts Apple.");
-            println!("Update preparation: update-plan --installation JSON --manifest JSON --public-key BASE64 (offline signature/policy check only; no download or installation; key must come from trusted release configuration).");
+            println!("Hybrid metadata assembly: update-publication-sign-hybrid uses the same proof, digest, payload and output inputs, plus --public-key BASE64 --pq-public-key SPKI_DER --ed25519-signature RAW --ml-dsa65-signature RAW. Detached signers sign the exact payload bytes prefixed by tradeassembly.binary-update.v1 or tradeassembly.binary-update.hybrid.v2 respectively, followed by a NUL in each domain prefix.");
+            println!("Update preparation: update-plan --installation JSON --manifest JSON --public-key BASE64 [--pq-public-key SPKI_DER] (offline signature/policy check only; no download or installation; key must come from trusted release configuration).");
             println!("TradeAssembly distribution: install [--root ABSOLUTE_PATH] [--warden-port PORT], upgrade, status, rollback, run CORE_ARGS. No strategy is created or activated. Maintainers: describe-native-inputs --input STAGING --core-revision SHA --warden-revision SHA --out NEW_NATIVE_INPUTS_JSON; freeze-native --input STAGING --metadata JSON --parent LOCK --out NEW_PATH (native host required; not qualification); describe-candidate --bundle FROZEN --parent LOCK --version PRERELEASE --out NEW_DIRECTORY/candidate-descriptor.json; pack --bundle PATH --parent LOCK --version PRERELEASE --installer BINARY [--candidate-descriptor FILE] --out NEW_PATH; qualify --candidate DIR --baseline-package MAC_BASELINE_DIR --controlled-broker BINARY --source CORE_CHECKOUT --out NEW_EVIDENCE_DIR; verify-github-builds --evidence DIRECTORY --target TRIPLE --core-revision SHA --warden-revision SHA --alpaca-revision SHA --source CORE_CHECKOUT (native build provenance and SDK tree only); extract-github-builds --evidence DIRECTORY --target TRIPLE --core-revision SHA --warden-revision SHA --alpaca-revision SHA --source CORE_CHECKOUT --out NEW_DIRECTORY (validated binary transport only); verify --evidence DIRECTORY [--candidate]; verify-native --evidence DIRECTORY --target aarch64-apple-darwin (native constituent only); capture-registry --evidence DIRECTORY (read-only npm capture after candidate qualification).");
             println!("Registry qualification: qualify-registry --evidence ABSOLUTE_DIR --baseline-package ABSOLUTE_FROZEN_MAC_PACKAGE --source ABSOLUTE_CORE_CHECKOUT (Mac ARM64; requires actual published registry capture; preserves native receipts).");
             return Ok(0);

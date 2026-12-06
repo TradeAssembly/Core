@@ -2,7 +2,9 @@
 //! Offline producer-proof verification and signing. No network, Apple or
 //! publication effects. Production key access happens only after verification.
 use crate::{
-    updates::{self, BinaryRelease, SignedBinaryRelease},
+    updates::{
+        self, BinaryRelease, HybridUpdateTrust, SignedBinaryRelease, SignedHybridBinaryRelease,
+    },
     Result,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -86,6 +88,7 @@ fn sha(bytes: &[u8]) -> String {
 /// Keeping the exact bytes here prevents verify-then-replace file races.
 pub struct VerifiedPublication {
     payload: Vec<u8>,
+    verified_at: u64,
     payload_sha256: String,
     binding_sha256: String,
     archive_sha256: String,
@@ -116,6 +119,26 @@ impl VerifiedPublication {
             payload: STANDARD.encode(&self.payload),
             signature: STANDARD.encode(signature.to_bytes()),
         })
+    }
+    /// Sign the approved bytes through independently owned key references.
+    /// Verify both signer responses before returning publishable metadata.
+    pub fn sign_hybrid(
+        self,
+        trust: &HybridUpdateTrust,
+        classical_signer: impl FnOnce(&[u8]) -> Result<[u8; 64]>,
+        pq_signer: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+    ) -> Result<SignedHybridBinaryRelease> {
+        let classical_signature = classical_signer(&[updates::DOMAIN, &self.payload].concat())?;
+        let pq_signature = pq_signer(&[updates::HYBRID_UPDATE_DOMAIN, &self.payload].concat())?;
+        let signed = SignedHybridBinaryRelease {
+            schema_version: 2,
+            payload: STANDARD.encode(&self.payload),
+            ed25519_signature: STANDARD.encode(classical_signature),
+            ml_dsa65_signature: STANDARD.encode(pq_signature),
+        };
+        let bytes = serde_json::to_vec(&signed).map_err(|_| "update_envelope_invalid")?;
+        updates::authenticate_hybrid(&bytes, trust, self.verified_at)?;
+        Ok(signed)
     }
 }
 /// `expected_binding_sha256` is independent release approval, not a digest read
@@ -180,6 +203,7 @@ pub fn verify(
     }
     Ok(VerifiedPublication {
         payload: payload.to_vec(),
+        verified_at: now,
         payload_sha256: sha(payload),
         binding_sha256: expected_binding_sha256.into(),
         archive_sha256: release.archive_sha256,
@@ -251,6 +275,45 @@ mod tests {
             serde_json::to_vec_pretty(&release).unwrap(),
         )
     }
+    #[test]
+    fn hybrid_publication_binds_two_signers_to_the_approved_bytes() {
+        use aws_lc_rs::{
+            encoding::AsDer,
+            signature::{KeyPair, PqdsaKeyPair, ML_DSA_65_SIGNING},
+        };
+        let (proof, payload) = fixture();
+        let classical = SigningKey::from_bytes(&[9; 32]);
+        let pq = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+        let spki = pq.public_key().as_der().unwrap();
+        let trust =
+            HybridUpdateTrust::new(classical.verifying_key().to_bytes(), spki.as_ref()).unwrap();
+        let approved = || verify(&proof, &sha(&proof), &payload, 100).unwrap();
+        let sign_pq = |message: &[u8]| {
+            let mut signature = vec![0; ML_DSA_65_SIGNING.signature_len()];
+            let length = pq.sign(message, &mut signature).unwrap();
+            signature.truncate(length);
+            Ok(signature)
+        };
+        let signed = approved()
+            .sign_hybrid(
+                &trust,
+                |message| Ok(classical.sign(message).to_bytes()),
+                sign_pq,
+            )
+            .unwrap();
+        assert_eq!(STANDARD.decode(signed.payload).unwrap(), payload);
+        assert!(approved()
+            .sign_hybrid(&trust, |_| Ok([0; 64]), sign_pq)
+            .is_err());
+        assert!(approved()
+            .sign_hybrid(
+                &trust,
+                |message| Ok(classical.sign(message).to_bytes()),
+                |_| Ok(vec![0; ML_DSA_65_SIGNING.signature_len()]),
+            )
+            .is_err());
+    }
+
     #[test]
     fn renewal_authenticates_predecessor_and_preserves_exact_identity() {
         let (proof, payload) = fixture();

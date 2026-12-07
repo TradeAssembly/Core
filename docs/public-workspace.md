@@ -12,6 +12,25 @@ tradeassembly --db WORKSPACE_DB result-summary --strategy-id STRATEGY_ID
 
 CLI responses retain the normal envelope. With `--stdout`, `.data` is the `tradeassembly.public-workspace.v1` bundle. Import stdin accepts that bundle JSON, without the CLI envelope. A companion can encrypt stdout in memory and pass decrypted bundle bytes directly to stdin without writing plaintext files. File export never overwrites. Unix file operations open each ancestor with `NOFOLLOW` and use directory descriptors; parent traversal, symlink ancestors, symlink inputs, and nonregular inputs fail. Use canonical paths (macOS `/var` and `/tmp` are system symlink aliases). File I/O on non-Unix hosts and unsupported storage adapters fail explicitly.
 
+For an encrypted portable backup on Unix, use `backup` and `restore`. Supply
+an independently generated 32-byte binary key in a mode-0600 file owned by the
+current user. Keep the key in a private directory and store its recovery copy
+separately from the backup. For example, with a new key path in an existing
+mode-0700 directory:
+
+```sh
+(umask 077; set -C; openssl rand 32 > NEW_BACKUP_KEY_FILE)
+tradeassembly --db SOURCE_DB workspace backup --out NEW_BACKUP_FILE --key-file NEW_BACKUP_KEY_FILE
+tradeassembly --db EMPTY_TARGET_DB workspace restore --from BACKUP_FILE --key-file BACKUP_KEY_FILE
+```
+
+The encrypted format uses AES-256-GCM with a fresh random nonce. Restore
+authenticates the entire encrypted bundle before passing it to the existing
+import checks. Select a new key file to encrypt future backups after rotation,
+and retain the earlier recovery key for as long as the earlier backups must
+remain restorable. The existing JSON export and import paths still use the
+workspace interchange format and preserve access to historical exports.
+
 The bundle is bounded to 16 MiB, 4096 entries, 2 MiB per entry, and 48 payload levels. Schema and collection version, record checksums, bundle checksum, unique identifiers, closed field allowlists, typed reports/configurations/notebooks, and cross-record references are validated before mutation. Entry keys are identifiers, never filesystem members. No extraction or caller-selected destination paths are stored. These SHA-256 checks establish integrity, not a sender signature or ownership delegation.
 
 Included collections:

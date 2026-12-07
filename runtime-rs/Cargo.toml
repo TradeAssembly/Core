@@ -8,7 +8,8 @@ license-file = "../LICENSE"
 [dependencies]
 tradeassembly-strategy = { path = "../strategy" }
 tradeassembly-simulation = { path = "../simulation" }
-aes-gcm = "0.10"
+aes-gcm = { version = "0.10", features = ["zeroize"] }
+zeroize = "1"
 async-graphql = "7"
 async-nats = "0.49.1"
 axum = "0.8"

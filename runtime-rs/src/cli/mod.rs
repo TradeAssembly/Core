@@ -250,6 +250,20 @@ pub enum WorkspaceCommand {
         #[arg(long)]
         stdout: bool,
     },
+    /// Seal a portable workspace with a separate 32-byte key file.
+    Backup {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        key_file: PathBuf,
+    },
+    /// Restore an authenticated encrypted workspace backup.
+    Restore {
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long)]
+        key_file: PathBuf,
+    },
     Import {
         #[arg(long, required_unless_present = "stdin", conflicts_with = "stdin")]
         from: Option<PathBuf>,
@@ -1443,6 +1457,8 @@ pub async fn run_with_service(
                     WorkspaceCommand::Import { stdin: true, .. } => {
                         crate::service::public_workspace::read_stdin().and_then(|raw| workspace.import(&raw))
                     }
+                    WorkspaceCommand::Backup { out, key_file } => workspace.backup_file(&out, &key_file),
+                    WorkspaceCommand::Restore { from, key_file } => workspace.restore_file(&from, &key_file),
                     _ => Err("workspace_io_required".to_string()),
                 }
             }
@@ -2190,6 +2206,12 @@ fn execute_command_with_agent(
                 WorkspaceCommand::Import { stdin: true, .. } => {
                     crate::service::public_workspace::read_stdin()
                         .and_then(|raw| crate::service::public_workspace::import(service, &raw))
+                }
+                WorkspaceCommand::Backup { out, key_file } => {
+                    crate::service::public_workspace::backup_file(service, &out, &key_file)
+                }
+                WorkspaceCommand::Restore { from, key_file } => {
+                    crate::service::public_workspace::restore_file(service, &from, &key_file)
                 }
                 _ => Err("workspace_io_required".to_string()),
             };

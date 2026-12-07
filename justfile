@@ -21,6 +21,10 @@ contract-test:
     cargo test --locked -p tradeassembly-runtime --test public_workspace
     cargo test --locked -p tradeassembly-runtime --test backtest_engine public_workspace_roundtrip
     cargo test --locked -p tradeassembly-runtime --lib authentication_method_is_
+    just portable-workspace-test
+
+portable-workspace-test:
+    cargo test --locked -p tradeassembly-runtime --lib local_workspace_cli_remains_account_free_and_rejects_server_profiles
 
 # Targeted iteration. Cargo selects dependencies; no clean, provider, or install.
 build-target package binary:

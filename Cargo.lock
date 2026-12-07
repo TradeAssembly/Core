@@ -47,6 +47,7 @@ dependencies = [
  "ctr",
  "ghash",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -4507,6 +4508,7 @@ dependencies = [
  "winapi-util",
  "windows-permissions",
  "yaml_serde",
+ "zeroize",
 ]
 
 [[package]]

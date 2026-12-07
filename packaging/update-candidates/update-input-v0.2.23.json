@@ -1,0 +1,10 @@
+{
+  "schema": "tradeassembly.private-update-candidate/v1",
+  "version": "0.2.23",
+  "target": "aarch64-apple-darwin",
+  "publicFeedEnabled": false,
+  "sequence": 3,
+  "archiveSha256": "a074e3deaa6313894af71b1a039a9c492dab17eadbd75163b54ab40900115c01",
+  "diskImageSha256": "07d78b22fe2cfe226b22306dd59afad812a55742bb1c74b1ea28940780557204",
+  "notarizationBindingSha256": "160021124a26d209244c1da07845564e2f1577ee7fb9671bb3a7651782068f98"
+}

@@ -1,0 +1,9 @@
+{
+  "schema": "tradeassembly.customer-release-approval/v1",
+  "version": "0.2.22",
+  "target": "aarch64-apple-darwin",
+  "archiveSha256": "36fa3f98d1626ecd0f6e12d87793ec1c34fdf9ff6b968291bac57ec23a8a23b2",
+  "diskImageSha256": "b0297ee71c07a74a587bf3907785e6bd53616a07709995671ee0fc7d81d6fb98",
+  "notarizationBindingSha256": "58e71ed59a70c45095d51fa5d458b3bdf73640296fbea7c4eaabac5fddf417ad",
+  "updateFeedEnabled": false
+}

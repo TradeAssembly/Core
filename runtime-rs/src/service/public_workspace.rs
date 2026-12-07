@@ -1311,8 +1311,11 @@ mod authority_tests {
         );
         #[cfg(unix)]
         {
+            use std::os::unix::fs::DirBuilderExt;
             let backup = root.join("encrypted.backup");
-            let key = root.join("backup-key");
+            let keys = root.join("backup-keys");
+            fs::DirBuilder::new().mode(0o700).create(&keys).unwrap();
+            let key = keys.join("backup-key");
             write_private_file(&key, &[11; 32]).unwrap();
             let cli = Cli::try_parse_from([
                 "tradeassembly",
@@ -1333,7 +1336,7 @@ mod authority_tests {
             .unwrap();
             assert_eq!(checked["ok"], true);
 
-            let wrong_key = root.join("other-key");
+            let wrong_key = keys.join("other-key");
             write_private_file(&wrong_key, &[22; 32]).unwrap();
             let mut bytes = fs::read(&backup).unwrap();
             assert!(bytes.starts_with(BACKUP_HEADER));

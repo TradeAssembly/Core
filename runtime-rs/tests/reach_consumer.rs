@@ -105,7 +105,7 @@ impl ReachTransportPort for Transport {
         self.finished.fetch_add(1, Ordering::SeqCst);
         if self
             .fail_finish
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
                 value.checked_sub(1)
             })
             .is_ok()

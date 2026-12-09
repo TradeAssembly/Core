@@ -351,14 +351,96 @@ where
     0
 }
 
+fn unaffected_dalek_build(lock: &str, rustc_version: &str) -> bool {
+    let stable_release = rustc_version
+        .lines()
+        .find_map(|line| line.strip_prefix("release: "))
+        .is_some_and(|release| {
+            let mut parts = release.split('.');
+            (&mut parts)
+                .take(3)
+                .filter(|part| part.parse::<u32>().is_ok())
+                .count()
+                == 3
+                && parts.next().is_none()
+        });
+    let mut dalek = lock.split("\n[[package]]\n").filter(|package| {
+        package
+            .lines()
+            .any(|line| line == "name = \"curve25519-dalek\"")
+    });
+    stable_release
+        && dalek
+            .next()
+            .is_some_and(|package| package.lines().any(|line| line == "version = \"4.1.3\""))
+        && dalek.next().is_none()
+}
+
+const DALEK_AVX512_ADVISORY: &str = "RUSTSEC-2026-0620";
+
+fn unaffected_dalek_in_current_build() -> bool {
+    if std::env::var_os("RUSTC_BOOTSTRAP").is_some() {
+        return false;
+    }
+    let rustc = std::env::var_os("RUSTC")
+        .or_else(|| std::env::var_os("CARGO_BUILD_RUSTC"))
+        .unwrap_or_else(|| "rustc".into());
+    let (Ok(lock), Ok(version)) = (
+        std::fs::read_to_string("Cargo.lock"),
+        Command::new(rustc).arg("-vV").output(),
+    ) else {
+        return false;
+    };
+    version.status.success()
+        && std::str::from_utf8(&version.stdout)
+            .is_ok_and(|text| unaffected_dalek_build(&lock, text))
+}
+
+fn stable_dalek_deny_policy(config: &str) -> String {
+    config.replacen(
+        "ignore = [",
+        &format!(
+            "ignore = [\n  {{ id = \"{DALEK_AVX512_ADVISORY}\", reason = \"Dalek 4.1.3 on stable Rust cannot select the affected backend\" }},"
+        ),
+        1,
+    )
+}
+
 fn run_command(check: &Check) -> Result<i32, i32> {
-    let status = Command::new(check.program)
-        .args(check.args)
-        .status()
-        .map_err(|error| {
-            eprintln!("Failed to run {}: {error}", format_command(check));
-            1
-        })?;
+    let mut command = Command::new(check.program);
+    command.args(check.args);
+    let scanner = check.args.first().copied();
+    let _deny_policy = if check.program == "cargo"
+        && matches!(scanner, Some("deny" | "audit"))
+        && unaffected_dalek_in_current_build()
+    {
+        eprintln!("{DALEK_AVX512_ADVISORY}: stable Rust and locked Dalek 4.1.3 verified.");
+        if scanner == Some("deny") {
+            // Preserve the committed policy for all other builds and checks.
+            // The pinned cargo-deny accepts advisory IDs and reasons.
+            let temporary = (|| {
+                let original = std::fs::read_to_string("deny.toml")?;
+                let file = tempfile::NamedTempFile::new()?;
+                std::fs::write(file.path(), stable_dalek_deny_policy(&original))?;
+                Ok::<_, std::io::Error>(file)
+            })()
+            .map_err(|error| {
+                eprintln!("Cannot prepare the exact Dalek audit disposition: {error}");
+                1
+            })?;
+            command.arg("--config").arg(temporary.path());
+            Some(temporary)
+        } else {
+            command.args(["--ignore", DALEK_AVX512_ADVISORY]);
+            None
+        }
+    } else {
+        None
+    };
+    let status = command.status().map_err(|error| {
+        eprintln!("Failed to run {}: {error}", format_command(check));
+        1
+    })?;
     if status.success() {
         Ok(0)
     } else {
@@ -416,6 +498,24 @@ mod tests {
         assert!(!commands
             .iter()
             .any(|command| command == "cargo test --workspace"));
+    }
+
+    #[test]
+    fn dalek_advisory_disposition_requires_the_stable_locked_backend() {
+        let lock = "\n[[package]]\nname = \"curve25519-dalek\"\nversion = \"4.1.3\"\n";
+        let stable = "release: 1.98.0\n";
+        assert!(super::unaffected_dalek_build(lock, stable));
+        assert!(!super::unaffected_dalek_build(
+            lock,
+            "release: 1.99.0-nightly\n"
+        ));
+        assert!(!super::unaffected_dalek_build(lock, "rustc 1.98.0"));
+        let newer = lock.replace("4.1.3", "5.0.0");
+        assert!(!super::unaffected_dalek_build(&newer, stable));
+        assert!(!super::unaffected_dalek_build(
+            &(lock.to_owned() + &newer),
+            stable
+        ));
     }
 
     #[test]

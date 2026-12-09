@@ -51,6 +51,7 @@ fn is_sensitive_key(key: &str) -> bool {
         || compact == "authorizationurl"
         || compact == "handoffverifier"
         || compact == "verifier"
+        || compact == "strategyimportsource"
 }
 
 pub(crate) fn is_sensitive_text(value: &str) -> bool {

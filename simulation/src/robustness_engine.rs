@@ -977,7 +977,12 @@ fn validate_study(request: &RobustnessRequest) -> Result<(), EngineError> {
                 }
                 validate_returns(&window.in_sample_returns)?;
                 validate_returns(&window.out_of_sample_returns)?;
-                validate_parameters(&window.selected_parameters)?;
+                // A fixed strategy can be evaluated on a later period without
+                // declaring tunable variables. Sensitivity studies still require
+                // parameters; any parameters present here must remain valid.
+                if !window.selected_parameters.is_empty() {
+                    validate_parameters(&window.selected_parameters)?;
+                }
                 require_refs(&window.evidence_refs, "walk_forward_evidence_missing")?;
             }
         }
@@ -3021,6 +3026,55 @@ mod tests {
         assert_eq!(output.pass_rate.value, 0.5);
         assert_eq!(output.windows[1].parameter_drift.value, 1.0);
         assert!(output.windows[1].out_of_sample_drawdown_ratio.value > 0.0);
+    }
+
+    #[test]
+    fn walk_forward_accepts_fixed_strategies_without_inventing_parameters() {
+        let mut first = walk_window("first", 1, 10, 1.0, vec![0.10], vec![-0.05]);
+        let mut second = walk_window("second", 20, 30, 1.0, vec![0.05], vec![-0.10]);
+        first.selected_parameters.clear();
+        second.selected_parameters.clear();
+        let result = run(&request(StudyInput::WalkForward(WalkForwardInput {
+            minimum_oos_return_ratio: 0.0,
+            windows: vec![first, second],
+        })))
+        .unwrap();
+        let StudyOutput::WalkForward(output) = result.output else {
+            panic!("walk-forward result");
+        };
+        assert_eq!(output.windows.len(), 2);
+        assert_eq!(output.pass_rate.value, 0.0);
+        assert!(output
+            .windows
+            .iter()
+            .all(|window| window.parameter_drift.value == 0.0));
+        assert!(output
+            .windows
+            .iter()
+            .all(|window| window.out_of_sample_drawdown_ratio.value > 0.0));
+    }
+
+    #[test]
+    fn walk_forward_still_rejects_invalid_declared_parameters() {
+        for (parameters, code) in [
+            (
+                BTreeMap::from([(" ".to_string(), 1.0)]),
+                "parameter_set_invalid",
+            ),
+            (
+                BTreeMap::from([("lookback".to_string(), f64::NAN)]),
+                "parameter_non_finite",
+            ),
+        ] {
+            let mut window = walk_window("fixed", 1, 10, 1.0, vec![0.10], vec![-0.05]);
+            window.selected_parameters = parameters;
+            let error = run(&request(StudyInput::WalkForward(WalkForwardInput {
+                minimum_oos_return_ratio: 0.0,
+                windows: vec![window],
+            })))
+            .unwrap_err();
+            assert_eq!(error.code, code);
+        }
     }
 
     #[test]

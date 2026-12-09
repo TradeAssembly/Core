@@ -394,3 +394,158 @@ fn worker_failure_is_terminal_and_queue_delivery_is_acknowledged() {
         None
     );
 }
+
+#[test]
+fn authenticated_processing_claims_only_the_selected_owned_study() {
+    let (file, runtime, _) = runtime(100);
+    let base = TradeAssemblyService::from_runtime(file.path().to_str().unwrap(), runtime.clone());
+    let alice = base.for_authenticated_invocation("https://owner.example", "alice", None, None);
+    let bob = base.for_authenticated_invocation("https://owner.example", "bob", None, None);
+    for id in ["foreign-first", "selected"] {
+        let manifest = manifest(id, 100);
+        runtime
+            .robustness
+            .put_manifest(&manifest, &context(id))
+            .unwrap();
+        runtime
+            .robustness
+            .create_run(&queued(&manifest, 100), &context(id))
+            .unwrap();
+        runtime
+            .robustness
+            .put_attempt(&attempt(id, 100), &context(id))
+            .unwrap();
+    }
+    for (subject, id) in [("alice", "selected"), ("bob", "foreign-first")] {
+        runtime
+            .object_authorization
+            .bind(
+                &tradeassembly_runtime::ports::ObjectScope {
+                    object_type: "robustness_run".into(),
+                    object_id: id.into(),
+                    owner: tradeassembly_runtime::ports::ObjectOwner {
+                        issuer: "https://owner.example".into(),
+                        subject: subject.into(),
+                        tenant_ref: format!("personal:https://owner.example:{subject}"),
+                    },
+                    parent_type: None,
+                    parent_id: None,
+                },
+                &context(&format!("bind-{id}")),
+            )
+            .unwrap();
+    }
+    robustness_lifecycle::recover(&runtime, &context("seed-both-queues")).unwrap();
+    let foreign_before = runtime.robustness.get_run("foreign-first").unwrap();
+    let foreign_attempt = runtime
+        .robustness
+        .get_attempt("foreign-first:attempt:1")
+        .unwrap();
+    let denied = bob.handle_http(
+        "POST",
+        "/robustness-runs:process",
+        json!({"runId":"selected","worker":"bob"}),
+    );
+    assert_eq!(denied.body["error"]["code"], "object_not_available");
+    assert_eq!(
+        runtime
+            .robustness
+            .get_run("selected")
+            .unwrap()
+            .unwrap()
+            .state,
+        RobustnessRunState::Queued
+    );
+    let processed = alice.handle_http(
+        "POST",
+        "/robustness-runs:process",
+        json!({"runId":"selected","worker":"alice"}),
+    );
+    assert_eq!(processed.status, 200, "{}", processed.body);
+    assert_eq!(processed.body["runId"], "selected");
+    // These deliberately missing artifacts fail only Alice's selected study.
+    assert_eq!(processed.body["state"], "failed");
+    assert_eq!(
+        runtime.robustness.get_run("foreign-first").unwrap(),
+        foreign_before
+    );
+    assert_eq!(
+        runtime
+            .robustness
+            .get_attempt("foreign-first:attempt:1")
+            .unwrap(),
+        foreign_attempt
+    );
+    let retried = alice.handle_http(
+        "POST",
+        "/robustness-runs:process",
+        json!({"runId":"selected","worker":"alice"}),
+    );
+    assert_eq!(retried.body["runId"], "selected");
+    assert_eq!(
+        runtime.robustness.get_run("foreign-first").unwrap(),
+        foreign_before
+    );
+    assert_eq!(
+        alice
+            .handle_http("GET", "/robustness-runs/foreign-first", json!({}))
+            .body["error"]["code"],
+        "object_not_available"
+    );
+}
+
+#[test]
+fn selected_processing_does_not_recover_another_runs_expired_lease() {
+    let (_file, runtime, clock) = runtime(100);
+    for id in ["expired-foreign", "selected"] {
+        let manifest = manifest(id, 100);
+        runtime
+            .robustness
+            .put_manifest(&manifest, &context(id))
+            .unwrap();
+        runtime
+            .robustness
+            .create_run(&queued(&manifest, 100), &context(id))
+            .unwrap();
+        runtime
+            .robustness
+            .put_attempt(&attempt(id, 100), &context(id))
+            .unwrap();
+    }
+    robustness_lifecycle::claim(
+        &runtime,
+        "expired-foreign",
+        "foreign-worker",
+        &context("foreign-claim"),
+    )
+    .unwrap();
+    clock.advance(robustness_lifecycle::LEASE_MS + 1);
+    let before = runtime.robustness.get_run("expired-foreign").unwrap();
+    let attempt_before = runtime
+        .robustness
+        .get_attempt("expired-foreign:attempt:1")
+        .unwrap();
+    let selected = robustness_lifecycle::process_run_with(
+        &runtime,
+        "owner-worker",
+        "selected",
+        &|manifest, _| {
+            assert_eq!(manifest.content.run_id, "selected");
+            Err("controlled_failure".into())
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(selected.state, RobustnessRunState::Failed);
+    assert_eq!(
+        runtime.robustness.get_run("expired-foreign").unwrap(),
+        before
+    );
+    assert_eq!(
+        runtime
+            .robustness
+            .get_attempt("expired-foreign:attempt:1")
+            .unwrap(),
+        attempt_before
+    );
+}

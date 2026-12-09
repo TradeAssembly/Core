@@ -688,3 +688,22 @@ It requires canonical ancestry and exact successful owning CI, refuses existing
 metadata and any published release, and never publishes a release or changes
 latest. Its output is production-key metadata for candidate qualification, not
 an enabled customer feed. Ordinary PRs/pushes and schedules cannot sign.
+
+## Explicit local Warden artifact updates
+
+Ordinary setup and policy startup still require enrolled or explicitly admitted
+bytes. An authenticated installer may stop the installation and pass both
+`setup --enrolled-warden-sha256 <original> --authorize-warden-sha256 <candidate>`
+with the unchanged state directory, executable path and port. Core verifies both
+bindings, bounded state-free Warden compatibility metadata, and the candidate
+hash again before publishing an immutable private admission under
+`auth/warden-admissions/`. No key, enrollment, runtime configuration or database
+is rewritten by admission. Retries are idempotent; incompatible contracts and
+changed bytes fail closed. Original bytes remain eligible for release rollback.
+
+The installer owns signature/receipt authentication and exclusive stopped-state
+coordination. Compatibility declarations do not authenticate a binary. Current
+accepted contracts are local policy ^1.0.0, SQLite state ^2.0.0 and receipt
+verification ^1.0.0; prereleases fail closed. The existing service health/version
+preflight remains enforced. Native update and rollback qualification on exact
+signed bytes is required separately from these source checks.

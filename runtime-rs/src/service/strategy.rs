@@ -1,8 +1,8 @@
 // Copyright (c) 2026 OptionLab LLC. All rights reserved.
 
 use super::{
-    api_result, evidence, strategy_id_from, workspace_evidence, TradeAssemblyService,
-    LEGAL_BOUNDARY,
+    api_result, evidence, strategy_id_from, workspace_evidence, ServiceResponse,
+    TradeAssemblyService, LEGAL_BOUNDARY,
 };
 use crate::ports::{AuthorityContext, CapabilityBinding, IdempotencyKey, SideEffectContext};
 use crate::spec;
@@ -51,11 +51,79 @@ pub(crate) fn strategies(service: &TradeAssemblyService) -> Vec<Value> {
     service.filter_visible_values("strategy", stored, &["id", "strategyId", "strategy_id"])
 }
 
+fn import_source(body: &Value) -> Result<spec::MigrationResult, &'static str> {
+    let source = body["strategyImportSource"]
+        .as_str()
+        .ok_or("strategy_import_source_required")?;
+    spec::migrate_bytes(source.as_bytes()).map_err(|_| "strategy_import_json_invalid")
+}
+
+pub(crate) fn preview_import(body: &Value) -> ServiceResponse {
+    match import_source(body) {
+        Ok(review) => ServiceResponse::ok(json!({
+            "schema": "tradeassembly.strategy-import-preview.v1",
+            "sourceSchemaId": review.source_schema_id,
+            "originalHash": review.original_hash,
+            "sourceCanonicalHash": review.source_canonical_hash,
+            "requiresReview": review.requires_review,
+            "questions": review.questions,
+            "diagnostics": review.diagnostics,
+            "fieldMappings": review.diff.iter().filter(|entry| entry.disposition != "extract_for_review").collect::<Vec<_>>(),
+            "executionConfigFieldCount": review.execution_config_proposal.len(),
+        })),
+        Err(code) => ServiceResponse::bad_request(code),
+    }
+}
+
+fn import_refused(code: &str) -> Value {
+    json!({"ok": false, "body": {}, "error": {"code": code}})
+}
+
 pub(crate) fn create_strategy(service: &TradeAssemblyService, body: Value) -> Value {
+    let creation_mode = body
+        .get("creationMode")
+        .or_else(|| body.get("creation_mode"))
+        .or_else(|| body.get("mode"))
+        .and_then(Value::as_str);
+    let import_mode = creation_mode == Some("import");
+    let reviewed_import = creation_mode == Some("reviewed_import");
+    if import_mode && body["spec"]["spec_version"].as_str() == Some("2.0") {
+        return import_refused("strategy_import_review_required");
+    }
+    let import_review = if reviewed_import {
+        if body["reviewed"].as_bool() != Some(true)
+            || actor_context(&body)["kind"].as_str() == Some("agent")
+            || body["spec"]["spec_version"].as_str() != Some("3.0")
+        {
+            return import_refused("strategy_import_review_required");
+        }
+        let review = match import_source(&body) {
+            Ok(review) => review,
+            Err(code) => return import_refused(code),
+        };
+        if !matches!(
+            review.source_family,
+            spec::StrategySpecSourceFamily::PredecessorV2
+                | spec::StrategySpecSourceFamily::SkeletalTradeAssemblyV2
+        ) {
+            return import_refused("strategy_import_source_unsupported");
+        }
+        if body["expectedOriginalHash"].as_str() != Some(review.original_hash.as_str()) {
+            return import_refused("strategy_import_source_changed");
+        }
+        Some(review)
+    } else {
+        None
+    };
+    let template_name = match template_id(&body) {
+        "btc-fast-exit" => "BTC Fast Exit",
+        "option-spread" => "Option spread",
+        _ => "Local strategy",
+    };
     let name = body
         .get("name")
         .and_then(Value::as_str)
-        .unwrap_or("Local strategy");
+        .unwrap_or(template_name);
     let id = body
         .get("id")
         .and_then(Value::as_str)
@@ -69,35 +137,26 @@ pub(crate) fn create_strategy(service: &TradeAssemblyService, body: Value) -> Va
             spec::strategy_template_spec_payload(template_id(&body))
         }
     });
-    let strategy = strategy_record(
+    let mut strategy = strategy_record(
         &id,
         name,
         body.get("symbol")
             .and_then(Value::as_str)
-            .unwrap_or(if blank { "" } else { "BTC/USD" }),
+            .unwrap_or(if blank || reviewed_import {
+                ""
+            } else {
+                "BTC/USD"
+            }),
         body.get("providerRef")
             .or_else(|| body.get("provider_ref"))
             .and_then(Value::as_str)
-            .unwrap_or(if blank { "" } else { "sim" }),
+            .unwrap_or(if blank || reviewed_import { "" } else { "sim" }),
         "draft",
         0,
         spec,
     );
-    if service.bind_owned_object("strategy", &id).is_err() {
-        return json!({
-            "ok": false,
-            "body": {},
-            "error": {"code": "object_authorization_unavailable"}
-        });
-    }
     let mut draft = draft_record(&strategy, strategy["latestSpec"].clone(), 1, None);
     let validation = validate_draft_report(&draft);
-    let import_mode = body
-        .get("creationMode")
-        .or_else(|| body.get("creation_mode"))
-        .or_else(|| body.get("mode"))
-        .and_then(Value::as_str)
-        == Some("import");
     let persistence_violations = draft_persistence_violations(&draft);
     if !persistence_violations.is_empty()
         || (!import_mode && !blank && !validation["ok"].as_bool().unwrap_or(false))
@@ -111,6 +170,16 @@ pub(crate) fn create_strategy(service: &TradeAssemblyService, body: Value) -> Va
                 "persistenceViolations": persistence_violations,
             },
             "error": {"code": "strategy_draft_invalid"}
+        });
+    }
+    if service.bind_owned_object("strategy", &id).is_err() {
+        return import_refused("object_authorization_unavailable");
+    }
+    if let Some(review) = import_review {
+        strategy["importReview"] = json!({
+            "sourceSchemaId": review.source_schema_id,
+            "originalHash": review.original_hash,
+            "reviewedDraftHash": draft["draftHash"],
         });
     }
     draft["status"] = json!(draft_status(&validation));
@@ -586,6 +655,10 @@ pub(crate) fn review_strategy_patch(service: &TradeAssemblyService, body: Value)
 }
 
 pub(crate) fn strategy_proposals(service: &TradeAssemblyService, id: &str) -> Vec<Value> {
+    if service.require_object("strategy", id).is_err() {
+        return Vec::new();
+    }
+    let draft = draft_value(service, id);
     let mut proposals = service
         .runtime()
         .storage
@@ -593,7 +666,35 @@ pub(crate) fn strategy_proposals(service: &TradeAssemblyService, id: &str) -> Ve
         .unwrap_or_default()
         .into_iter()
         .filter(|(_, proposal)| proposal["strategyId"].as_str() == Some(id))
-        .map(|(_, proposal)| proposal)
+        .map(|(_, mut proposal)| {
+            if matches!(proposal["status"].as_str(), Some("pending_review" | "pending")) {
+                if proposal["baseDraftHash"] != draft["draftHash"] {
+                    proposal["status"] = json!("conflict");
+                } else {
+                    let merged = merge_patch(draft["spec"].clone(), proposal["patch"].clone());
+                    let mut revised = draft.clone();
+                    revised["spec"] = merged.clone();
+                    let mut changes = Vec::new();
+                    proposal_value_changes(Some(&draft["spec"]), Some(&merged), &mut Vec::new(), &mut changes);
+                    let bindings = draft.get("capabilityBindings").cloned().unwrap_or_else(|| json!({}));
+                    let before = super::workspace::capability_graph_resolution(service, id, &draft["spec"], &bindings);
+                    let after = super::workspace::capability_graph_resolution(service, id, &merged, &bindings);
+                    let old_requirements = proposal_requirements(&draft["spec"]);
+                    let new_requirements = proposal_requirements(&merged);
+                    proposal["reviewPreview"] = json!({
+                        "baseDraftHash":draft["draftHash"],
+                        "changes":changes,
+                        "validation":validate_draft_report(&revised),
+                        "capabilityImpact":{
+                            "before":before["state"],"after":after["state"],
+                            "added":new_requirements.iter().filter(|item| !old_requirements.contains(item)).collect::<Vec<_>>(),
+                            "removed":old_requirements.iter().filter(|item| !new_requirements.contains(item)).collect::<Vec<_>>()
+                        }
+                    });
+                }
+            }
+            proposal
+        })
         .collect::<Vec<_>>();
     proposals.sort_by(|left, right| {
         left["id"]
@@ -602,6 +703,53 @@ pub(crate) fn strategy_proposals(service: &TradeAssemblyService, id: &str) -> Ve
             .cmp(right["id"].as_str().unwrap_or_default())
     });
     proposals
+}
+
+fn proposal_requirements(spec: &Value) -> Vec<Value> {
+    ["required", "optional"]
+        .into_iter()
+        .flat_map(|declaration| {
+            spec["capability_requirements"][declaration]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(
+                    move |requirement| json!({"declaration":declaration,"requirement":requirement}),
+                )
+        })
+        .collect()
+}
+
+fn proposal_value_changes(
+    before: Option<&Value>,
+    after: Option<&Value>,
+    path: &mut Vec<String>,
+    changes: &mut Vec<Value>,
+) {
+    if before == after {
+        return;
+    }
+    match (before, after) {
+        (Some(Value::Object(left)), Some(Value::Object(right))) => {
+            let keys: std::collections::BTreeSet<_> = left.keys().chain(right.keys()).collect();
+            for key in keys {
+                path.push(key.clone());
+                proposal_value_changes(left.get(key), right.get(key), path, changes);
+                path.pop();
+            }
+        }
+        (Some(Value::Array(left)), Some(Value::Array(right))) => {
+            for index in 0..left.len().max(right.len()) {
+                path.push(index.to_string());
+                proposal_value_changes(left.get(index), right.get(index), path, changes);
+                path.pop();
+            }
+        }
+        _ => changes.push(
+            json!({"path":path,"beforePresent":before.is_some(),"afterPresent":after.is_some(),
+            "before":before.map(redact_sensitive_json),"after":after.map(redact_sensitive_json)}),
+        ),
+    }
 }
 
 pub(crate) fn semantic_sections(strategy_id: &str, draft: &Value) -> Vec<Value> {
@@ -1572,29 +1720,36 @@ fn set_json_path(target: &mut Value, path: &str, value: Value) {
         .trim_start_matches('/')
         .split('/')
         .filter(|part| !part.is_empty())
+        .map(|part| part.replace("~1", "/").replace("~0", "~"))
         .collect::<Vec<_>>();
-    if parts.is_empty() {
-        *target = value;
-        return;
-    }
-    let mut cursor = target;
-    for part in &parts[..parts.len() - 1] {
-        if !cursor.is_object() {
-            *cursor = json!({});
+    fn set(target: &mut Value, parts: &[String], value: Value) {
+        let Some((part, rest)) = parts.split_first() else {
+            *target = value;
+            return;
+        };
+        if let Value::Array(items) = target {
+            // A numeric path traverses an existing array element. Never
+            // replace the array with an object while walking a typed rule.
+            if let Some(item) = part
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| items.get_mut(index))
+            {
+                set(item, rest, value);
+            }
+            return;
         }
-        cursor = cursor
+        if !target.is_object() {
+            *target = json!({});
+        }
+        let child = target
             .as_object_mut()
             .expect("object")
-            .entry((*part).to_string())
-            .or_insert_with(|| json!({}));
+            .entry(part.clone())
+            .or_insert(Value::Null);
+        set(child, rest, value);
     }
-    if !cursor.is_object() {
-        *cursor = json!({});
-    }
-    cursor
-        .as_object_mut()
-        .expect("object")
-        .insert(parts[parts.len() - 1].to_string(), value);
+    set(target, &parts, value);
 }
 
 fn payload_hash(value: &Value) -> String {
@@ -1679,5 +1834,135 @@ fn slug(value: &str) -> String {
         "strategy".to_string()
     } else {
         slug
+    }
+}
+
+#[cfg(test)]
+mod proposal_patch_tests {
+    use super::*;
+
+    #[test]
+    fn btc_template_creation_retains_its_name_market_and_durable_draft() {
+        let (_dir, service, _, _) = super::super::data_plans::tests::fixture_service(None);
+        let created = create_strategy(
+            &service,
+            json!({
+                "creationMode": "template", "templateId": "btc-fast-exit"
+            }),
+        );
+        assert_eq!(created["ok"], true, "{created}");
+        let strategy = &created["body"]["strategy"];
+        assert_eq!(strategy["name"], "BTC Fast Exit");
+        let draft = draft_value(&service, strategy["id"].as_str().unwrap());
+        assert_eq!(
+            draft["spec"]["signal_market_requirements"][0]["selectors"][0]["normalized_id"],
+            "BTC/USD"
+        );
+        assert_eq!(
+            draft["spec"]["signal_market_requirements"][0]["instrument_family"],
+            "crypto_spot"
+        );
+        assert_eq!(validate_draft_report(&draft)["ok"], true);
+    }
+
+    #[test]
+    fn owning_proposal_preview_is_read_only_and_refuses_a_changed_base() {
+        let (_dir, service, scope, _) = super::super::data_plans::tests::fixture_service(None);
+        let id = &scope.strategy_id;
+        let original = draft_value(&service, id);
+        let proposed = propose_strategy_patch(
+            &service,
+            json!({
+                "strategyId":id,"expectedDraftHash":original["draftHash"],
+                "specPatch":{"name":"Reviewed candidate"},"idempotencyKey":"preview-owner"
+            }),
+        );
+        assert_eq!(proposed["ok"], true, "{proposed}");
+        let rows = strategy_proposals(&service, id);
+        let preview = &rows[0]["reviewPreview"];
+        assert_eq!(preview["baseDraftHash"], original["draftHash"]);
+        assert_eq!(
+            preview["changes"],
+            json!([{
+                "path":["name"],"beforePresent":true,"afterPresent":true,
+                "before":original["spec"]["name"],"after":"Reviewed candidate"
+            }])
+        );
+        assert!(preview["validation"]["ok"].is_boolean());
+        assert!(preview["capabilityImpact"]["before"].is_string());
+        assert_eq!(preview["capabilityImpact"]["added"], json!([]));
+        assert_eq!(draft_value(&service, id), original);
+        let mut changed = original["spec"].clone();
+        changed["name"] = json!("Intervening owner edit");
+        let saved = save_builder_draft(&service, json!({"strategyId":id,"spec":changed}));
+        assert_eq!(saved["ok"], true, "{saved}");
+        let stale = strategy_proposals(&service, id);
+        assert_eq!(stale[0]["status"], "conflict");
+        assert!(stale[0].get("reviewPreview").is_none());
+    }
+
+    #[test]
+    fn review_diff_preserves_array_paths_and_distinguishes_null_from_absent() {
+        let before = json!({"steps":[{"threshold":2}],"removed":null});
+        let after = json!({"steps":[{"threshold":4}],"added":null});
+        let mut changes = Vec::new();
+        proposal_value_changes(Some(&before), Some(&after), &mut Vec::new(), &mut changes);
+        assert_eq!(changes.len(), 3);
+        assert_eq!(changes[0]["beforePresent"], false);
+        assert_eq!(changes[0]["afterPresent"], true);
+        assert_eq!(changes[1]["beforePresent"], true);
+        assert_eq!(changes[1]["afterPresent"], false);
+        assert_eq!(changes[2]["path"], json!(["steps", "0", "threshold"]));
+        assert_eq!(changes[2]["before"], 2);
+        assert_eq!(changes[2]["after"], 4);
+    }
+
+    #[test]
+    fn typed_rule_patch_preserves_array_structure_and_sibling_configuration() {
+        let original = json!({"stages":{"evaluate":{"substeps":[
+            {"id":"typed","config":{"tradeassembly.data_strategy":{"entry":{"right":{"value":0}},"exit":{"right":{"value":1}}}}},
+            {"id":"other","config":{"kept":true}}
+        ]}}});
+        let changed = merge_patch(
+            original.clone(),
+            json!([{"op":"replace",
+            "path":"/stages/evaluate/substeps/0/config/tradeassembly.data_strategy/entry/right/value","value":4}]),
+        );
+        assert!(changed["stages"]["evaluate"]["substeps"].is_array());
+        assert_eq!(
+            changed["stages"]["evaluate"]["substeps"][0]["config"]["tradeassembly.data_strategy"]
+                ["entry"]["right"]["value"],
+            4
+        );
+        assert_eq!(
+            changed["stages"]["evaluate"]["substeps"][1],
+            original["stages"]["evaluate"]["substeps"][1]
+        );
+        assert_eq!(
+            changed["stages"]["evaluate"]["substeps"][0]["config"]["tradeassembly.data_strategy"]
+                ["exit"],
+            original["stages"]["evaluate"]["substeps"][0]["config"]["tradeassembly.data_strategy"]
+                ["exit"]
+        );
+        assert_eq!(
+            merge_patch(
+                original.clone(),
+                json!([{"op":"replace","path":"/stages/evaluate/substeps/99/id","value":"invalid"}])
+            ),
+            original
+        );
+    }
+
+    #[test]
+    fn proposal_pointer_decodes_escaped_object_keys() {
+        assert_eq!(
+            merge_patch(
+                json!({"a/b":{"~key":[0]}}),
+                json!([{
+                    "op":"replace","path":"/a~1b/~0key/0","value":2
+                }])
+            ),
+            json!({"a/b":{"~key":[2]}})
+        );
     }
 }

@@ -43,6 +43,12 @@ pub enum Command {
         warden_binary: Option<PathBuf>,
         #[arg(long, default_value_t = 8181)]
         warden_port: u16,
+        /// Explicitly authorize a verified replacement of this enrolled digest.
+        #[arg(long, requires = "authorize_warden_sha256")]
+        enrolled_warden_sha256: Option<String>,
+        /// Exact authenticated candidate digest; compatibility is checked separately.
+        #[arg(long, requires = "enrolled_warden_sha256")]
+        authorize_warden_sha256: Option<String>,
     },
     /// Run this installation's deterministic policy service.
     Policy {
@@ -74,6 +80,11 @@ pub enum Command {
     },
     /// Describe durable strategy results; absent metrics remain unavailable.
     ResultSummary {
+        #[arg(long)]
+        strategy_id: String,
+    },
+    /// Read bounded scheduler evidence from the selected local strategy.
+    SchedulerObservation {
         #[arg(long)]
         strategy_id: String,
     },
@@ -239,6 +250,20 @@ pub enum WorkspaceCommand {
         #[arg(long)]
         stdout: bool,
     },
+    /// Seal a portable workspace with a separate 32-byte key file.
+    Backup {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        key_file: PathBuf,
+    },
+    /// Restore an authenticated encrypted workspace backup.
+    Restore {
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long)]
+        key_file: PathBuf,
+    },
     Import {
         #[arg(long, required_unless_present = "stdin", conflicts_with = "stdin")]
         from: Option<PathBuf>,
@@ -249,6 +274,11 @@ pub enum WorkspaceCommand {
 
 #[derive(Subcommand)]
 pub enum PolicyCommand {
+    /// Prepare this runtime's policy for an existing stopped installation.
+    Prepare {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
     /// Run in the foreground; does not activate strategies or start an agent.
     Serve {
         #[arg(long)]
@@ -285,15 +315,32 @@ pub fn run_installation_command(cli: &Cli) -> Option<i32> {
             state_dir,
             warden_binary,
             warden_port,
+            enrolled_warden_sha256,
+            authorize_warden_sha256,
         } => {
             let binary = warden_binary.clone().map(Ok).unwrap_or_else(|| {
                 std::env::current_exe()
                     .map(|path| path.with_file_name("warden"))
                     .map_err(|_| "installation_executable_unavailable".to_string())
             });
-            binary
-                .and_then(|binary| crate::local_install::prepare(state_dir, &binary, *warden_port))
+            binary.and_then(|binary| {
+                if let (Some(enrolled), Some(candidate)) =
+                    (enrolled_warden_sha256, authorize_warden_sha256)
+                {
+                    crate::local_install::authorize_update(
+                        state_dir,
+                        &binary,
+                        *warden_port,
+                        enrolled,
+                        candidate,
+                    )?;
+                }
+                crate::local_install::prepare(state_dir, &binary, *warden_port)
+            })
         }
+        Command::Policy {
+            command: PolicyCommand::Prepare { state_dir },
+        } => crate::local_install::prepare_existing_policy(state_dir),
         Command::Policy {
             command: PolicyCommand::Launchd { command },
         } => run_policy_launchd(command),
@@ -451,6 +498,19 @@ pub enum JournalCommand {
     List,
     /// Export owner-scoped journal events as JSON on stdout.
     Export,
+    /// Export one bounded owner-scoped page. Cursor values are durable journal sequences.
+    ExportPage {
+        #[arg(long, default_value_t = 0)]
+        after_sequence: i64,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long, default_value_t = 65536)]
+        max_bytes: usize,
+        #[arg(long)]
+        horizon_sequence: Option<i64>,
+        #[arg(long)]
+        horizon_record_hash: Option<String>,
+    },
     /// Replay owner-scoped journal events and return deterministic counts.
     Replay,
     /// Return the authenticated owner's durable journal cursor.
@@ -575,6 +635,10 @@ pub enum BacktestsCommand {
     Replay {
         run_id: String,
     },
+    Recompute {
+        #[command(subcommand)]
+        command: BacktestRecomputeCommand,
+    },
     Report {
         run_id: String,
     },
@@ -583,6 +647,23 @@ pub enum BacktestsCommand {
         #[arg(long, default_value = "reportJson")]
         export_kind: String,
     },
+}
+
+#[derive(Subcommand)]
+pub enum BacktestRecomputeCommand {
+    Start(BacktestRecomputeRequestArgs),
+    Advance(BacktestRecomputeRequestArgs),
+    Inspect {
+        run_id: String,
+        recomputation_id: String,
+    },
+}
+
+#[derive(Args)]
+pub struct BacktestRecomputeRequestArgs {
+    /// Closed recompute command JSON, including its explicit stable idempotencyKey.
+    #[arg(long)]
+    request_file: PathBuf,
 }
 
 #[derive(Subcommand)]
@@ -1376,6 +1457,8 @@ pub async fn run_with_service(
                     WorkspaceCommand::Import { stdin: true, .. } => {
                         crate::service::public_workspace::read_stdin().and_then(|raw| workspace.import(&raw))
                     }
+                    WorkspaceCommand::Backup { out, key_file } => workspace.backup_file(&out, &key_file),
+                    WorkspaceCommand::Restore { from, key_file } => workspace.restore_file(&from, &key_file),
                     _ => Err("workspace_io_required".to_string()),
                 }
             }
@@ -1399,6 +1482,12 @@ pub async fn run_with_service(
                     Ok(service) => service,
                     Err(code) => return print_authentication_error(&code),
                 };
+            let compact_page = matches!(
+                &command,
+                Command::Journal {
+                    command: JournalCommand::ExportPage { .. }
+                }
+            );
             let command_name = command_name(&command);
             let response = if matches!(
                 command,
@@ -1427,10 +1516,14 @@ pub async fn run_with_service(
             } else {
                 output::success(response, command_name)
             };
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&output).expect("CLI output JSON")
-            );
+            if compact_page {
+                println!("{output}");
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&output).expect("CLI output JSON")
+                );
+            }
             i32::from(failed)
         }
     }
@@ -1919,14 +2012,32 @@ fn serve_mcp_stdio(
                             ),
                         }
                     } else if name == "tradeassembly.account.login"
+                        && args
+                            .get("no_browser")
+                            .is_some_and(|value| !value.is_boolean())
+                    {
+                        crate::mcp::tool_error(
+                            name,
+                            "invalid_arguments",
+                            "no_browser must be a boolean.",
+                            None,
+                        )
+                    } else if name == "tradeassembly.account.login"
                         || name == "tradeassembly.account.login.status"
                     {
                         let result = tokio::task::block_in_place(|| {
                             tokio::runtime::Handle::current().block_on(async {
                                 if let Some(onboarding) = onboarding.as_ref() {
                                     onboarding
-                                        .login(name == "tradeassembly.account.login")
+                                        .login(
+                                            name == "tradeassembly.account.login",
+                                            args["no_browser"] == true,
+                                        )
                                         .await
+                                } else if name == "tradeassembly.account.login"
+                                    && args["no_browser"] == true
+                                {
+                                    bootstrap.start_without_browser().await
                                 } else if name == "tradeassembly.account.login" {
                                     bootstrap.start().await
                                 } else {
@@ -2096,12 +2207,22 @@ fn execute_command_with_agent(
                     crate::service::public_workspace::read_stdin()
                         .and_then(|raw| crate::service::public_workspace::import(service, &raw))
                 }
+                WorkspaceCommand::Backup { out, key_file } => {
+                    crate::service::public_workspace::backup_file(service, &out, &key_file)
+                }
+                WorkspaceCommand::Restore { from, key_file } => {
+                    crate::service::public_workspace::restore_file(service, &from, &key_file)
+                }
                 _ => Err("workspace_io_required".to_string()),
             };
             result.unwrap_or_else(|code| json!({"ok":false,"error":{"code":code}}))
         }
         Command::ResultSummary { strategy_id } => {
             crate::service::public_workspace::result_summary(service, &strategy_id)
+                .unwrap_or_else(|code| json!({"ok":false,"error":{"code":code}}))
+        }
+        Command::SchedulerObservation { strategy_id } => {
+            crate::service::read_scheduler_handoff(service, &strategy_id)
                 .unwrap_or_else(|code| json!({"ok":false,"error":{"code":code}}))
         }
         Command::Strategy { command } => match command {
@@ -2151,6 +2272,32 @@ fn execute_command_with_agent(
             JournalCommand::Export => {
                 service
                     .handle_http_from_source("cli", "GET", "/journal/export", json!({}))
+                    .body
+            }
+            JournalCommand::ExportPage {
+                after_sequence,
+                limit,
+                max_bytes,
+                horizon_sequence,
+                horizon_record_hash,
+            } => {
+                let mut request = json!({
+                    "afterSequence": after_sequence,
+                    "limit": limit,
+                    "maxBytes": max_bytes
+                });
+                if let (Some(sequence), Some(record_hash)) = (horizon_sequence, horizon_record_hash)
+                {
+                    request["horizon"] = json!({
+                        "schema": "tradeassembly.local-archive-cursor.v1",
+                        "stream": "local.journal",
+                        "sequence": sequence,
+                        "recordHash": record_hash,
+                        "scope": "authenticated_owner"
+                    });
+                }
+                service
+                    .handle_http_from_source("cli", "GET", "/journal/export-page", request)
                     .body
             }
             JournalCommand::Replay => {
@@ -3154,6 +3301,9 @@ pub fn execute_backtests_command(
             &format!("/backtests/{run_id}/replay"),
             json!({}),
         ),
+        BacktestsCommand::Recompute { command } => {
+            execute_backtest_recompute_command(service, command)
+        }
         BacktestsCommand::Report { run_id } => service.handle_http_from_source(
             "cli",
             "GET",
@@ -3169,6 +3319,75 @@ pub fn execute_backtests_command(
             &format!("/backtests/{run_id}/export"),
             json!({"exportKind": export_kind}),
         ),
+    }
+}
+
+fn recompute_request_file(path: &PathBuf, kind: &str) -> Result<(String, Value), ServiceResponse> {
+    use std::io::Read;
+    let file = fs::File::open(path)
+        .map_err(|_| ServiceResponse::bad_request("typed_recompute_request_unreadable"))?;
+    if !file
+        .metadata()
+        .map_err(|_| ServiceResponse::bad_request("typed_recompute_request_unreadable"))?
+        .is_file()
+    {
+        return Err(ServiceResponse::bad_request(
+            "typed_recompute_request_bounds_invalid",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(65_537)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ServiceResponse::bad_request("typed_recompute_request_unreadable"))?;
+    if bytes.len() > 65_536 {
+        return Err(ServiceResponse::bad_request(
+            "typed_recompute_request_bounds_invalid",
+        ));
+    }
+    let request: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| ServiceResponse::bad_request("typed_recompute_request_invalid"))?;
+    let route = crate::service::backtest_recomputations::cli_command_path(kind, &request)
+        .map_err(|_| ServiceResponse::bad_request("typed_recompute_request_invalid"))?;
+    Ok((route, json!({"request":request})))
+}
+
+fn execute_backtest_recompute_command(
+    service: &TradeAssemblyService,
+    command: BacktestRecomputeCommand,
+) -> ServiceResponse {
+    match command {
+        BacktestRecomputeCommand::Start(args) => execute_recompute_request(service, args, "start"),
+        BacktestRecomputeCommand::Advance(args) => {
+            execute_recompute_request(service, args, "advance")
+        }
+        BacktestRecomputeCommand::Inspect {
+            run_id,
+            recomputation_id,
+        } => {
+            if [&run_id, &recomputation_id]
+                .iter()
+                .any(|id| !crate::service::backtest_recomputations::cli_path_segment(id))
+            {
+                return ServiceResponse::bad_request("typed_recompute_request_invalid");
+            }
+            service.handle_http_from_source(
+                "cli",
+                "GET",
+                &format!("/backtests/{run_id}/recomputations/{recomputation_id}"),
+                json!({}),
+            )
+        }
+    }
+}
+
+fn execute_recompute_request(
+    service: &TradeAssemblyService,
+    args: BacktestRecomputeRequestArgs,
+    kind: &str,
+) -> ServiceResponse {
+    match recompute_request_file(&args.request_file, kind) {
+        Ok((path, body)) => service.handle_http_from_source("cli", "POST", &path, body),
+        Err(response) => response,
     }
 }
 
@@ -3687,6 +3906,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Journal { .. } => "journal",
         Command::Workspace { .. } => "workspace",
         Command::ResultSummary { .. } => "result-summary",
+        Command::SchedulerObservation { .. } => "scheduler-observation",
         Command::Providers { .. } => "providers",
         Command::Credentials { .. } => "credentials",
         Command::Account { .. } => "account",
@@ -4219,5 +4439,130 @@ mod tests {
         let exact = spawn_health_response("0.1.0");
         preflight_api_warden(&warden_config(exact, &token_path))
             .expect("exact Warden health must allow API startup");
+    }
+
+    fn recompute_cli_fixture_command(kind: &str) -> serde_json::Value {
+        let mut command = json!({
+            "schemaVersion":"tradeassembly.typed_backtest_recompute_command.v1",
+            "kind":kind,
+            "scope":{"strategyId":"strategy_cli","strategyVersionId":"version_cli",
+                "strategySpecHash":format!("sha256:{}", "a".repeat(64))},
+            "runId":"backtest_cli","idempotencyKey":format!("explicit-cli-{kind}")
+        });
+        if kind == "start" {
+            command["expectedManifestHash"] = json!(format!("sha256:{}", "b".repeat(64)));
+            command["expectedResultHash"] = json!(format!("sha256:{}", "c".repeat(64)));
+        } else {
+            command["recomputationId"] = json!("backtest_recompute_cli");
+            command["expectedStateSha256"] = json!("d".repeat(64));
+        }
+        command
+    }
+
+    #[test]
+    fn backtest_recompute_cli_preserves_explicit_keys_and_fixed_routes() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        for kind in ["start", "advance"] {
+            let file = dir.path().join(format!("{kind}.json"));
+            let request = recompute_cli_fixture_command(kind);
+            fs::write(&file, serde_json::to_vec(&request).unwrap()).unwrap();
+            let first = recompute_request_file(&file, kind).unwrap();
+            let retry = recompute_request_file(&file, kind).unwrap();
+            assert_eq!(
+                first, retry,
+                "CLI retries must never mint a replacement key"
+            );
+            assert_eq!(first.1, json!({"request":request}));
+            assert_eq!(
+                first.0,
+                if kind == "start" {
+                    "/backtests/backtest_cli/recomputations"
+                } else {
+                    "/backtests/backtest_cli/recomputations/backtest_recompute_cli/advance"
+                }
+            );
+            let cli = Cli::try_parse_from([
+                "tradeassembly",
+                "backtests",
+                "recompute",
+                kind,
+                "--request-file",
+                file.to_str().unwrap(),
+            ])
+            .unwrap();
+            let Command::Backtests {
+                command: BacktestsCommand::Recompute { command },
+            } = cli.command
+            else {
+                panic!("expected explicit recompute subcommand");
+            };
+            match (kind, command) {
+                ("start", BacktestRecomputeCommand::Start(args))
+                | ("advance", BacktestRecomputeCommand::Advance(args)) => {
+                    assert_eq!(args.request_file, file)
+                }
+                _ => panic!("wrong recompute action"),
+            }
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["tradeassembly", "backtests", "replay", "backtest_old"])
+                .unwrap()
+                .command,
+            Command::Backtests {
+                command: BacktestsCommand::Replay { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn backtest_recompute_cli_refuses_unkeyed_oversized_or_ambiguous_requests() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("request.json");
+        let mut request = recompute_cli_fixture_command("start");
+        request.as_object_mut().unwrap().remove("idempotencyKey");
+        fs::write(&file, serde_json::to_vec(&request).unwrap()).unwrap();
+        assert_eq!(
+            recompute_request_file(&file, "start").unwrap_err().status,
+            400
+        );
+        let mut request = recompute_cli_fixture_command("start");
+        request["owner"] = json!("caller-selected-owner");
+        fs::write(&file, serde_json::to_vec(&request).unwrap()).unwrap();
+        assert_eq!(
+            recompute_request_file(&file, "start").unwrap_err().status,
+            400
+        );
+        fs::write(
+            &file,
+            serde_json::to_vec(&recompute_cli_fixture_command("advance")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            recompute_request_file(&file, "start").unwrap_err().status,
+            400
+        );
+        fs::write(&file, vec![b' '; 65_537]).unwrap();
+        let oversized = recompute_request_file(&file, "start").unwrap_err();
+        assert_eq!(
+            oversized.body["error"]["code"],
+            "typed_recompute_request_bounds_invalid"
+        );
+        let service = TradeAssemblyService::test_local(":memory:");
+        let invalid_path = execute_backtest_recompute_command(
+            &service,
+            BacktestRecomputeCommand::Inspect {
+                run_id: "../other".into(),
+                recomputation_id: "id".into(),
+            },
+        );
+        assert_eq!(invalid_path.status, 400);
+        assert!(service
+            .runtime()
+            .storage
+            .list_json("plugin_operation_requests")
+            .unwrap()
+            .is_empty());
     }
 }

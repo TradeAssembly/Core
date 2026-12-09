@@ -72,6 +72,15 @@ impl IdentityBootstrap {
         .await
     }
 
+    /// Keep the same PKCE callback flow but let the caller choose its browser.
+    pub async fn start_without_browser(&self) -> Result<Value, String> {
+        let mut result = self.start_with_browser_opener(|_| Ok(())).await?;
+        if result["status"] == "pending" {
+            result["browserLaunch"] = json!("not_requested");
+        }
+        Ok(result)
+    }
+
     pub(crate) async fn start_with_browser_opener<F>(
         &self,
         open_browser: F,

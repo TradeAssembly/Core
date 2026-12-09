@@ -286,6 +286,35 @@ pub async fn verify_cli_session(config: &RuntimeConfig) -> Result<VerifiedCliSes
     Ok(VerifiedCliSession { identity })
 }
 
+/// Command consumers must not bootstrap a new local identity during a read or
+/// remote dispatch. Hosted profiles reuse the existing verified session path.
+pub async fn verify_existing_cli_session(
+    config: &RuntimeConfig,
+) -> Result<VerifiedCliSession, String> {
+    if config.oidc_profile != "local_owner" {
+        return verify_cli_session(config).await;
+    }
+    config.validate()?;
+    let owner = crate::local_owner_identity::LocalOwnerIdentity::existing_for_database(
+        config
+            .database_path
+            .as_deref()
+            .ok_or("local_owner_database_required")?,
+    )?;
+    Ok(VerifiedCliSession {
+        identity: CliIdentity {
+            stable_identity_id: owner.stable_identity_id,
+            issuer: owner.issuer,
+            subject: owner.subject,
+            audience: owner.audience,
+            display_name: Some("Local owner".into()),
+            email: None,
+            assurance: Some("local-process".into()),
+            expires_at_ms: i64::MAX,
+        },
+    })
+}
+
 pub fn authenticated_service_from_config(
     config: RuntimeConfig,
     verified_session: VerifiedCliSession,
@@ -294,6 +323,15 @@ pub fn authenticated_service_from_config(
     let service = bind_authenticated_service(&service, verified_session.identity)?;
     service.resume_local_scheduler_workers();
     Ok(service)
+}
+
+/// Existing verified identity with scheduler-free data-host startup.
+pub fn authenticated_data_service_from_config(
+    config: RuntimeConfig,
+    verified_session: VerifiedCliSession,
+) -> Result<TradeAssemblyService, String> {
+    let service = TradeAssemblyService::from_config_data_only(config)?;
+    bind_authenticated_service(&service, verified_session.identity)
 }
 
 fn bind_authenticated_service(
@@ -1122,6 +1160,62 @@ mod tests {
         .unwrap();
         assert_eq!(run_with_service(cli, &source, &config).await, 1);
         assert!(!unauthenticated_path.exists());
+    }
+
+    #[tokio::test]
+    async fn bootstrap_without_browser_completes_same_pkce_flow() {
+        use crate::identity_bootstrap::IdentityBootstrap;
+        let root = tempdir().unwrap();
+        let (issuer, issuer_state) = start_mock_issuer().await;
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let mut config = local_config(root.path());
+        config.oidc_profile = "oidc_test".to_string();
+        config.oidc_issuer = issuer;
+        config.oidc_client_id = "tradeassembly-runtime-test".to_string();
+        config.oidc_audience = "tradeassembly-runtime-test".to_string();
+        config.oidc_redirect_uri = format!("http://127.0.0.1:{port}/auth/cli/callback");
+        let bootstrap = IdentityBootstrap::new(config.clone());
+        let first = bootstrap.start_without_browser().await.unwrap();
+        assert_eq!(first["browserLaunch"], "not_requested");
+        assert_eq!(first["authenticated"], false);
+        let mut status = bootstrap.status().await.unwrap();
+        for _ in 0..40 {
+            if status["browserUrl"].is_string() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            status = bootstrap.status().await.unwrap();
+        }
+        let authorization = Url::parse(status["browserUrl"].as_str().unwrap()).unwrap();
+        let query = authorization
+            .query_pairs()
+            .collect::<std::collections::HashMap<_, _>>();
+        let state = query.get("state").unwrap();
+        {
+            let mut inner = issuer_state.0.lock().unwrap();
+            inner.expected_nonce = Some(query.get("nonce").unwrap().to_string());
+            inner.expected_challenge = Some(query.get("code_challenge").unwrap().to_string());
+        }
+        let duplicate = bootstrap.start_without_browser().await.unwrap();
+        assert_eq!(duplicate["attemptId"], first["attemptId"]);
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        stream.write_all(format!("GET /auth/cli/callback?code=runtime-valid-code&state={state} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        for _ in 0..40 {
+            if bootstrap.status().await.unwrap()["authenticated"] == true {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(bootstrap.status().await.unwrap()["authenticated"], true);
+        let restarted = IdentityBootstrap::new(config);
+        assert_eq!(
+            restarted.start_without_browser().await.unwrap()["sessionReused"],
+            true
+        );
     }
 
     #[tokio::test]

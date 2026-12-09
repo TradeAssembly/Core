@@ -267,6 +267,35 @@ pub(crate) fn stored(service: &TradeAssemblyService) -> Vec<Value> {
         .collect()
 }
 
+/// Exposure from durable position marks, not pending order reservations. These
+/// marks may be historical; the projection does not claim a fresh market quote.
+pub(crate) fn account_impact(positions: &[Value]) -> Value {
+    let open = positions
+        .iter()
+        .filter(|position| position["status"] == "open")
+        .collect::<Vec<_>>();
+    let exposure = open.iter().try_fold((0.0, 0.0), |(gross, net), position| {
+        let quantity = position["qty"].as_f64()?;
+        let mark = position["mark_price"].as_f64()?;
+        let direction = match position["side"].as_str() {
+            Some("short") => -1.0,
+            Some("long") | None => 1.0,
+            _ => return None,
+        };
+        let value = quantity * mark;
+        let next = (gross + value, net + direction * value);
+        (quantity >= 0.0 && mark > 0.0 && next.0.is_finite() && next.1.is_finite()).then_some(next)
+    });
+    json!({
+        "available": exposure.is_some(),
+        "openPositions": open.len(),
+        "grossExposure": exposure.map(|(gross, _)| gross),
+        "netExposure": exposure.map(|(_, net)| net),
+        "valuationSource": "recorded_position_marks",
+        "reason": if exposure.is_some() { Value::Null } else { json!("position_valuation_unavailable") },
+    })
+}
+
 pub(crate) fn sync(service: &TradeAssemblyService) -> Vec<Value> {
     list(service)
 }
@@ -290,6 +319,24 @@ fn sample_position() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_impact_uses_position_marks_and_preserves_unknown_values() {
+        let long = json!({"status": "open", "qty": 2.0, "mark_price": 100.0, "side": "long"});
+        let short = json!({"status": "open", "qty": 1.0, "mark_price": 50.0, "side": "short"});
+        let closed = json!({"status": "closed", "qty": 100.0});
+        let impact = account_impact(&[long.clone(), short, closed]);
+        assert_eq!(impact["openPositions"], 2);
+        assert_eq!(impact["grossExposure"], 250.0);
+        assert_eq!(impact["netExposure"], 150.0);
+        assert_eq!(impact["valuationSource"], "recorded_position_marks");
+        assert_eq!(account_impact(&[])["grossExposure"], 0.0);
+        let unknown = json!({"status": "open", "qty": 1.0});
+        let impact = account_impact(&[long, unknown]);
+        assert_eq!(impact["available"], false);
+        assert!(impact["grossExposure"].is_null());
+        assert!(impact["netExposure"].is_null());
+    }
 
     fn db(name: &str) -> String {
         format!(

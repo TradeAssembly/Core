@@ -14,6 +14,7 @@ pub const DESCRIPTOR_NS: &str = "finance_action_descriptors";
 pub const DECISION_NS: &str = "warden_decisions";
 pub const RECEIPT_NS: &str = "finance_receipts";
 pub const OUTCOME_NS: &str = "warden_downstream_outcomes";
+const AUTHORIZATION_ATTEMPT_NS: &str = "warden_authorization_attempts";
 pub const REQUIRED_WARDEN_SERVICE_VERSION: &str = "0.1.0";
 pub const TRADEASSEMBLY_POLICY_BUNDLE: &str =
     include_str!("../config/warden/tradeassembly-core-policy-bundle.json");
@@ -21,6 +22,11 @@ pub const TRADEASSEMBLY_PEP_MANIFEST: &str =
     include_str!("../config/warden/tradeassembly-core-peps.json");
 
 pub trait FinanceAuthorityPort: Send + Sync {
+    /// Non-secret identity of the exact configured control-plane policy.
+    /// Metadata only: possession of this digest is never an authorization.
+    fn command_policy_sha256(&self) -> Result<String, String> {
+        Err("command_policy_identity_unsupported".into())
+    }
     /// Availability only; callers must not treat this as an order permit.
     fn verify_broker_boundary(&self) -> Result<(), String> {
         Err("broker_submission_authority_unavailable".into())
@@ -180,6 +186,90 @@ action!(
     "capability.binding.revision.save",
     "execution_config",
     "strategy_configuration",
+    Write
+);
+action!(
+    OPTION_SELECTION_CREATE,
+    "strategy.option_selection.create",
+    "strategy_option_selection",
+    "data_acquisition",
+    Write
+);
+action!(
+    SESSION_SCHEDULE_PREPARE,
+    "strategy.session_schedule.prepare",
+    "strategy_session_schedule",
+    "data_calculation",
+    Write
+);
+action!(
+    INSTRUMENT_SCREEN_CREATE,
+    "strategy.instrument_screen.create",
+    "strategy_instrument_screen",
+    "data_calculation",
+    Write
+);
+action!(
+    DATA_COLLECTION_CREATE,
+    "strategy.data_collection.create",
+    "strategy_data_collection",
+    "data_acquisition",
+    Write
+);
+action!(
+    DATA_CAPTURE_CREATE,
+    "strategy.data_capture.create",
+    "strategy_data_capture",
+    "data_acquisition",
+    Write
+);
+action!(
+    DATA_RECIPE_STEP,
+    "strategy.data_recipe.step",
+    "strategy_data_recipe",
+    "data_calculation",
+    Write
+);
+action!(
+    DATA_RECIPE_PREPARE,
+    "strategy.data_recipe.prepare",
+    "strategy_data_recipe",
+    "strategy_configuration",
+    Write
+);
+action!(
+    SELECTION_PLAN_PREPARE,
+    "strategy.selection_plan.prepare",
+    "strategy_selection_plan",
+    "strategy_configuration",
+    Write
+);
+action!(
+    ORDER_PLAN_MANAGE,
+    "strategy.order_plan.manage",
+    "strategy_order_plan",
+    "order_planning",
+    Write
+);
+action!(
+    ORDER_PLAN_SUBMIT_REQUEST,
+    "strategy.order_plan.submit",
+    "strategy_order_plan",
+    "order_submission_request",
+    Write
+);
+action!(
+    DATA_PLAN_PREPARE,
+    "strategy.data_plan.prepare",
+    "strategy_data_plan",
+    "strategy_configuration",
+    Write
+);
+action!(
+    DATA_RUN_STEP,
+    "strategy.data_run.step",
+    "strategy_data_run",
+    "data_calculation",
     Write
 );
 action!(
@@ -567,6 +657,18 @@ pub const AUTHORITY_ACTIONS: &[AuthorityActionDefinition] = &[
     PLUGIN_OPERATION,
     STUDIO_SETUP_OBSERVE,
     CAPABILITY_BINDING_CONFIGURE,
+    OPTION_SELECTION_CREATE,
+    DATA_CAPTURE_CREATE,
+    DATA_COLLECTION_CREATE,
+    INSTRUMENT_SCREEN_CREATE,
+    SESSION_SCHEDULE_PREPARE,
+    SELECTION_PLAN_PREPARE,
+    ORDER_PLAN_MANAGE,
+    ORDER_PLAN_SUBMIT_REQUEST,
+    DATA_PLAN_PREPARE,
+    DATA_RECIPE_PREPARE,
+    DATA_RECIPE_STEP,
+    DATA_RUN_STEP,
     ENTITLEMENT_MANAGE,
     CREDENTIAL_CONFIGURE,
     CREDENTIAL_TEST,
@@ -580,6 +682,12 @@ pub const AUTHORITY_ACTIONS: &[AuthorityActionDefinition] = &[
     BACKTEST_RUN,
     BACKTEST_EXPORT,
     MONTE_CARLO_RUN,
+    ROBUSTNESS_RUN,
+    ROBUSTNESS_READ,
+    DERIVATIVES_RUN,
+    DERIVATIVES_READ,
+    COMPARISON_RUN,
+    COMPARISON_READ,
     SCENARIO_VALUATION_RUN,
     FILL_QUALITY_ANALYZE,
     LIFECYCLE_CALENDAR_BUILD,
@@ -654,6 +762,24 @@ pub fn authority_definition(
         "strategy.version.publish" => &STRATEGY_PUBLISH,
         "strategy.duplicate" | "strategy.archive" | "strategy.restore" => &STRATEGY_LIFECYCLE,
         "capability.binding.revision.save" => &CAPABILITY_BINDING_CONFIGURE,
+        "strategy.option_selection.create" => &OPTION_SELECTION_CREATE,
+        "strategy.instrument_screen.create" => &INSTRUMENT_SCREEN_CREATE,
+        "strategy.session_schedule.prepare" => &SESSION_SCHEDULE_PREPARE,
+        "strategy.data_collection.create" => &DATA_COLLECTION_CREATE,
+        "strategy.data_capture.create" => &DATA_CAPTURE_CREATE,
+        "strategy.selection_plan.prepare" => &SELECTION_PLAN_PREPARE,
+        "strategy.order_plan.submit" => &ORDER_PLAN_SUBMIT_REQUEST,
+        "strategy.position.register"
+        | "strategy.position.advance"
+        | "strategy.order_plan.prepare"
+        | "strategy.order_plan.reserve"
+        | "strategy.order_plan.release"
+        | "strategy.order_plan.reconcile"
+        | "strategy.order_plan.settle" => &ORDER_PLAN_MANAGE,
+        "strategy.data_plan.prepare" => &DATA_PLAN_PREPARE,
+        "strategy.data_recipe.prepare" => &DATA_RECIPE_PREPARE,
+        "strategy.data_recipe.step" => &DATA_RECIPE_STEP,
+        "strategy.data_run.step" => &DATA_RUN_STEP,
         "plugin.manifest.install"
         | "plugin.package.install"
         | "plugin.instance.create"
@@ -669,7 +795,9 @@ pub fn authority_definition(
         "credential.test" => &CREDENTIAL_TEST,
         "credential.revoke" => &CREDENTIAL_REVOKE,
         "research.run.create" | "research.sweep.create" | "research.promote.paper" => &RESEARCH_RUN,
-        "research.dataset.create" => &RESEARCH_DATASET,
+        "research.dataset.create"
+        | "research.dataset.project.create"
+        | "research.dataset.project.advance" => &RESEARCH_DATASET,
         "research.dataset.cancel" => &RESEARCH_DATASET_CANCEL,
         "research.universe.create" => &RESEARCH_UNIVERSE,
         "research.job.create" | "research.job.status" => &RESEARCH_JOB,
@@ -677,7 +805,9 @@ pub fn authority_definition(
         | "research_notebook.create"
         | "research_notebook.compose"
         | "research_notebook.attach" => &RESEARCH_NOTEBOOK,
-        "backtest.run.execute" => &BACKTEST_RUN,
+        "backtest.run.execute" | "backtest.batch.create" | "backtest.batch.process" => {
+            &BACKTEST_RUN
+        }
         "backtest.report.export" => &BACKTEST_EXPORT,
         "research.monte_carlo.run" | "monte_carlo.run" => &MONTE_CARLO_RUN,
         "research.robustness.run" => &ROBUSTNESS_RUN,
@@ -718,6 +848,7 @@ pub fn authority_definition(
         | "sightline.studio_surface.publish"
         | "sightline.selection.set"
         | "sightline.selection.share"
+        | "sightline.selection.revoke"
         | "sightline.agent.connect"
         | "sightline.presence.update"
         | "sightline.navigation.request"
@@ -846,11 +977,12 @@ impl WardenSidecarAuthority {
         response_json(response, "warden_request_failed")
     }
 
-    fn authorize(
+    fn authorize_with_attempt(
         &self,
+        storage: &dyn StoragePort,
         envelope: &ControlPlaneCommandEnvelope,
     ) -> Result<AuthorizationEvidence, String> {
-        self.authorize_at(envelope, EnforcementPoint::ControlPlane)
+        self.authorize_at_with_storage(envelope, EnforcementPoint::ControlPlane, Some(storage))
     }
 
     fn authorize_at(
@@ -858,9 +990,18 @@ impl WardenSidecarAuthority {
         envelope: &ControlPlaneCommandEnvelope,
         pep: EnforcementPoint,
     ) -> Result<AuthorizationEvidence, String> {
+        self.authorize_at_with_storage(envelope, pep, None)
+    }
+
+    fn authorize_at_with_storage(
+        &self,
+        envelope: &ControlPlaneCommandEnvelope,
+        pep: EnforcementPoint,
+        storage: Option<&dyn StoragePort>,
+    ) -> Result<AuthorizationEvidence, String> {
         std::thread::scope(|scope| {
             scope
-                .spawn(|| self.authorize_blocking(envelope, pep))
+                .spawn(|| self.authorize_blocking(envelope, pep, storage))
                 .join()
                 .map_err(|_| "warden_transport_worker_failed".to_string())?
         })
@@ -870,23 +1011,45 @@ impl WardenSidecarAuthority {
         &self,
         envelope: &ControlPlaneCommandEnvelope,
         pep: EnforcementPoint,
+        storage: Option<&dyn StoragePort>,
     ) -> Result<AuthorizationEvidence, String> {
         self.preflight()?;
+        let definition =
+            authority_definition(envelope).map_err(|error| format!("denied:{error}"))?;
         let installed = self.protected_post("/v1/policies", &self.policy_bundle)?;
         let policy_version = installed
             .get("policy_version")
             .cloned()
             .ok_or_else(|| "warden_policy_version_missing".to_string())?;
-        let definition =
-            authority_definition(envelope).map_err(|error| format!("denied:{error}"))?;
-        let request = authorization_request_at(envelope, definition, policy_version, pep);
+        let request = match storage {
+            Some(storage) => authorization_attempt_request(
+                storage,
+                envelope,
+                definition,
+                policy_version,
+                now_epoch_ms(),
+            )?,
+            None => authorization_request_at(envelope, definition, policy_version, pep),
+        };
+        let attempt_key = request["idempotency_key"]
+            .as_str()
+            .ok_or("warden_idempotency_key_missing")?;
         let decision = self.protected_post("/v1/actions/authorize", &request)?;
-        validate_decision(envelope, definition, &decision, pep)?;
+        validate_decision_with_key(
+            definition,
+            &decision,
+            pep,
+            attempt_key,
+            &request["request_id"],
+        )?;
         let receipt_id = decision["receipt"]["receipt_id"]
             .as_str()
             .ok_or_else(|| "warden_receipt_id_missing".to_string())?;
         let signed_receipt = self.protected_get(&format!("/v1/receipts/{receipt_id}"))?;
         validate_signed_receipt(&decision, &signed_receipt)?;
+        if storage.is_some() && !request_is_current(&request, now_epoch_ms())? {
+            return Err("warden_authorization_expired".into());
+        }
         Ok(AuthorizationEvidence {
             definition: *definition,
             request,
@@ -897,6 +1060,10 @@ impl WardenSidecarAuthority {
 }
 
 impl FinanceAuthorityPort for WardenSidecarAuthority {
+    fn command_policy_sha256(&self) -> Result<String, String> {
+        crate::data_pipeline::canonical_sha256(&self.policy_bundle)
+            .map_err(|_| "command_policy_identity_invalid".into())
+    }
     fn verify_broker_boundary(&self) -> Result<(), String> {
         self.preflight()
     }
@@ -933,7 +1100,48 @@ impl FinanceAuthorityPort for WardenSidecarAuthority {
         if envelope.side_effect_class == "read" {
             return Ok(());
         }
-        let evidence = self.authorize(envelope)?;
+        // A retry after the downstream response was lost must not rebuild the
+        // time-sensitive authorization request. Warden binds an idempotency
+        // key to that request; rebuilding it changes the request digest and
+        // can turn a previously allowed command into a spurious denial. The
+        // durable decision/receipt is the authority evidence for this command,
+        // provided it is still inside its original validity window.
+        match stored_control_plane_decision(storage, envelope) {
+            Ok(Some(decision)) => {
+                if decision["decision"] != "allow" {
+                    let reasons = decision["reasons"]
+                        .as_array()
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .unwrap_or_else(|| "unspecified".to_string());
+                    return Err(format!(
+                        "denied:{}:{}",
+                        decision["decision"].as_str().unwrap_or("invalid_decision"),
+                        reasons
+                    ));
+                }
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err(error) if error == "warden_authorization_expired" => {
+                // Renewal is admissible only while the original command has
+                // no durable downstream outcome. A completed/unknown effect
+                // must go through normal reconciliation, never reauthorize.
+                if storage
+                    .get_json(OUTCOME_NS, &envelope.command_id)?
+                    .is_some()
+                {
+                    return Err("warden_downstream_outcome_exists".into());
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        let evidence = self.authorize_with_attempt(storage, envelope)?;
         persist_authorization(storage, envelope, &evidence)?;
         if evidence.decision["decision"] != "allow" {
             let reasons = evidence.decision["reasons"]
@@ -977,6 +1185,215 @@ impl FinanceAuthorityPort for WardenSidecarAuthority {
     fn audit(&self, storage: &dyn StoragePort) -> Value {
         authority_audit(storage)
     }
+}
+
+// Persist the entire request atomically before sending it. The Warden key is
+// attempt-scoped; the downstream effect key in the envelope never changes.
+fn authorization_attempt_request(
+    storage: &dyn StoragePort,
+    envelope: &ControlPlaneCommandEnvelope,
+    definition: &AuthorityActionDefinition,
+    policy_version: Value,
+    now: u64,
+) -> Result<Value, String> {
+    let current = storage.get_json(AUTHORIZATION_ATTEMPT_NS, &envelope.command_id)?;
+    if let Some(current) = &current {
+        validate_attempt_record(current, envelope, definition)?;
+        if request_is_current(&current["request"], now)? {
+            return Ok(current["request"].clone());
+        }
+        if storage
+            .get_json(OUTCOME_NS, &envelope.command_id)?
+            .is_some()
+        {
+            return Err("warden_downstream_outcome_exists".into());
+        }
+    }
+    let next = current.as_ref().map_or(Ok(1), |value| {
+        value["attempt"]
+            .as_u64()
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| "authorization_attempt_invalid".to_string())
+    })?;
+    let attempt_key = format!(
+        "{}:authorization-attempt:{}",
+        envelope.idempotency_key.as_str(),
+        next
+    );
+    let request = authorization_request_at_time(
+        envelope,
+        definition,
+        policy_version,
+        EnforcementPoint::ControlPlane,
+        &attempt_key,
+        now,
+    );
+    let replacement = json!({
+        "schema_version": "tradeassembly.warden_authorization_attempt.v1",
+        "command_id": envelope.command_id,
+        "effect_idempotency_key": envelope.idempotency_key.as_str(),
+        "attempt": next,
+        "attempt_key": attempt_key,
+        "request": request,
+    });
+    let context =
+        SideEffectContext::new(envelope.authority.clone(), envelope.idempotency_key.clone());
+    let won = match current {
+        Some(expected) => {
+            storage.compare_and_put_json(
+                AUTHORIZATION_ATTEMPT_NS,
+                &envelope.command_id,
+                expected,
+                replacement,
+                &context,
+            )? == crate::ports::ComparePutOutcome::Updated
+        }
+        None => {
+            storage.put_json_if_absent(
+                AUTHORIZATION_ATTEMPT_NS,
+                &envelope.command_id,
+                replacement,
+                &context,
+            )? == crate::ports::ImmutablePutOutcome::Created
+        }
+    };
+    if won {
+        return Ok(request);
+    }
+    // A loser uses the winner's exact bytes, never its own timestamped request.
+    let winner = storage
+        .get_json(AUTHORIZATION_ATTEMPT_NS, &envelope.command_id)?
+        .ok_or("authorization_attempt_claim_conflict")?;
+    validate_attempt_record(&winner, envelope, definition)?;
+    if !request_is_current(&winner["request"], now)? {
+        return Err("authorization_attempt_claim_conflict".into());
+    }
+    Ok(winner["request"].clone())
+}
+
+fn validate_attempt_record(
+    record: &Value,
+    envelope: &ControlPlaneCommandEnvelope,
+    definition: &AuthorityActionDefinition,
+) -> Result<(), String> {
+    let attempt = record["attempt"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or("authorization_attempt_invalid")?;
+    let expected_key = format!(
+        "{}:authorization-attempt:{}",
+        envelope.idempotency_key.as_str(),
+        attempt
+    );
+    if record["command_id"] != envelope.command_id
+        || record["effect_idempotency_key"] != envelope.idempotency_key.as_str()
+        || record["attempt_key"] != expected_key
+        || record["request"]["idempotency_key"] != expected_key
+    {
+        return Err("authorization_attempt_invalid".into());
+    }
+    validate_request_binding(&record["request"], envelope, definition)
+}
+
+fn validate_request_binding(
+    request: &Value,
+    envelope: &ControlPlaneCommandEnvelope,
+    definition: &AuthorityActionDefinition,
+) -> Result<(), String> {
+    let key = request["idempotency_key"]
+        .as_str()
+        .ok_or("warden_idempotency_key_missing")?;
+    let mut expected = authorization_request_at_with_key(
+        envelope,
+        definition,
+        request["policy_version"].clone(),
+        EnforcementPoint::ControlPlane,
+        key,
+    );
+    for field in [
+        "requested_at_epoch_ms",
+        "time_window",
+        "session_expires_at_epoch_ms",
+    ] {
+        expected[field] = request[field].clone();
+    }
+    // Attempt 1 was emitted by the installed Core before receipt identity was
+    // renewed separately. Preserve that exact request_id only for the
+    // envelope-bound attempt-1 key; transplanted IDs still fail all bindings.
+    if key
+        == format!(
+            "{}:authorization-attempt:1",
+            envelope.idempotency_key.as_str()
+        )
+        && request["request_id"] == envelope.command_id
+    {
+        expected["request_id"] = Value::String(envelope.command_id.clone());
+    }
+    // Legacy receipts predate the explicit effect digest extension and used the
+    // effect key itself. No other missing/changed binding is accepted.
+    let extension = "tradeassembly.control_plane.effect_idempotency.v1:effect_idempotency_key";
+    if key == envelope.idempotency_key.as_str()
+        && request["context"]["extensions"].get(extension).is_none()
+    {
+        expected["context"]["extensions"]
+            .as_object_mut()
+            .unwrap()
+            .remove(extension);
+    }
+    if expected != *request {
+        return Err("warden_decision_mismatch".into());
+    }
+    Ok(())
+}
+
+fn request_is_current(request: &Value, now: u64) -> Result<bool, String> {
+    let from = request["time_window"]["valid_from_epoch_ms"]
+        .as_u64()
+        .ok_or("warden_time_window_missing")?;
+    let until = request["time_window"]["valid_until_epoch_ms"]
+        .as_u64()
+        .ok_or("warden_time_window_missing")?;
+    let session_until = request["session_expires_at_epoch_ms"]
+        .as_u64()
+        .ok_or("warden_time_window_missing")?;
+    if now < from {
+        return Err("warden_authorization_not_yet_valid".into());
+    }
+    Ok(now <= until && now <= session_until)
+}
+
+/// Reuse only a complete, envelope-bound control-plane authorization. This is
+/// deliberately stricter than a generic idempotency lookup: the signed receipt
+/// and the request's original time window must still be valid.
+fn stored_control_plane_decision(
+    storage: &dyn StoragePort,
+    envelope: &ControlPlaneCommandEnvelope,
+) -> Result<Option<Value>, String> {
+    let Some(stored) = storage.get_json(DECISION_NS, &envelope.command_id)? else {
+        return Ok(None);
+    };
+    let definition = authority_definition(envelope).map_err(|error| format!("denied:{error}"))?;
+    let request = &stored["request"];
+    let attempt_key = request["idempotency_key"]
+        .as_str()
+        .ok_or("warden_idempotency_key_missing")?;
+    validate_request_binding(request, envelope, definition)?;
+    let decision = &stored["decision"];
+    validate_decision_with_key(
+        definition,
+        decision,
+        EnforcementPoint::ControlPlane,
+        attempt_key,
+        &request["request_id"],
+    )?;
+    let receipt = storage
+        .get_json(RECEIPT_NS, &envelope.command_id)?
+        .ok_or("warden_signed_receipt_missing")?;
+    validate_signed_receipt(decision, &receipt)?;
+    if !request_is_current(request, now_epoch_ms())? {
+        return Err("warden_authorization_expired".into());
+    }
+    Ok(Some(decision.clone()))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1269,7 +1686,40 @@ fn authorization_request_at(
     policy_version: Value,
     pep: EnforcementPoint,
 ) -> Value {
-    let now = now_epoch_ms();
+    authorization_request_at_with_key(
+        envelope,
+        definition,
+        policy_version,
+        pep,
+        envelope.idempotency_key.as_str(),
+    )
+}
+
+fn authorization_request_at_with_key(
+    envelope: &ControlPlaneCommandEnvelope,
+    definition: &AuthorityActionDefinition,
+    policy_version: Value,
+    pep: EnforcementPoint,
+    attempt_key: &str,
+) -> Value {
+    authorization_request_at_time(
+        envelope,
+        definition,
+        policy_version,
+        pep,
+        attempt_key,
+        now_epoch_ms(),
+    )
+}
+
+fn authorization_request_at_time(
+    envelope: &ControlPlaneCommandEnvelope,
+    definition: &AuthorityActionDefinition,
+    policy_version: Value,
+    pep: EnforcementPoint,
+    attempt_key: &str,
+    now: u64,
+) -> Value {
     let expires = now.saturating_add(300_000);
     let actor = sanitize_id(&envelope.authority.actor);
     let principal_kind = if envelope.source_interface == "local_setup"
@@ -1290,8 +1740,8 @@ fn authorization_request_at(
     let evidence = authority_evidence(envelope);
     json!({
         "schema_version": "apf.action_authorization_request.v1",
-        "request_id": envelope.command_id,
-        "idempotency_key": envelope.idempotency_key.as_str(),
+        "request_id": authorization_request_id(envelope, attempt_key),
+        "idempotency_key": attempt_key,
         "session_id": string_field(&envelope.payload_preview, &["sessionId", "session_id"])
             .unwrap_or_else(|| format!("tradeassembly-session:{}", envelope.source_interface)),
         "session_expires_at_epoch_ms": expires,
@@ -1314,6 +1764,12 @@ fn authorization_request_at(
                     "field": "correlation_id",
                     "decision_critical": false,
                     "value_digest": hash_text(envelope.effective_correlation_id())
+                },
+                "tradeassembly.control_plane.effect_idempotency.v1:effect_idempotency_key": {
+                    "schema_id": "tradeassembly.control_plane.effect_idempotency.v1",
+                    "field": "effect_idempotency_key",
+                    "decision_critical": false,
+                    "value_digest": hash_text(envelope.idempotency_key.as_str())
                 }
             }
         },
@@ -1338,15 +1794,42 @@ fn authorization_request_at(
     })
 }
 
+/// Warden derives receipt identity from request_id. Keep the original command
+/// id only for the legacy effect-key request. Every newly generated attempt
+/// gets its own identity; persisted old-format attempt 1 is validated separately.
+fn authorization_request_id(envelope: &ControlPlaneCommandEnvelope, attempt_key: &str) -> String {
+    if attempt_key == envelope.idempotency_key.as_str() {
+        envelope.command_id.clone()
+    } else {
+        format!("{}:{}", envelope.command_id, hash_text(attempt_key))
+    }
+}
+
 fn validate_decision(
     envelope: &ControlPlaneCommandEnvelope,
     definition: &AuthorityActionDefinition,
     decision: &Value,
     pep: EnforcementPoint,
 ) -> Result<(), String> {
+    validate_decision_with_key(
+        definition,
+        decision,
+        pep,
+        envelope.idempotency_key.as_str(),
+        &Value::String(envelope.command_id.clone()),
+    )
+}
+
+fn validate_decision_with_key(
+    definition: &AuthorityActionDefinition,
+    decision: &Value,
+    pep: EnforcementPoint,
+    attempt_key: &str,
+    request_id: &Value,
+) -> Result<(), String> {
     if decision["schema_version"] != "apf.action_authorization_decision.v1"
-        || decision["request_id"] != envelope.command_id
-        || decision["idempotency_key"] != envelope.idempotency_key.as_str()
+        || decision["request_id"] != *request_id
+        || decision["idempotency_key"] != attempt_key
         || decision["pep_id"] != pep.id()
         || decision["receipt"]["action"] != definition.action
         || decision["receipt"]["resource"]["kind"] != definition.resource_kind
@@ -1545,7 +2028,7 @@ struct PepPackEntry {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::adapters::local::sqlite::LocalSqliteStorage;
     use crate::control_plane::{graphql_envelope, http_envelope, mcp_envelope};
@@ -1555,14 +2038,14 @@ mod tests {
         routing::{get, post},
         Json, Router,
     };
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, Mutex};
     use tokio::sync::oneshot;
 
     const TEST_TOKEN: &str = "test-warden-token-with-at-least-32-bytes";
 
     #[derive(Clone, Copy, Debug)]
-    enum MockBehavior {
+    pub(crate) enum MockBehavior {
         Allow,
         Deny,
         VersionMismatch,
@@ -1575,11 +2058,11 @@ mod tests {
     struct MockState {
         behavior: MockBehavior,
         request: Mutex<Option<Value>>,
-        receipt: Mutex<Option<Value>>,
+        receipts: Mutex<BTreeMap<String, Value>>,
     }
 
-    struct MockServer {
-        base_url: String,
+    pub(crate) struct MockServer {
+        pub(crate) base_url: String,
         state: Arc<MockState>,
         shutdown: Option<oneshot::Sender<()>>,
         thread: Option<std::thread::JoinHandle<()>>,
@@ -1596,7 +2079,7 @@ mod tests {
         }
     }
 
-    fn spawn_mock_warden(behavior: MockBehavior) -> MockServer {
+    pub(crate) fn spawn_mock_warden(behavior: MockBehavior) -> MockServer {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("mock listener");
         listener
             .set_nonblocking(true)
@@ -1605,7 +2088,7 @@ mod tests {
         let state = Arc::new(MockState {
             behavior,
             request: Mutex::new(None),
-            receipt: Mutex::new(None),
+            receipts: Mutex::new(BTreeMap::new()),
         });
         let server_state = Arc::clone(&state);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -1707,7 +2190,13 @@ mod tests {
                 "signature": "mock-signature"
             }
         });
-        *state.receipt.lock().expect("receipt lock") = Some(signed.clone());
+        state.receipts.lock().expect("receipt lock").insert(
+            signed["receipt"]["receipt_id"]
+                .as_str()
+                .expect("receipt id")
+                .into(),
+            signed.clone(),
+        );
         Json(json!({
             "schema_version": "apf.action_authorization_decision.v1",
             "decision_id": format!("decision:{}", request["request_id"].as_str().unwrap_or("missing")),
@@ -1722,18 +2211,83 @@ mod tests {
 
     async fn mock_receipt(
         State(state): State<Arc<MockState>>,
-        AxumPath(_receipt_id): AxumPath<String>,
-    ) -> Json<Value> {
+        AxumPath(receipt_id): AxumPath<String>,
+    ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
         let mut receipt = state
-            .receipt
+            .receipts
             .lock()
             .expect("receipt lock")
-            .clone()
-            .expect("authorization receipt");
+            .get(&receipt_id)
+            .cloned()
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"code":"receipt_not_found"})),
+                )
+            })?;
         if matches!(state.behavior, MockBehavior::ReceiptMismatch) {
             receipt["receipt"]["action"] = json!("forged.action");
         }
-        Json(receipt)
+        Ok(Json(receipt))
+    }
+
+    #[test]
+    fn mock_warden_concurrent_authorizations_retrieve_their_own_signed_receipt() {
+        let server = spawn_mock_warden(MockBehavior::Allow);
+        let authority = WardenSidecarAuthority::new(
+            &server.base_url,
+            TEST_TOKEN,
+            REQUIRED_WARDEN_SERVICE_VERSION,
+        )
+        .unwrap();
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let handles = (0..4)
+                .map(|index| {
+                    let authority = &authority;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        let envelope = strategy_envelope(&format!("concurrent-read-{index}"));
+                        let definition = authority_definition(&envelope).unwrap();
+                        let request = authorization_request_at(
+                            &envelope,
+                            definition,
+                            json!({}),
+                            EnforcementPoint::ControlPlane,
+                        );
+                        let decision = authority
+                            .protected_post("/v1/actions/authorize", &request)
+                            .unwrap();
+                        validate_decision(
+                            &envelope,
+                            definition,
+                            &decision,
+                            EnforcementPoint::ControlPlane,
+                        )
+                        .unwrap();
+                        // Force all four decisions to exist before any receipt lookup.
+                        // A singleton last-receipt fixture deterministically fails here.
+                        barrier.wait();
+                        let id = decision["receipt"]["receipt_id"].as_str().unwrap();
+                        let signed = authority
+                            .protected_get(&format!("/v1/receipts/{id}"))
+                            .unwrap();
+                        validate_signed_receipt(&decision, &signed).unwrap();
+                        assert_eq!(signed["receipt"]["receipt_id"], id);
+                        id.to_string()
+                    })
+                })
+                .collect::<Vec<_>>();
+            let ids = handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<BTreeSet<_>>();
+            assert_eq!(ids.len(), 4);
+        });
+        assert!(authority
+            .protected_get("/v1/receipts/not-created")
+            .unwrap_err()
+            .contains("404:receipt_not_found"));
     }
 
     fn strategy_envelope(idempotency_key: &str) -> ControlPlaneCommandEnvelope {
@@ -1800,6 +2354,32 @@ mod tests {
         .unwrap();
         let original: Value = serde_json::from_str(TRADEASSEMBLY_POLICY_BUNDLE).unwrap();
         assert_eq!(authority.policy_bundle, original);
+        let original_digest = authority.command_policy_sha256().unwrap();
+        assert_eq!(
+            original_digest,
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json_canonicalizer::to_vec(&original).unwrap())
+            ),
+            "normal shipping policy identity remains unchanged"
+        );
+        for unsafe_integer in [9_007_199_254_740_992u64, 9_007_199_254_740_993] {
+            let mut bundle = original.clone();
+            bundle["identity_test_limit"] = json!(unsafe_integer);
+            assert_eq!(
+                authority
+                    .clone()
+                    .with_policy_bundle(bundle)
+                    .unwrap()
+                    .command_policy_sha256()
+                    .unwrap_err(),
+                "command_policy_identity_invalid"
+            );
+        }
+        assert_eq!(
+            original_digest,
+            authority.clone().command_policy_sha256().unwrap()
+        );
         for invalid in [
             Value::Null,
             json!({"schema_version":"other","rules":[]}),
@@ -1810,6 +2390,15 @@ mod tests {
         }
         let mut changed = original.clone();
         changed["version"] = json!("isolated-version");
+        assert_ne!(
+            original_digest,
+            authority
+                .clone()
+                .with_policy_bundle(changed.clone())
+                .unwrap()
+                .command_policy_sha256()
+                .unwrap()
+        );
         assert_eq!(
             authority
                 .clone()
@@ -2090,11 +2679,22 @@ mod tests {
             "broker_authorization_evidence_mismatch"
         );
 
+        // A retry cannot overwrite a receipt from another enforcement point.
+        assert_eq!(
+            authority.prepare_command(&storage, &envelope).unwrap_err(),
+            "warden_decision_mismatch"
+        );
+        assert_eq!(storage.list_json(DECISION_NS).unwrap(), original_decisions);
+        assert_eq!(storage.list_json(RECEIPT_NS).unwrap(), original_receipts);
+
         // A normal control-plane receipt must not be presented as C5 evidence.
-        authority.prepare_command(&storage, &envelope).unwrap();
+        let (_control_directory, control_storage) = test_storage("control-plane-only");
+        authority
+            .prepare_command(&control_storage, &envelope)
+            .unwrap();
         assert_eq!(
             authority
-                .complete_broker_submission(&storage, &envelope, 202)
+                .complete_broker_submission(&control_storage, &envelope, 202)
                 .unwrap_err(),
             "broker_authorization_evidence_mismatch"
         );
@@ -2222,7 +2822,17 @@ mod tests {
         assert_eq!(request["action"], "strategy.create");
         assert_eq!(request["resource"]["kind"], "strategy");
         assert_eq!(request["purpose"]["purpose_id"], "client_request");
-        assert_eq!(request["idempotency_key"], "warden-allow");
+        assert_eq!(
+            request["idempotency_key"],
+            "warden-allow:authorization-attempt:1"
+        );
+        assert_eq!(
+            storage
+                .get_json(OUTCOME_NS, &envelope.command_id)
+                .unwrap()
+                .unwrap()["idempotency_key"],
+            "warden-allow"
+        );
         assert_eq!(
             request["context"]["extensions"]
                 ["tradeassembly.control_plane.context.v1:correlation_id"]["schema_id"],
@@ -2259,6 +2869,144 @@ mod tests {
         assert!(!serialized.contains("sightline://private/context"));
         assert_eq!(audit["receipts"][0]["signature"]["algorithm"], "ed25519");
         assert_eq!(audit["outcomes"][0]["status"], 201);
+    }
+
+    #[test]
+    fn retry_reuses_unexpired_authorization_without_rebuilding_request() {
+        let server = spawn_mock_warden(MockBehavior::Allow);
+        let authority = WardenSidecarAuthority::new(
+            &server.base_url,
+            TEST_TOKEN,
+            REQUIRED_WARDEN_SERVICE_VERSION,
+        )
+        .expect("authority");
+        let (_directory, storage) = test_storage("retry-reuse");
+        let envelope = strategy_envelope("retry-reuse");
+        authority.prepare_command(&storage, &envelope).unwrap();
+
+        // A lost response can leave Warden unavailable on the next attempt;
+        // durable, still-valid evidence must be sufficient to continue.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let unavailable_url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let unavailable = WardenSidecarAuthority::new(
+            unavailable_url,
+            TEST_TOKEN,
+            REQUIRED_WARDEN_SERVICE_VERSION,
+        )
+        .unwrap();
+        unavailable
+            .prepare_command(&storage, &envelope)
+            .expect("retry should reuse durable authorization");
+    }
+
+    #[test]
+    fn lost_response_and_expiry_keep_one_durable_attempt_request() {
+        let (_directory, storage) = test_storage("retry-attempt");
+        let envelope = strategy_envelope("retry-attempt");
+        let definition = authority_definition(&envelope).unwrap();
+        let now = now_epoch_ms();
+        let mut first =
+            authorization_attempt_request(&storage, &envelope, definition, json!(1), now).unwrap();
+        // Installed Core emitted attempt 1 with the command id as request_id.
+        // Preserve that exact legacy shape through expiry and renewal.
+        let mut legacy = storage
+            .get_json(AUTHORIZATION_ATTEMPT_NS, &envelope.command_id)
+            .unwrap()
+            .unwrap();
+        legacy["request"]["request_id"] = json!(envelope.command_id);
+        first["request_id"] = json!(envelope.command_id);
+        let mut transplanted = legacy.clone();
+        transplanted["request"]["request_id"] = json!("foreign-command");
+        assert!(validate_attempt_record(&transplanted, &envelope, definition).is_err());
+        storage
+            .put_json(
+                AUTHORIZATION_ATTEMPT_NS,
+                &envelope.command_id,
+                legacy,
+                &SideEffectContext::new(
+                    envelope.authority.clone(),
+                    envelope.idempotency_key.clone(),
+                ),
+            )
+            .unwrap();
+        // No decision/receipt was persisted: simulate losing the authorize response.
+        let replay =
+            authorization_attempt_request(&storage, &envelope, definition, json!(1), now + 10)
+                .unwrap();
+        assert_eq!(first, replay);
+        let renewed =
+            authorization_attempt_request(&storage, &envelope, definition, json!(1), now + 300_001)
+                .unwrap();
+        assert_ne!(first["idempotency_key"], renewed["idempotency_key"]);
+        assert_ne!(first["request_id"], renewed["request_id"]);
+        assert_eq!(
+            renewed,
+            authorization_attempt_request(&storage, &envelope, definition, json!(1), now + 300_002)
+                .unwrap()
+        );
+        assert_eq!(
+            renewed["context"]["extensions"]
+                ["tradeassembly.control_plane.effect_idempotency.v1:effect_idempotency_key"]
+                ["value_digest"],
+            hash_text(envelope.idempotency_key.as_str())
+        );
+        let mut other = envelope.clone();
+        other.authority.actor = "different-actor".into();
+        assert!(authorization_attempt_request(
+            &storage,
+            &other,
+            definition,
+            json!(1),
+            now + 300_003
+        )
+        .is_err());
+        persist_outcome(&storage, &envelope, 201).unwrap();
+        assert_eq!(
+            authorization_attempt_request(&storage, &envelope, definition, json!(1), now + 600_002)
+                .unwrap_err(),
+            "warden_downstream_outcome_exists"
+        );
+    }
+
+    #[test]
+    fn concurrent_attempt_claims_replay_identical_requests() {
+        let (_directory, storage) = test_storage("retry-concurrent");
+        let envelope = strategy_envelope("retry-concurrent");
+        let definition = authority_definition(&envelope).unwrap();
+        let now = now_epoch_ms();
+        authorization_attempt_request(&storage, &envelope, definition, json!(1), now).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let (first, second) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                barrier.wait();
+                authorization_attempt_request(
+                    &storage,
+                    &envelope,
+                    definition,
+                    json!(1),
+                    now + 300_001,
+                )
+                .unwrap()
+            });
+            let b = scope.spawn(|| {
+                barrier.wait();
+                authorization_attempt_request(
+                    &storage,
+                    &envelope,
+                    definition,
+                    json!(1),
+                    now + 300_002,
+                )
+                .unwrap()
+            });
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_eq!(first, second);
+        assert!(first["idempotency_key"]
+            .as_str()
+            .unwrap()
+            .ends_with(":authorization-attempt:2"));
     }
 
     #[test]

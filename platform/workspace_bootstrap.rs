@@ -12,6 +12,7 @@ use std::{
 
 const ERROR: &str = "workspace_bootstrap_invalid";
 const LIMIT: u64 = 1024 * 1024;
+const AUTHORIZATION_ATTEMPT: &str = "warden_authorization_attempts";
 const NAMESPACES: [&str; 7] = [
     "control_plane_commands",
     "finance_action_descriptors",
@@ -339,7 +340,7 @@ fn validate(material: &Material) -> Result<(), String> {
     check(material.owner["version"] == 1)?;
     let owner = format!("local:{}", material.owner["ownerId"].as_str().ok_or(ERROR)?);
     check(verify_payload(&material.payload, &material.release)? == material.pin)?;
-    check(material.rows.len() == 15)?;
+    check(matches!(material.rows.len(), 15 | 16))?;
     let mut rows = std::collections::BTreeMap::new();
     for row in &material.rows {
         check(
@@ -357,14 +358,19 @@ fn validate(material: &Material) -> Result<(), String> {
                 == json!({"objectType":kind,"objectId":id,"owner":{"issuer":"local-owner","subject":owner,"tenantRef":format!("personal:local-owner:{owner}")},"parentType":if kind=="credential_reference" {json!("plugin_instance")} else {Value::Null},"parentId":if kind=="credential_reference" {json!(id)} else {Value::Null}}),
         )?;
     }
-    check(rows.len() == 7)?;
+    let mut attempt = None;
     let mut by_namespace = std::collections::BTreeMap::new();
     for ((namespace, key), value) in rows {
+        if namespace == AUTHORIZATION_ATTEMPT {
+            check(attempt.replace((key, value)).is_none())?;
+            continue;
+        }
         check(
             NAMESPACES.contains(&namespace.as_str())
                 && by_namespace.insert(namespace, (key, value)).is_none(),
         )?;
     }
+    check(by_namespace.len() == NAMESPACES.len())?;
     let (command_id, command) = &by_namespace["control_plane_commands"];
     let command_id = command_id.as_str();
     let envelope = &command["envelope"];
@@ -433,14 +439,47 @@ fn validate(material: &Material) -> Result<(), String> {
     let decision = by_namespace["warden_decisions"].1;
     let receipt = by_namespace["finance_receipts"].1;
     let outcome = by_namespace["warden_downstream_outcomes"].1;
+    let (request_id, authorization_key) = if let Some((key, attempt)) = attempt {
+        let sequence = attempt["attempt"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or(ERROR)?;
+        let attempt_key = format!("{idempotency}:authorization-attempt:{sequence}");
+        let request_id = format!(
+            "{command_id}:sha256:{:x}",
+            Sha256::digest(attempt_key.as_bytes())
+        );
+        let row = material
+            .rows
+            .iter()
+            .find(|r| r.namespace == AUTHORIZATION_ATTEMPT)
+            .ok_or(ERROR)?;
+        check(
+            key == command_id
+                && row.idempotency_key == idempotency
+                && row.authority_actor == owner
+                && *attempt
+                    == json!({
+                        "schema_version":"tradeassembly.warden_authorization_attempt.v1",
+                        "command_id":command_id,
+                        "effect_idempotency_key":idempotency,
+                        "attempt":sequence,
+                        "attempt_key":attempt_key,
+                        "request":decision["request"],
+                    }),
+        )?;
+        (request_id, attempt_key)
+    } else {
+        (command_id.to_owned(), idempotency.to_owned())
+    };
     check(
         descriptor["command_id"] == command_id
             && descriptor["command_name"] == "plugin.package.install"
             && descriptor["action_id"] == "plugin.configure"
             && descriptor["request_digest"] == envelope["payload_hash"]
             && decision["correlation_id"] == command_id
-            && decision["request"]["request_id"] == command_id
-            && decision["request"]["idempotency_key"] == idempotency
+            && decision["request"]["request_id"] == request_id
+            && decision["request"]["idempotency_key"] == authorization_key
             && decision["request"]["principal_user"]["id"] == owner
             && decision["decision"]["decision"] == "allow"
             && decision["decision"]["receipt"] == receipt["receipt"]
@@ -463,7 +502,7 @@ pub fn seal_fresh_install(root: &Path, release: Value, response: &Value) -> Resu
     connection
         .execute_batch("BEGIN DEFERRED")
         .map_err(|_| ERROR)?;
-    let mut statement = connection.prepare("SELECT namespace,item_key,value_json,idempotency_key,authority_actor,updated_at_ms FROM tradeassembly_kv ORDER BY namespace,item_key LIMIT 16").map_err(|_| ERROR)?;
+    let mut statement = connection.prepare("SELECT namespace,item_key,value_json,idempotency_key,authority_actor,updated_at_ms FROM tradeassembly_kv ORDER BY namespace,item_key LIMIT 17").map_err(|_| ERROR)?;
     let mut result = statement.query([]).map_err(|_| ERROR)?;
     let mut rows = Vec::new();
     let mut total = 0usize;
@@ -817,6 +856,77 @@ mod tests {
     use super::{test_fixture::Fixture, *};
 
     #[test]
+    fn workspace_bootstrap_binds_the_durable_warden_attempt() {
+        for tamper in [
+            None,
+            Some("effect_idempotency_key"),
+            Some("attempt_key"),
+            Some("actor"),
+            Some("request"),
+        ] {
+            let fixture = Fixture::new();
+            let conn = Connection::open(&fixture.database).unwrap();
+            let command: Value = serde_json::from_str(&conn.query_row::<String, _, _>(
+                "SELECT value_json FROM tradeassembly_kv WHERE namespace='control_plane_commands'",
+                [], |row| row.get(0),
+            ).unwrap()).unwrap();
+            let mut decision: Value = serde_json::from_str(&conn.query_row::<String, _, _>(
+                "SELECT value_json FROM tradeassembly_kv WHERE namespace='warden_decisions'",
+                [], |row| row.get(0),
+            ).unwrap()).unwrap();
+            let command_id = command["envelope"]["command_id"].as_str().unwrap();
+            let effect_key = command["envelope"]["idempotency_key"].as_str().unwrap();
+            let attempt_key = format!("{effect_key}:authorization-attempt:1");
+            decision["request"]["idempotency_key"] = json!(attempt_key);
+            decision["request"]["request_id"] = json!(format!(
+                "{command_id}:sha256:{:x}",
+                Sha256::digest(attempt_key.as_bytes())
+            ));
+            conn.execute(
+                "UPDATE tradeassembly_kv SET value_json=?1 WHERE namespace='warden_decisions'",
+                [decision.to_string()],
+            )
+            .unwrap();
+            let mut attempt = json!({"schema_version":"tradeassembly.warden_authorization_attempt.v1", "command_id":command_id, "effect_idempotency_key":effect_key, "attempt":1, "attempt_key":attempt_key, "request":decision["request"]});
+            let mut actor = command["envelope"]["authority"]["actor"].as_str().unwrap();
+            match tamper {
+                Some("actor") => actor = "local:wrong-owner",
+                Some(field) => attempt[field] = json!("substituted"),
+                None => {}
+            }
+            conn.execute(
+                "INSERT INTO tradeassembly_kv VALUES(?1,?2,?3,?4,?5,1)",
+                rusqlite::params![
+                    AUTHORIZATION_ATTEMPT,
+                    command_id,
+                    attempt.to_string(),
+                    effect_key,
+                    actor
+                ],
+            )
+            .unwrap();
+            drop(conn);
+            let result =
+                seal_fresh_install(&fixture.root, fixture.release.clone(), &fixture.response);
+            if tamper.is_none() {
+                result.unwrap();
+                let rows = load(&fixture.database, &fixture.binary).unwrap();
+                assert_eq!(rows.len(), 16);
+                assert_eq!(
+                    rows.iter()
+                        .find(|r| r.namespace == AUTHORIZATION_ATTEMPT)
+                        .unwrap()
+                        .value,
+                    attempt
+                );
+            } else {
+                assert_eq!(result, Err(ERROR.into()));
+                assert!(!seal_path(&fixture.database).exists());
+            }
+        }
+    }
+
+    #[test]
     fn workspace_bootstrap_owning_serializer_is_private_create_only_and_bound() {
         let fixture = Fixture::new();
         fixture.seal();
@@ -895,16 +1005,16 @@ pub(crate) mod installed_pin_tests {
             fs::create_dir(payload.join("plugins")).unwrap();
             let executable = payload.join(binary_name());
             fs::write(&executable, b"new runtime fixture; never executed").unwrap();
-            let filename = "tradeassembly-plugin-alpaca-0.1.19.tar.gz";
+            let compiled: Value =
+                serde_json::from_str(include_str!("../packaging/alpaca.json")).unwrap();
+            let filename = compiled["packageFile"].as_str().unwrap();
             fs::write(
                 payload.join("plugins").join(filename),
                 b"derived signed-package fixture",
             )
             .unwrap();
             let package_hash = hash(&payload.join("plugins").join(filename)).unwrap();
-            let compiled: Value =
-                serde_json::from_str(include_str!("../packaging/alpaca.json")).unwrap();
-            let pin = json!({"version":"0.1.19","target":target,"packageFile":filename,"sourceRevision":compiled["sourceRevision"],"packageSha256":package_hash,"manifestSha256":"b".repeat(64)});
+            let pin = json!({"version":compiled["version"],"target":target,"packageFile":filename,"sourceRevision":compiled["sourceRevision"],"packageSha256":package_hash,"manifestSha256":"b".repeat(64)});
             fs::write(
                 payload.join("plugins/alpaca.json"),
                 serde_json::to_vec(&pin).unwrap(),
@@ -956,14 +1066,15 @@ pub(crate) mod installed_pin_tests {
     }
     #[test]
     fn installed_pin_substitution_of_package_lock_bundle_or_executing_binary_fails_closed() {
-        for relative in [
-            "plugins/tradeassembly-plugin-alpaca-0.1.19.tar.gz",
-            "plugins/alpaca.json",
-            "bundle.json",
-            binary_name(),
-        ] {
+        for component in ["package", "pin", "bundle", "executable"] {
             let f = Fixture::new("aarch64-apple-darwin");
-            fs::write(f.payload.join(relative), b"substitution").unwrap();
+            let relative = match component {
+                "package" => format!("plugins/{}", f.pin["packageFile"].as_str().unwrap()),
+                "pin" => "plugins/alpaca.json".to_string(),
+                "bundle" => "bundle.json".to_string(),
+                _ => binary_name().to_string(),
+            };
+            fs::write(f.payload.join(&relative), b"substitution").unwrap();
             assert!(
                 installed_plugin_pin(&f.executable, "aarch64-apple-darwin")
                     .unwrap()

@@ -29,6 +29,9 @@ pub mod connection_profile;
 pub mod control_plane;
 #[path = "../../platform/control_plane_redaction.rs"]
 mod control_plane_redaction;
+pub mod data_pipeline;
+pub mod data_strategy;
+pub(crate) mod default_free_plugin_policy;
 pub mod demos;
 pub mod derivatives_analysis;
 pub mod domain;
@@ -36,6 +39,7 @@ pub mod domain_store;
 pub mod engine;
 pub mod events;
 pub mod execution_contracts;
+pub mod execution_types;
 pub mod exit;
 pub mod finance_authority;
 pub mod golden;
@@ -52,6 +56,8 @@ pub(crate) mod live_execution_checks;
 pub mod local_install;
 pub mod local_live_authorization;
 pub mod local_owner_identity;
+pub mod option_selection;
+pub mod selection_strategy;
 #[doc(hidden)]
 #[path = "../../platform/workspace_bootstrap.rs"]
 pub mod workspace_bootstrap;
@@ -79,10 +85,12 @@ pub mod robustness_contracts;
 pub use tradeassembly_simulation::robustness_engine;
 pub mod robustness_projection;
 pub mod runtime_config;
+pub mod schedule_observation;
 pub mod scheduler;
 pub mod seed;
 pub mod selector;
 pub mod service;
+pub mod session_schedule;
 pub mod simbroker;
 pub use tradeassembly_strategy::spec;
 pub mod storage;
@@ -94,4 +102,5 @@ pub mod warden_launchd;
 #[cfg(windows)]
 #[path = "../../platform/windows_private.rs"]
 pub mod windows_private;
+pub mod worker_observation;
 pub mod workos_identity;

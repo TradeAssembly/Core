@@ -113,7 +113,9 @@ pub fn btc_exit_demo_spec_payload() -> Value {
 }
 
 pub fn strategy_template_spec_payload(template: &str) -> Value {
-    let mut payload = if template == "option-spread" {
+    let mut payload = if template == "btc-fast-exit" {
+        btc_exit_demo_spec_payload()
+    } else if template == "option-spread" {
         fixture(include_str!(
             "../../examples/strategy-spec/v3/valid/multi-leg-option-spread.json"
         ))
@@ -123,7 +125,9 @@ pub fn strategy_template_spec_payload(template: &str) -> Value {
         ))
     };
     payload["strategy_id"] = json!(format!("template_{}", template.replace('-', "_")));
-    payload["name"] = json!(if template == "option-spread" {
+    payload["name"] = json!(if template == "btc-fast-exit" {
+        "BTC Fast Exit"
+    } else if template == "option-spread" {
         "Option spread"
     } else {
         "Blank strategy"
@@ -160,6 +164,20 @@ fn normalize_provable_aliases(value: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn btc_template_preserves_the_crypto_contract() {
+        let template = strategy_template_spec_payload("btc-fast-exit");
+        let mut expected = btc_exit_demo_spec_payload();
+        expected["strategy_id"] = json!("template_btc_fast_exit");
+        expected["name"] = json!("BTC Fast Exit");
+        assert_eq!(template, expected);
+        assert!(validate_strategy_spec_report(&template).valid);
+        assert_eq!(
+            template["signal_market_requirements"][0]["selectors"][0]["normalized_id"],
+            "BTC/USD"
+        );
+    }
 
     #[test]
     fn checked_in_v3_fixture_is_publishable() {

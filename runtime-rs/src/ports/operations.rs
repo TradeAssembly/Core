@@ -97,6 +97,23 @@ pub trait EventStreamPort: VersionedPort {
         after_sequence: i64,
         limit: usize,
     ) -> Result<Vec<EventRecord>, String>;
+    /// Upper bound for a finite traversal, using the stream's durable sequence.
+    fn head_sequence(&self, stream: &str) -> Result<i64, String> {
+        let mut after = 0;
+        loop {
+            let rows = self.replay(stream, after, 256)?;
+            let Some(last) = rows.last() else {
+                return Ok(after);
+            };
+            if last.sequence <= after {
+                return Err("event_stream_sequence_invalid".into());
+            }
+            after = last.sequence;
+            if rows.len() < 256 {
+                return Ok(after);
+            }
+        }
+    }
     fn checkpoint(&self, consumer: &str, stream: &str, sequence: i64) -> Result<(), String>;
     fn consumer_checkpoint(&self, consumer: &str, stream: &str) -> Result<i64, String>;
 }
@@ -114,6 +131,15 @@ pub struct ScheduledWork {
 }
 
 pub trait SchedulerPort: VersionedPort {
+    /// Observe existing work without claiming, renewing, completing or creating it.
+    /// Adapters without this optional read capability report unavailable.
+    fn observe(
+        &self,
+        _schedule_key: &str,
+    ) -> Result<Option<crate::schedule_observation::ScheduleObservation>, String> {
+        Err("schedule observation unavailable".to_string())
+    }
+
     fn schedule(&self, work: ScheduledWork) -> Result<(), String>;
     fn cancel(&self, schedule_key: &str) -> Result<bool, String>;
     fn claim_key(

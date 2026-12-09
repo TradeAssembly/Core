@@ -11,6 +11,7 @@ use crate::spec::{OrderType, StrategySpec};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+pub mod limit_orders;
 pub mod portfolio_capacity;
 pub mod portfolio_program;
 pub mod portfolio_vwap;
@@ -162,6 +163,22 @@ pub enum KernelError {
 }
 
 impl CompiledStrategy {
+    /// Numeric inputs actually consumed by this compiled price evaluator.
+    /// Declared StrategySpec variables are not executable parameter bindings.
+    pub fn research_parameters(&self) -> BTreeMap<String, i64> {
+        let mut parameters = BTreeMap::from([
+            (
+                "price.entry.threshold_micros".into(),
+                self.entry.threshold_micros,
+            ),
+            ("price.quantity_micros".into(), self.quantity),
+        ]);
+        if let Some(exit) = self.exit {
+            parameters.insert("price.exit.threshold_micros".into(), exit.threshold_micros);
+        }
+        parameters
+    }
+
     pub fn compile_json(payload: &Value) -> Result<Self, KernelError> {
         let spec = StrategySpec::model_validate(payload.clone())
             .map_err(|_| KernelError::InvalidStrategySpec)?;
@@ -169,6 +186,21 @@ impl CompiledStrategy {
     }
 
     pub fn compile(spec: &StrategySpec) -> Result<Self, KernelError> {
+        if !spec.stages.market_clock.policy.session_triggers.is_empty() {
+            return Err(KernelError::UnsupportedSemantics(
+                "session trigger requires occurrence-aware evaluator",
+            ));
+        }
+        if spec
+            .signal_market_requirements
+            .iter()
+            .flat_map(|m| &m.selectors)
+            .any(|s| s.screen.is_some() || s.selector_type == crate::spec::SelectorType::Screened)
+        {
+            return Err(KernelError::UnsupportedSemantics(
+                "screened selector requires instrument-selection evaluator",
+            ));
+        }
         if spec
             .stages
             .evaluate
@@ -178,6 +210,31 @@ impl CompiledStrategy {
         {
             return Err(KernelError::UnsupportedSemantics(
                 "portfolio strategy requires timestamped portfolio evaluator",
+            ));
+        }
+        if spec
+            .stages
+            .evaluate
+            .substeps
+            .iter()
+            .any(|step| step.config.contains_key("tradeassembly.data_strategy"))
+        {
+            return Err(KernelError::UnsupportedSemantics(
+                "typed data strategy requires stateful data evaluator",
+            ));
+        }
+        if crate::spec::StageName::VALIDATION_ORDER
+            .iter()
+            .any(|stage| {
+                spec.stages
+                    .view(stage)
+                    .substeps
+                    .iter()
+                    .any(|step| step.option_selection.is_some())
+            })
+        {
+            return Err(KernelError::UnsupportedSemantics(
+                "option selection requires provider-backed selection stage",
             ));
         }
         let stages = &spec.stages;
@@ -293,6 +350,129 @@ pub fn run(
     config: SimulationConfig,
 ) -> Result<KernelResult, KernelError> {
     validate_config(strategy, config)?;
+    simulate_decisions(observations, config, |observation, position, _cash| {
+        Ok(evaluate_observation(
+            strategy,
+            observation,
+            position,
+            config.timing,
+        ))
+    })
+}
+
+/// Publisher-produced booleans, not a formula or an inferred unavailable value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BooleanSignal {
+    pub entry: Option<bool>,
+    pub exit: Option<bool>,
+}
+/// The typed evaluator supplies signals; the exact existing simulator supplies
+/// fills, adverse execution prices, fees, cash and liquidity/risk rejection.
+pub fn run_with_signals(
+    observations: &[MarketObservation],
+    signals: &[BooleanSignal],
+    quantity: Quantity,
+    config: SimulationConfig,
+) -> Result<KernelResult, KernelError> {
+    run_with_signals_after_warmup(observations, signals, quantity, config, 0)
+}
+/// Explicit research-only admission boundary. Every supplied publisher signal
+/// remains unchanged; warmup observations cannot create an order or a pending
+/// next-bar intent. It does not qualify any trading calendar or live authority.
+pub fn run_with_signals_after_warmup(
+    observations: &[MarketObservation],
+    signals: &[BooleanSignal],
+    quantity: Quantity,
+    config: SimulationConfig,
+    warmup_observations: u64,
+) -> Result<KernelResult, KernelError> {
+    if quantity <= 0 {
+        return Err(KernelError::UnsupportedSemantics(
+            "typed signals require explicit next-bar-open cash simulation",
+        ));
+    }
+    run_with_signal_sizing_after_warmup(
+        observations,
+        signals,
+        config,
+        warmup_observations,
+        |_bar, _cash| Ok(quantity),
+    )
+}
+
+/// Research sizing consumes only the current completed observation and the
+/// simulated cash remaining after prior fills and fees. It cannot inspect a
+/// future execution bar through this interface. The existing simulator retains
+/// authority over fills, capital, liquidity and quantity limits.
+///
+/// This entry point does not admit a published policy or imply limit-order
+/// support. The owning research service must verify that policy separately.
+pub fn run_with_signal_sizing_after_warmup(
+    observations: &[MarketObservation],
+    signals: &[BooleanSignal],
+    config: SimulationConfig,
+    warmup_observations: u64,
+    mut size_entry: impl FnMut(&MarketObservation, MoneyMicros) -> Result<Quantity, KernelError>,
+) -> Result<KernelResult, KernelError> {
+    validate_simulation_config(config)?;
+    if warmup_observations > 255
+        || (warmup_observations > 0 && warmup_observations >= observations.len() as u64)
+        || observations.len() != signals.len()
+        || observations
+            .iter()
+            .enumerate()
+            .any(|(index, bar)| bar.bar_index != index)
+        || config.timing != ExecutionTiming::NextBarOpen
+    {
+        return Err(KernelError::UnsupportedSemantics(
+            "typed signals require explicit next-bar-open cash simulation",
+        ));
+    }
+    simulate_decisions(observations, config, |bar, position, cash| {
+        if (bar.bar_index as u64) < warmup_observations {
+            return Ok(Decision::NoSignal {
+                bar_index: bar.bar_index,
+            });
+        }
+        let signal = signals[bar.bar_index];
+        if signal.entry.is_none() || signal.exit.is_none() {
+            return Ok(Decision::NoSignal {
+                bar_index: bar.bar_index,
+            });
+        }
+        let side = if position > 0 && signal.exit == Some(true) {
+            Some((OrderSide::Sell, position))
+        } else if position == 0 && signal.entry == Some(true) {
+            let quantity = size_entry(bar, cash)?;
+            if quantity <= 0 {
+                return Err(KernelError::UnsupportedSemantics(
+                    "typed sizing must return a positive quantity",
+                ));
+            }
+            Some((OrderSide::Buy, quantity))
+        } else {
+            None
+        };
+        Ok(match side {
+            Some((side, quantity)) => Decision::OrderIntent(OrderIntent {
+                decision_bar_index: bar.bar_index,
+                symbol: bar.symbol.clone(),
+                side,
+                quantity,
+                notional_micros: None,
+                timing: config.timing,
+            }),
+            None => Decision::NoSignal {
+                bar_index: bar.bar_index,
+            },
+        })
+    })
+}
+fn simulate_decisions(
+    observations: &[MarketObservation],
+    config: SimulationConfig,
+    mut decide: impl FnMut(&MarketObservation, Quantity, MoneyMicros) -> Result<Decision, KernelError>,
+) -> Result<KernelResult, KernelError> {
     let mut result = KernelResult {
         decisions: Vec::new(),
         orders: Vec::new(),
@@ -304,7 +484,7 @@ pub fn run(
     for observation in observations {
         let position = positions.get(&observation.symbol).copied().unwrap_or(0);
         let Decision::OrderIntent(intent) =
-            evaluate_observation(strategy, observation, position, config.timing)
+            decide(observation, position, result.ending_cash_micros)?
         else {
             result.decisions.push(Decision::NoSignal {
                 bar_index: observation.bar_index,
@@ -449,6 +629,21 @@ fn validate_config(
     strategy: &CompiledStrategy,
     config: SimulationConfig,
 ) -> Result<(), KernelError> {
+    validate_simulation_config(config)?;
+    if config.timing == ExecutionTiming::SameBarOpen
+        && (strategy.entry.field != SignalField::Open
+            || strategy
+                .exit
+                .is_some_and(|expression| expression.field != SignalField::Open))
+    {
+        return Err(KernelError::UnsupportedSemantics(
+            "same-bar open requires a bar.open signal",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_simulation_config(config: SimulationConfig) -> Result<(), KernelError> {
     if config.fee_per_order_micros < 0
         || config.fee_per_unit_micros < 0
         || config.notional_fee_bps < 0
@@ -460,16 +655,6 @@ fn validate_config(
         || config.maximum_position_notional_micros <= 0
     {
         return Err(KernelError::InvalidSimulationConfig);
-    }
-    if config.timing == ExecutionTiming::SameBarOpen
-        && (strategy.entry.field != SignalField::Open
-            || strategy
-                .exit
-                .is_some_and(|expression| expression.field != SignalField::Open))
-    {
-        return Err(KernelError::UnsupportedSemantics(
-            "same-bar open requires a bar.open signal",
-        ));
     }
     Ok(())
 }
@@ -537,3 +722,6 @@ fn scaled_notional(
     i64::try_from(numerator / i128::from(QUANTITY_SCALE))
         .map_err(|_| KernelError::ArithmeticOverflow)
 }
+
+#[cfg(test)]
+mod typed_signals_tests;

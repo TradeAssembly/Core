@@ -205,18 +205,7 @@ impl WorkosAuthManager {
             .await?;
         // The authorization code has already been exchanged. Wait only for
         // local persistence contention; never repeat that exchange on retry.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let _lock = loop {
-            match self.session_lock() {
-                Ok(lock) => break lock,
-                Err(code)
-                    if code == "workos_session_busy" && tokio::time::Instant::now() < deadline =>
-                {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                Err(code) => return Err(code),
-            }
-        };
+        let _lock = self.session_lock_wait(Duration::from_secs(5)).await?;
         self.finish(token, None, None).await
     }
 
@@ -230,7 +219,9 @@ impl WorkosAuthManager {
     // session. Tokens remain internal and are never returned by MCP.
     async fn current_identity_and_token(&self) -> Result<(CliIdentity, String), String> {
         self.validate_configuration()?;
-        let _lock = self.session_lock()?;
+        // Concurrent UI/agent calls share rotating custody. Contention is not
+        // a missing login; wait before reading the newest committed session.
+        let _lock = self.session_lock_wait(Duration::from_secs(5)).await?;
         let session = self.load_session().map_err(|error| match error.as_str() {
             "bitwarden_session_required" | "bitwarden_session_store_unavailable" => error,
             _ => "oidc_session_invalid".to_string(),
@@ -383,6 +374,23 @@ impl WorkosAuthManager {
         match entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(_) => Err("oidc_session_store_unavailable".to_string()),
+        }
+    }
+
+    async fn session_lock_wait(&self, timeout: Duration) -> Result<std::fs::File, String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            match self.session_lock() {
+                Ok(lock) => return Ok(lock),
+                Err(code) if code == "workos_session_busy" => {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        return Err(code);
+                    }
+                    tokio::time::sleep((deadline - now).min(Duration::from_millis(25))).await;
+                }
+                Err(code) => return Err(code),
+            }
         }
     }
 
@@ -1536,6 +1544,36 @@ mod tests {
         assert_eq!(manager.session_lock().unwrap_err(), "workos_session_busy");
         drop(lock);
         assert!(manager.session_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn concurrent_identity_custody_waits_without_losing_exclusivity() {
+        let root = tempdir().unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config = RuntimeConfig::local(":memory:");
+        config.oidc_session_path = root.path().join("session.bin").display().to_string();
+        let first = WorkosAuthManager::new(config.clone());
+        let second = WorkosAuthManager::new(config);
+        let held = first.session_lock().unwrap();
+        assert_eq!(
+            second.session_lock_wait(Duration::ZERO).await.unwrap_err(),
+            "workos_session_busy"
+        );
+        let waiting = second.session_lock_wait(Duration::from_secs(1));
+        tokio::pin!(waiting);
+        // Poll the second caller while custody is held; it must wait, not fail
+        // or acquire a second lock and exchange the same refresh token.
+        tokio::select! {
+            result = &mut waiting => panic!("contention completed before release: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+        drop(held);
+        let acquired = waiting.await.unwrap();
+        assert_eq!(first.session_lock().unwrap_err(), "workos_session_busy");
+        drop(acquired);
+        assert!(first.session_lock().is_ok());
+        assert!(!root.path().join("session.bin").exists());
     }
 
     #[tokio::test]

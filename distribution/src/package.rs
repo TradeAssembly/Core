@@ -1541,24 +1541,51 @@ mod tests {
 
     #[test]
     fn github_output_transport_extracts_only_pinned_target_binaries() {
+        let source = tempfile::tempdir().unwrap();
+        fs::create_dir(source.path().join("plugin-sdk")).unwrap();
+        fs::write(
+            source.path().join("plugin-sdk/README.md"),
+            "Synthetic SDK fixture",
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(source.path())
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .args([
+                    "-c",
+                    "user.name=Core fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{:?}: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "--object-format=sha1", "--template=", "--quiet"]);
+        git(&["add", "--", "plugin-sdk/README.md"]);
+        git(&["commit", "--quiet", "-m", "Create synthetic SDK"]);
+        let revision = git(&["rev-parse", "HEAD"]);
         for version in ["0.1.17", "0.1.18"] {
-            assert_github_output_transport(version);
+            assert_github_output_transport(version, source.path(), &revision);
         }
     }
 
-    fn assert_github_output_transport(version: &str) {
+    fn assert_github_output_transport(version: &str, source: &Path, core_revision: &str) {
         use std::io::Write;
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let core_revision = String::from_utf8(
-            Command::new("git")
-                .args(["-C", source.to_str().unwrap(), "rev-parse", "HEAD"])
-                .output()
-                .unwrap()
-                .stdout,
-        )
-        .unwrap()
-        .trim()
-        .to_owned();
 
         let root = tempfile::tempdir().unwrap();
         let mut elf = [0_u8; 64];
@@ -1618,7 +1645,7 @@ mod tests {
             }
             zip.finish().unwrap();
             let revision = if owner == "core" {
-                core_revision.clone()
+                core_revision.to_owned()
             } else {
                 letter.repeat(40)
             };
@@ -1648,16 +1675,16 @@ mod tests {
         )
         .is_err());
         assert!(!out.exists());
-        assert!(extract_github_builds(
+        extract_github_builds(
             root.path(),
             "x86_64-unknown-linux-gnu",
-            &core_revision,
+            core_revision,
             &"b".repeat(40),
             &"c".repeat(40),
             source,
-            &out
+            &out,
         )
-        .is_ok());
+        .expect("extract verified synthetic archives");
         assert_eq!(fs::read(out.join("tradeassembly")).unwrap(), elf);
         #[cfg(unix)]
         {

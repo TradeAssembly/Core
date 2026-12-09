@@ -162,7 +162,7 @@ fn run_external_activation(lose_response: bool, via_mcp: bool, mode: &str, order
         capability_resolver: service.runtime().capability_resolver.clone(),
         clock: service.runtime().clock.clone(),
         leases: service.runtime().leases.clone(),
-        owner: owner.clone(),
+        owner: owner.clone().into(),
     };
     let operations = Arc::new(
         crate::adapters::plugin_operations::LocalPluginOperations::with_external_host(
@@ -1255,7 +1255,7 @@ fn run_scenario(scenario: Scenario) {
         capability_resolver: service.runtime().capability_resolver.clone(),
         clock: service.runtime().clock.clone(),
         leases: service.runtime().leases.clone(),
-        owner: owner.clone(),
+        owner: owner.clone().into(),
     };
     let boundary =
         super::LocalBrokerSubmissionBoundary::new(deps.clone(), Arc::new(warden.authority.clone()));
@@ -1722,7 +1722,8 @@ fn scheduler_original_cycle_real_adapter_restore_never_resubmits() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let db = root.join("runtime.db");
-        let base = TradeAssemblyService::test_local(db.to_str().unwrap());
+        let base =
+            TradeAssemblyService::test_local_with_explicit_execution_driver(db.to_str().unwrap());
         let owner = LocalOwnerIdentity::for_database(&db).unwrap();
         let service = base.for_authenticated_invocation(&owner.issuer, &owner.subject, None, None);
         let mut warden = controlled_warden::ControlledWarden::start(&root);
@@ -1755,7 +1756,7 @@ fn scheduler_original_cycle_real_adapter_restore_never_resubmits() {
             capability_resolver: service.runtime().capability_resolver.clone(),
             clock: service.runtime().clock.clone(),
             leases: service.runtime().leases.clone(),
-            owner: owner.clone(),
+            owner: owner.clone().into(),
         };
         let make_operations = || {
             crate::adapters::plugin_operations::LocalPluginOperations::with_external_host(
@@ -1864,7 +1865,8 @@ fn scheduler_original_cycle_real_adapter_restore_never_resubmits() {
         }
         // Reopen the exact owned fixture from its admitted pre-dispatch snapshot.
         std::fs::copy(&snapshot, &db).unwrap();
-        let base = TradeAssemblyService::test_local(db.to_str().unwrap());
+        let base =
+            TradeAssemblyService::test_local_with_explicit_execution_driver(db.to_str().unwrap());
         let mut runtime = base.runtime().as_ref().clone();
         runtime.plugin_operations = Arc::new(
             crate::adapters::plugin_operations::LocalPluginOperations::with_external_host(
@@ -1876,7 +1878,8 @@ fn scheduler_original_cycle_real_adapter_restore_never_resubmits() {
                 Arc::new(OriginalCycleFixtureSandbox),
             ),
         );
-        let restored = TradeAssemblyService::from_runtime(db.to_str().unwrap(), runtime)
+        let restored = base
+            .with_test_runtime(runtime)
             .for_authenticated_invocation(&owner.issuer, &owner.subject, None, None);
         let body = json!({"originalIdempotencyKey":original_key,"recoveryIdempotencyKey":"original-cycle-recovery"});
         let wrong = restored.for_authenticated_invocation(&owner.issuer, "wrong-owner", None, None);

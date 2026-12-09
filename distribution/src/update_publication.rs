@@ -2,7 +2,9 @@
 //! Offline producer-proof verification and signing. No network, Apple or
 //! publication effects. Production key access happens only after verification.
 use crate::{
-    updates::{self, BinaryRelease, SignedBinaryRelease},
+    updates::{
+        self, BinaryRelease, HybridUpdateTrust, SignedBinaryRelease, SignedHybridBinaryRelease,
+    },
     Result,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -86,6 +88,7 @@ fn sha(bytes: &[u8]) -> String {
 /// Keeping the exact bytes here prevents verify-then-replace file races.
 pub struct VerifiedPublication {
     payload: Vec<u8>,
+    verified_at: u64,
     payload_sha256: String,
     binding_sha256: String,
     archive_sha256: String,
@@ -116,6 +119,26 @@ impl VerifiedPublication {
             payload: STANDARD.encode(&self.payload),
             signature: STANDARD.encode(signature.to_bytes()),
         })
+    }
+    /// Sign the approved bytes through independently owned key references.
+    /// Verify both signer responses before returning publishable metadata.
+    pub fn sign_hybrid(
+        self,
+        trust: &HybridUpdateTrust,
+        classical_signer: impl FnOnce(&[u8]) -> Result<[u8; 64]>,
+        pq_signer: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+    ) -> Result<SignedHybridBinaryRelease> {
+        let classical_signature = classical_signer(&[updates::DOMAIN, &self.payload].concat())?;
+        let pq_signature = pq_signer(&[updates::HYBRID_UPDATE_DOMAIN, &self.payload].concat())?;
+        let signed = SignedHybridBinaryRelease {
+            schema_version: 2,
+            payload: STANDARD.encode(&self.payload),
+            ed25519_signature: STANDARD.encode(classical_signature),
+            ml_dsa65_signature: STANDARD.encode(pq_signature),
+        };
+        let bytes = serde_json::to_vec(&signed).map_err(|_| "update_envelope_invalid")?;
+        updates::authenticate_hybrid(&bytes, trust, self.verified_at)?;
+        Ok(signed)
     }
 }
 /// `expected_binding_sha256` is independent release approval, not a digest read
@@ -180,10 +203,49 @@ pub fn verify(
     }
     Ok(VerifiedPublication {
         payload: payload.to_vec(),
+        verified_at: now,
         payload_sha256: sha(payload),
         binding_sha256: expected_binding_sha256.into(),
         archive_sha256: release.archive_sha256,
     })
+}
+
+/// Keyless release-pipeline renewal preparation. A still-valid authenticated
+/// predecessor and independent exact proof approval are required. This function
+/// never loads a signing key, changes artifact identity, or publishes a feed.
+pub fn prepare_renewal(
+    binding: &[u8],
+    expected_binding_sha256: &str,
+    previous: &[u8],
+    expected_previous_sha256: &str,
+    trusted_public_key: &[u8; 32],
+    next_sequence: u64,
+    now: u64,
+) -> Result<serde_json::Value> {
+    if !hex(expected_previous_sha256, 64) || sha(previous) != expected_previous_sha256 {
+        return Err("renewal_predecessor_not_approved".into());
+    }
+    let mut release = updates::authenticate(previous, trusted_public_key, now)?;
+    if next_sequence <= release.sequence
+        || next_sequence > 9_007_199_254_740_991
+        || now <= release.issued_at
+    {
+        return Err("renewal_sequence_or_clock_not_advanced".into());
+    }
+    let expires = now.checked_add(604_800).ok_or("renewal_clock_overflow")?;
+    if expires <= release.expires_at {
+        return Err("renewal_expiry_not_advanced".into());
+    }
+    release.sequence = next_sequence;
+    release.issued_at = now;
+    release.expires_at = expires;
+    let payload = serde_json::to_vec(&release).map_err(|_| "renewal_payload_invalid")?;
+    let verified = verify(binding, expected_binding_sha256, &payload, now)?;
+    Ok(
+        serde_json::json!({"schema":"tradeassembly.update-renewal-plan/v1",
+        "payload":release,"previousMetadataSha256":expected_previous_sha256,
+        "verification":verified.receipt(),"signed":false,"published":false}),
+    )
 }
 
 #[cfg(test)]
@@ -213,6 +275,107 @@ mod tests {
             serde_json::to_vec_pretty(&release).unwrap(),
         )
     }
+    #[test]
+    fn hybrid_publication_binds_two_signers_to_the_approved_bytes() {
+        use aws_lc_rs::{
+            encoding::AsDer,
+            signature::{KeyPair, PqdsaKeyPair, ML_DSA_65_SIGNING},
+        };
+        let (proof, payload) = fixture();
+        let classical = SigningKey::from_bytes(&[9; 32]);
+        let pq = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+        let spki = pq.public_key().as_der().unwrap();
+        let trust =
+            HybridUpdateTrust::new(classical.verifying_key().to_bytes(), spki.as_ref()).unwrap();
+        let approved = || verify(&proof, &sha(&proof), &payload, 100).unwrap();
+        let sign_pq = |message: &[u8]| {
+            let mut signature = vec![0; ML_DSA_65_SIGNING.signature_len()];
+            let length = pq.sign(message, &mut signature).unwrap();
+            signature.truncate(length);
+            Ok(signature)
+        };
+        let signed = approved()
+            .sign_hybrid(
+                &trust,
+                |message| Ok(classical.sign(message).to_bytes()),
+                sign_pq,
+            )
+            .unwrap();
+        assert_eq!(STANDARD.decode(signed.payload).unwrap(), payload);
+        assert!(approved()
+            .sign_hybrid(&trust, |_| Ok([0; 64]), sign_pq)
+            .is_err());
+        assert!(approved()
+            .sign_hybrid(
+                &trust,
+                |message| Ok(classical.sign(message).to_bytes()),
+                |_| Ok(vec![0; ML_DSA_65_SIGNING.signature_len()]),
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn renewal_authenticates_predecessor_and_preserves_exact_identity() {
+        let (proof, payload) = fixture();
+        let key = SigningKey::from_bytes(&[9; 32]);
+        let old = verify(&proof, &sha(&proof), &payload, 100)
+            .unwrap()
+            .sign_with_key(|| Ok(key.to_bytes()))
+            .unwrap();
+        let old = serde_json::to_vec(&old).unwrap();
+        let renew = |bytes: &[u8], digest: &str, seq, now| {
+            prepare_renewal(
+                &proof,
+                &sha(&proof),
+                bytes,
+                digest,
+                &key.verifying_key().to_bytes(),
+                seq,
+                now,
+            )
+        };
+        let plan = renew(&old, &sha(&old), 2, 150).unwrap();
+        let next: BinaryRelease = serde_json::from_value(plan["payload"].clone()).unwrap();
+        let previous: BinaryRelease = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(
+            PublicationIdentity::release(&next),
+            PublicationIdentity::release(&previous)
+        );
+        assert_eq!(
+            (next.sequence, next.issued_at, next.expires_at),
+            (2, 150, 604_950)
+        );
+        assert_eq!(plan["signed"], false);
+        assert_eq!(plan["published"], false);
+        for (seq, now) in [
+            (1, 150),
+            (0, 150),
+            (2, 100),
+            (2, 200),
+            (9_007_199_254_740_992, 150),
+        ] {
+            assert!(renew(&old, &sha(&old), seq, now).is_err());
+        }
+        assert!(renew(&old, &"a".repeat(64), 2, 150).is_err());
+        let mut changed: SignedBinaryRelease = serde_json::from_slice(&old).unwrap();
+        changed.signature = STANDARD.encode([0u8; 64]);
+        let changed = serde_json::to_vec(&changed).unwrap();
+        assert!(renew(&changed, &sha(&changed), 2, 150).is_err());
+        let mut changed: serde_json::Value = serde_json::from_slice(&proof).unwrap();
+        changed["identity"]["components"]["core"] = serde_json::json!("f".repeat(64));
+        let changed = serde_json::to_vec(&changed).unwrap();
+        assert!(prepare_renewal(
+            &changed,
+            &sha(&changed),
+            &old,
+            &sha(&old),
+            &key.verifying_key().to_bytes(),
+            2,
+            150
+        )
+        .is_err());
+    }
+
     fn try_sign(
         proof: &[u8],
         approved: &str,

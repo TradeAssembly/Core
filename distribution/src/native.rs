@@ -7,10 +7,18 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fs, io::Read, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Read,
+    path::Path,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
 
 const NODE_VERSION: &str = "v22.23.2";
 const SANDBOX_VERSION: &str = "0.0.67";
+pub(crate) const LOCAL_POLICY_PREPARE_V1: &str = "tradeassembly.local-policy-prepare.v1";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -27,6 +35,34 @@ pub struct NativeInputs {
     pub alpaca_package: String,
     pub alpaca_package_sha256: String,
     pub alpaca_manifest_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_policy_preparation: Option<String>,
+}
+
+fn local_policy_preparation(binary: &Path) -> Result<Option<String>> {
+    let mut child = Command::new(binary)
+        .args(["policy", "prepare", "--help"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "native_core_capability_unavailable")?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => match status.code() {
+                Some(0) => return Ok(Some(LOCAL_POLICY_PREPARE_V1.into())),
+                Some(2) => return Ok(None), // Retained CLI rejects the subcommand.
+                _ => return Err("native_core_capability_probe_failed".into()),
+            },
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("native_core_capability_probe_failed".into());
+            }
+        }
+    }
 }
 
 pub fn describe_inputs(
@@ -71,6 +107,9 @@ pub fn describe_inputs(
         alpaca_package: alpaca_package.into(),
         alpaca_package_sha256: digest(&input.join("plugins").join(alpaca_package))?,
         alpaca_manifest_sha256: alpaca_manifest_sha256.into(),
+        local_policy_preparation: local_policy_preparation(
+            &input.join(executable("bin/tradeassembly")),
+        )?,
     };
     plugin_pin(input, &spec)?;
     let parent = out.parent().ok_or("native_inputs_output_invalid")?;
@@ -300,6 +339,11 @@ pub fn freeze(input: &Path, metadata: &Path, parent: &Path, out: &Path) -> Resul
         }
         binary_target(&stage.path().join(&name), &spec.target)?;
     }
+    if spec.local_policy_preparation
+        != local_policy_preparation(&stage.path().join(executable("bin/tradeassembly")))?
+    {
+        return Err("native_core_policy_capability_mismatch".into());
+    }
     node_pin(&stage.path().join(node))?;
     plugin_pin(stage.path(), &spec)?;
     for name in ["LICENSE", "NOTICE", "SETUP.md", "runtime/node/LICENSE"] {
@@ -388,6 +432,7 @@ mod tests {
             alpaca_package: package.clone(),
             alpaca_package_sha256: digest(&temp.path().join("plugins").join(&package)).unwrap(),
             alpaca_manifest_sha256: "1".repeat(64),
+            local_policy_preparation: None,
         };
         let lock = json!({"version":version,"target":spec.target,
             "sourceRevision":spec.alpaca_revision,"packageFile":spec.alpaca_package,

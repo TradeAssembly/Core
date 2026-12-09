@@ -24,7 +24,8 @@
       "version": "1.1.0",
       "capabilities": [
         "owner-bound-export",
-        "owner-bound-cursor"
+        "owner-bound-cursor",
+        "bounded-owner-pages"
       ]
     },
     {
@@ -39,6 +40,7 @@
       "id": "core.results",
       "version": "1.0.0",
       "capabilities": [
+        "owner-process-scheduler-observation",
         "strategy-summary",
         "completeness"
       ]
@@ -59,6 +61,27 @@
         "pre-dispatch-checkpoint",
         "observe-original-cycle",
         "stopped-recovery"
+      ]
+    },
+    {
+      "id": "core.runner.data",
+      "version": "1.0.0",
+      "capabilities": [
+        "dispatch_data",
+        "data_binding",
+        "data_receipt",
+        "data-computation-only"
+      ]
+    },
+    {
+      "id": "core.runner.management",
+      "version": "6.0.0",
+      "capabilities": [
+        "dispatch_owned_management",
+        "sealed_management_snapshot",
+        "protected_uncertain_outcome",
+        "paper_only",
+        "historical_owner_inspection"
       ]
     }
   ],

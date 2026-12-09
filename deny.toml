@@ -5,7 +5,14 @@ yanked = "warn"
 # TradeAssembly only uses
 # that path to verify provider ID-token signatures; the only private-key use is
 # the loopback mock issuer in tests. Reassess when either crate ships a fix.
-ignore = ["RUSTSEC-2023-0071"]
+ignore = [
+  "RUSTSEC-2023-0071",
+  # Informational maintenance notices only. OIDC and OAuth still require Chrono.
+  # Replace Chrono and chrono-tz together after migrating and qualifying scheduler
+  # window and backtest time-zone behavior, including DST transitions.
+  { id = "RUSTSEC-2026-0543", reason = "Chrono is required by the pinned OIDC stack and existing timestamp contracts" },
+  { id = "RUSTSEC-2026-0555", reason = "chrono-tz preserves deterministic bundled time-zone rules pending a qualified replacement" },
+]
 
 [licenses]
 version = 2

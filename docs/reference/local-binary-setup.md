@@ -259,3 +259,13 @@ owner-controlled machine; it is not proof of physical human presence. The
 command uses the existing local owner authentication and publication service,
 rejects a missing acknowledgement or empty hash before mutation, and never
 activates execution. Agent MCP publication remains denied.
+
+### Agent sign-in without launching the default browser
+
+Call `tradeassembly.account.login` with `{"no_browser":true}`, keep the stdio
+connection alive, then call `tradeassembly.account.login.status`. Open its
+`browserUrl` in the selected browser. Treat that URL as transient authentication
+state; do not put it in logs or evidence. Poll status until authentication
+completes. The same PKCE, callback validation and protected session storage apply;
+this option neither copies Studio credentials nor bypasses sign-in or MFA.
+Omitting the option preserves automatic system-browser launch.

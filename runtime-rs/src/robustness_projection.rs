@@ -1,7 +1,10 @@
 //! Integrity-bound projection from a completed backtest into a robustness result.
 
-use crate::backtest_contracts::{canonical_hash, BacktestResult, BacktestRunManifest};
-use crate::backtest_report::{BacktestReport, BACKTEST_REPORT_SCHEMA};
+use crate::backtest_contracts::{
+    canonical_hash, BacktestConfiguration, BacktestResult, BacktestRunManifest,
+};
+use crate::backtest_report::BacktestReport;
+use crate::data_strategy::{DataStrategy, Operand, Rule};
 use crate::domain::BacktestRunState;
 use crate::historical_data::{DatasetSnapshot, HistoricalObservationData};
 use crate::robustness_contracts::{
@@ -82,6 +85,14 @@ pub fn public_evidence(
             Vec::new(),
         ),
     };
+    if result
+        .content
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic["code"] == "typed_retrospective_signal_simulation")
+    {
+        limitations.push("Source backtests use retrospective captured data and fixed-quantity long/flat signal simulation; historical point-in-time availability and full sizing, risk, stop or screened-selection parity are not qualified");
+    }
     limitations.push(
         "No unavailable holdout, optimizer, or out-of-sample proof is claimed by this report",
     );
@@ -150,12 +161,18 @@ pub fn execute_with_sources(
         .map_err(|error| format!("robustness_engine_{}", error.code))?;
     let output = serde_json::to_value(&engine_result)
         .map_err(|_| "robustness_projection_output_serialization_failed".to_string())?;
-    let diagnostics = engine_result
+    let mut diagnostics = engine_result
         .diagnostics
         .iter()
         .map(serde_json::to_value)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| "robustness_projection_diagnostics_serialization_failed".to_string())?;
+    if sources
+        .iter()
+        .any(|source| source.report.typed_evaluation.is_some())
+    {
+        diagnostics.push(serde_json::json!({"code":"typed_retrospective_signal_simulation","detail":"Verified source report V3 preserves retrospective capture clocks and fixed-quantity simulation scope","missingEvidence":["historical_point_in_time_availability","full_published_financial_stage_parity"]}));
+    }
     RobustnessResult::build(
         RobustnessResultContent {
             schema: ROBUSTNESS_RESULT_SCHEMA.to_string(),
@@ -170,7 +187,7 @@ pub fn execute_with_sources(
     )
 }
 
-fn verify_and_map_sources(
+pub(crate) fn verify_and_map_sources(
     manifest: &RobustnessRunManifest,
     sources: &[RobustnessSourceArtifacts],
 ) -> Result<Vec<VerifiedBacktest>, String> {
@@ -256,6 +273,27 @@ fn verify_artifacts(
     {
         return Err("robustness_source_binding_mismatch".to_string());
     }
+    if source_report.typed_evaluation != source_result.content.typed_evaluation {
+        return Err("robustness_source_typed_evidence_mismatch".into());
+    }
+    if let Some(binding) = &source_manifest.content.configuration.typed_evaluation {
+        let evidence = source_report
+            .verified_typed_series()?
+            .ok_or("robustness_source_typed_evidence_missing")?;
+        if evidence.plan_revision_id != binding.plan_revision_id
+            || evidence.plan_revision_sha256 != binding.plan_revision_sha256
+            || evidence.frames_processed
+                != (binding.event_end_ms - binding.event_start_ms) as u64 / binding.interval_ms
+            || evidence.equity.iter().enumerate().any(|(index, point)| {
+                point.event_end_ms
+                    != binding.event_start_ms + (index as i64 + 1) * binding.interval_ms as i64
+            })
+        {
+            return Err("robustness_source_typed_evidence_mismatch".into());
+        }
+    } else if source_report.typed_evaluation.is_some() {
+        return Err("robustness_source_typed_evidence_mismatch".into());
+    }
     let configured_dataset = &source_manifest.content.configuration.dataset;
     let configured_strategy = &source_manifest.content.configuration.strategy;
     let strategy_spec = strategy_version
@@ -287,7 +325,7 @@ fn verify_report(report: &BacktestReport) -> Result<(), String> {
     let mut value = serde_json::to_value(report)
         .map_err(|_| "robustness_source_report_serialization_failed".to_string())?;
     value["reportHash"] = Value::String(String::new());
-    if report.schema != BACKTEST_REPORT_SCHEMA
+    if report.verified_typed_series().is_err()
         || report.report_hash != canonical_hash(&value, "robustness_source_report_hash_failed")?
     {
         return Err("robustness_source_report_integrity_failed".to_string());
@@ -302,6 +340,71 @@ pub(crate) fn parse_study(manifest: &RobustnessRunManifest) -> Result<StudyInput
         return Err("robustness_study_kind_mismatch".to_string());
     }
     Ok(study)
+}
+
+// A caller's window labels cannot establish held-out data. Use the immutable
+// source configurations, whose artifact bindings have already been verified.
+pub(crate) fn verify_walk_forward_pair(
+    training: &BacktestConfiguration,
+    held_out: &BacktestConfiguration,
+) -> Result<(), String> {
+    fn period(config: &BacktestConfiguration) -> Result<(i64, i64, bool), String> {
+        if let Some(typed) = &config.typed_evaluation {
+            return Ok((typed.event_start_ms, typed.event_end_ms, false));
+        }
+        let parse = |value: &str| {
+            chrono::DateTime::parse_from_rfc3339(value)
+                .map(|time| time.timestamp_millis())
+                .map_err(|_| "robustness_walk_forward_period_unverifiable".to_string())
+        };
+        Ok((
+            parse(&config.dataset.selected_time_slice.start)?,
+            parse(&config.dataset.selected_time_slice.end)?,
+            true,
+        ))
+    }
+    let (training_start, training_end, inclusive) = period(training)?;
+    let (held_start, held_end, _) = period(held_out)?;
+    if training_start >= training_end
+        || held_start >= held_end
+        || training_end > held_start
+        || (inclusive && training_end == held_start)
+    {
+        return Err("robustness_walk_forward_periods_overlap_or_reversed".into());
+    }
+    let assumptions = |config: &BacktestConfiguration| {
+        serde_json::json!({
+            "strategy": config.strategy,
+            "parameters": config.variable_overrides,
+            "capital": config.capital,
+            "execution": config.execution,
+            "costs": config.costs,
+            "liquidity": config.liquidity,
+            "risk": config.risk,
+            "instruments": config.instruments,
+            "endOfData": config.end_of_data,
+            "evaluator": config.evaluator_version,
+            "compiler": config.compiler_version,
+            "plugins": config.plugin_fingerprints,
+            "granularity": config.dataset.granularity,
+            "calendar": config.dataset.calendar,
+            "corporateActions": config.dataset.corporate_action_policy,
+            "typed": config.typed_evaluation.as_ref().map(|typed| serde_json::json!({
+                "quantity": typed.quantity_micros,
+                "initialPosition": typed.initial_position,
+                "knowledgePolicy": typed.knowledge_policy,
+                "fillTimestampBasis": typed.fill_timestamp_basis,
+                "intervalMs": typed.interval_ms,
+                "orderPolicy": typed.order_policy_model,
+                "warmup": typed.warmup_observations,
+                "calendarEvidence": typed.calendar_evidence,
+            })),
+        })
+    };
+    if assumptions(training) != assumptions(held_out) {
+        return Err("robustness_walk_forward_strategy_or_assumptions_changed".into());
+    }
+    Ok(())
 }
 
 fn compile_study(
@@ -337,13 +440,19 @@ fn compile_study(
             for case in &mut input.cases {
                 let source = required_source(&catalog, &case.source_run_id)?;
                 let source_artifacts = required_artifacts(&artifact_catalog, &case.source_run_id)?;
-                case.parameters = numeric_overrides(
+                case.parameters = numeric_parameters(
                     &source_artifacts.strategy_version,
                     &source_artifacts
                         .manifest
                         .content
                         .configuration
                         .variable_overrides,
+                    source_artifacts
+                        .manifest
+                        .content
+                        .configuration
+                        .typed_evaluation
+                        .is_some(),
                 )?;
                 case.trade_returns = source_returns(source);
                 case.evidence_refs = source.bindings.evidence_refs.clone();
@@ -369,15 +478,27 @@ fn compile_study(
                 let out_of_sample = required_source(&catalog, &window.out_of_sample_source_run_id)?;
                 let in_artifacts =
                     required_artifacts(&artifact_catalog, &window.in_sample_source_run_id)?;
+                let out_artifacts =
+                    required_artifacts(&artifact_catalog, &window.out_of_sample_source_run_id)?;
+                verify_walk_forward_pair(
+                    &in_artifacts.manifest.content.configuration,
+                    &out_artifacts.manifest.content.configuration,
+                )?;
                 window.in_sample_returns = source_returns(in_sample);
                 window.out_of_sample_returns = source_returns(out_of_sample);
-                window.selected_parameters = numeric_overrides(
+                window.selected_parameters = numeric_parameters(
                     &in_artifacts.strategy_version,
                     &in_artifacts
                         .manifest
                         .content
                         .configuration
                         .variable_overrides,
+                    in_artifacts
+                        .manifest
+                        .content
+                        .configuration
+                        .typed_evaluation
+                        .is_some(),
                 )?;
                 window.evidence_refs = merged_refs(&[
                     &in_sample.bindings.evidence_refs,
@@ -481,34 +602,98 @@ fn source_returns(source: &VerifiedBacktest) -> Vec<f64> {
         .collect()
 }
 
-fn numeric_overrides(
+pub(crate) fn numeric_parameters(
     strategy_version: &Value,
     overrides: &BTreeMap<String, Value>,
+    typed: bool,
 ) -> Result<BTreeMap<String, f64>, String> {
-    let variables = strategy_version
-        .get("spec")
-        .and_then(|spec| spec.get("variables"))
-        .and_then(Value::as_object)
-        .ok_or_else(|| "robustness_source_variables_invalid".to_string())?;
-    let mut values = variables
-        .iter()
-        .filter_map(|(name, definition)| {
-            definition
-                .get("default")
-                .and_then(Value::as_f64)
-                .map(|value| (name.clone(), value))
-        })
-        .collect::<BTreeMap<_, _>>();
-    for (name, value) in overrides {
-        if !variables.contains_key(name) {
-            return Err("robustness_source_variable_override_invalid".to_string());
+    if typed {
+        // These are the constants in the verified executable rule. Legacy
+        // variable defaults are not inputs to this typed evaluator.
+        if !overrides.is_empty() {
+            return Err("robustness_typed_parameter_override_unsupported".into());
         }
-        let value = value
-            .as_f64()
-            .ok_or_else(|| "robustness_source_variable_override_invalid".to_string())?;
-        values.insert(name.clone(), value);
+        let stage = &strategy_version["spec"]["stages"]["evaluate"];
+        let steps = stage["substeps"]
+            .as_array()
+            .ok_or("robustness_typed_parameters_invalid")?;
+        if stage["enabled"] != true
+            || steps.len() != 1
+            || steps[0]["optional"] == true
+            || steps[0]["config"]
+                .as_object()
+                .is_none_or(|config| config.len() != 1)
+        {
+            return Err("robustness_typed_parameters_invalid".into());
+        }
+        let program: DataStrategy =
+            serde_json::from_value(steps[0]["config"][crate::data_strategy::CONFIG_KEY].clone())
+                .map_err(|_| "robustness_typed_parameters_invalid")?;
+        let mut values = BTreeMap::new();
+        rule_parameters(&program.entry, "typed.entry", 0, &mut values)?;
+        rule_parameters(&program.exit, "typed.exit", 0, &mut values)?;
+        return Ok(values);
     }
-    Ok(values)
+    if !overrides.is_empty() {
+        return Err("robustness_source_variable_override_invalid".into());
+    }
+    // Use the same compiler as the source backtest. Never turn an unused
+    // variable declaration into evidence of a tested parameter.
+    let program = crate::strategy_kernel::portfolio_program::ResearchProgram::compile_json(
+        &strategy_version["spec"],
+    )
+    .map_err(|_| "robustness_source_parameters_invalid")?;
+    match program {
+        crate::strategy_kernel::portfolio_program::ResearchProgram::Price(compiled) => compiled
+            .research_parameters()
+            .into_iter()
+            .map(|(name, value)| {
+                // Study parameters use f64. Refuse integer inputs that cannot
+                // be represented exactly rather than merging distinct cases.
+                if !(-(1_i64 << 53)..=(1_i64 << 53)).contains(&value) {
+                    return Err("robustness_source_parameter_precision_unsupported".into());
+                }
+                Ok((name, value as f64))
+            })
+            .collect(),
+        crate::strategy_kernel::portfolio_program::ResearchProgram::Portfolio(..) => {
+            Err("robustness_source_parameters_unsupported".into())
+        }
+    }
+}
+
+fn rule_parameters(
+    rule: &Rule,
+    path: &str,
+    depth: usize,
+    values: &mut BTreeMap<String, f64>,
+) -> Result<(), String> {
+    if depth > 16 || values.len() > 256 {
+        return Err("robustness_typed_parameters_invalid".into());
+    }
+    let mut operand = |value: &Operand, name: &str| -> Result<(), String> {
+        if let Operand::Number { value } = value {
+            if !value.is_finite() {
+                return Err("robustness_typed_parameters_invalid".into());
+            }
+            values.insert(format!("{path}.{name}"), *value);
+        }
+        Ok(())
+    };
+    match rule {
+        Rule::Compare { left, right, .. } => {
+            operand(left, "left")?;
+            operand(right, "right")?;
+        }
+        Rule::IsTrue { value } => operand(value, "value")?,
+        Rule::All { rules } | Rule::Any { rules } => {
+            for (index, child) in rules.iter().enumerate() {
+                rule_parameters(child, &format!("{path}.rules.{index}"), depth + 1, values)?;
+            }
+        }
+        Rule::Not { rule } => rule_parameters(rule, &format!("{path}.not"), depth + 1, values)?,
+    }
+    Ok(())
 }
 
 fn merged_refs(groups: &[&Vec<String>]) -> Vec<String> {
@@ -615,6 +800,9 @@ fn map_source(
         .iter()
         .enumerate()
         .map(|(index, trade)| {
+            if report.typed_evaluation.is_some() && !trade.realized {
+                return Err("robustness_typed_open_trade_returns_unsupported".to_string());
+            }
             let pnl = trade
                 .pnl_micros
                 .ok_or_else(|| "robustness_source_trade_pnl_unavailable".to_string())?;
@@ -634,9 +822,9 @@ fn map_source(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    if trades.is_empty() {
-        return Err("robustness_source_trades_unavailable".to_string());
-    }
+    // A verified completed backtest can legitimately have no trades. Preserve
+    // that evidence so each study returns its explicit unavailable result;
+    // retrying the worker cannot create missing returns in an immutable source.
     Ok(VerifiedBacktest {
         verification: VerificationStatus::IntegrityVerifiedCompleted,
         bindings: SourceBindings {
@@ -663,18 +851,38 @@ fn map_source(
         },
         starting_equity_micros: starting_equity,
         trades,
-        equity: vec![
-            ObservedEquityPoint {
+        equity: if let Some(evidence) = report.verified_typed_series()? {
+            std::iter::once(ObservedEquityPoint {
                 sequence: 1,
                 equity_micros: starting_equity,
                 evidence_refs: refs.clone(),
-            },
-            ObservedEquityPoint {
-                sequence: 2,
-                equity_micros: report.overview.ending_equity_micros,
-                evidence_refs: refs,
-            },
-        ],
+            })
+            .chain(
+                evidence
+                    .equity
+                    .iter()
+                    .enumerate()
+                    .map(|(index, point)| ObservedEquityPoint {
+                        sequence: index as u64 + 2,
+                        equity_micros: point.equity_micros,
+                        evidence_refs: refs.clone(),
+                    }),
+            )
+            .collect()
+        } else {
+            vec![
+                ObservedEquityPoint {
+                    sequence: 1,
+                    equity_micros: starting_equity,
+                    evidence_refs: refs.clone(),
+                },
+                ObservedEquityPoint {
+                    sequence: 2,
+                    equity_micros: report.overview.ending_equity_micros,
+                    evidence_refs: refs,
+                },
+            ]
+        },
     })
 }
 
@@ -688,6 +896,11 @@ fn source_evidence_refs(manifest: &BacktestRunManifest, report: &BacktestReport)
             .iter()
             .map(|event| event.evidence_hash.clone()),
     );
+    if let Some(evidence) = &report.typed_evaluation {
+        refs.extend(evidence.evaluation_receipts.iter().cloned());
+        refs.insert(evidence.final_checkpoint_sha256.clone());
+        refs.insert(evidence.semantic_sha256.clone());
+    }
     refs.into_iter()
         .filter(|value| !value.trim().is_empty())
         .collect()

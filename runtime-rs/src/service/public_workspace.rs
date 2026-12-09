@@ -7,6 +7,13 @@ use crate::ports::{
     AuthorityContext, IdempotencyKey, ImmutablePutOutcome, ObjectScope, SideEffectContext,
     StorageExpectation, StorageWrite,
 };
+#[cfg(unix)]
+use aes_gcm::{
+    aead::{AeadInPlace, KeyInit},
+    Aes256Gcm, Nonce, Tag,
+};
+#[cfg(unix)]
+use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -254,6 +261,14 @@ impl VerifiedLocalWorkspace {
     pub(crate) fn export_file(&self, path: &Path) -> Result<Value, String> {
         write_bundle_file(self.export()?, path)
     }
+
+    pub(crate) fn backup_file(&self, destination: &Path, key: &Path) -> Result<Value, String> {
+        write_encrypted_bundle(self.export()?, destination, key)
+    }
+
+    pub(crate) fn restore_file(&self, source: &Path, key: &Path) -> Result<Value, String> {
+        read_encrypted_bundle(source, key, |bundle| self.import(bundle))
+    }
 }
 fn strategy_id(value: &Value) -> Option<&str> {
     value["strategyId"]
@@ -304,6 +319,17 @@ fn export_owned(service: &TradeAssemblyService) -> Result<PublicWorkspaceBundle,
             if !sid.is_some_and(|sid| strategy_ids.contains(sid)) {
                 continue;
             }
+        }
+        // Unpublished projection snapshots can exist durably without yet being
+        // usable research state. Preserve legacy references, but never export a
+        // projection reference before its owned proof/publication is complete.
+        if ns == "dataset_snapshots_v1"
+            && value["content"]["source"]["upstreamRefs"]
+                .get("captureProjectionId")
+                .is_some()
+            && super::dataset_projections::verify_publication_metadata(service, &value).is_err()
+        {
+            continue;
         }
         let (target, mut projected) = match ns.as_str() {
             "dataset_snapshots_v1" => (
@@ -591,7 +617,15 @@ fn validate(bundle: &PublicWorkspaceBundle) -> Result<(), String> {
                     if let Some(bytes) = entry.value[field].as_str() {
                         let parsed: Value = serde_json::from_str(bytes)
                             .map_err(|_| code("workspace_strategy_source_invalid"))?;
-                        if &parsed != spec {
+                        // RFC8785 canonical JSON writes integral floats such as
+                        // 100.0 as 100. Compare canonical identity for that field;
+                        // the retained normalized source keeps its exact value.
+                        let matches = if field == "canonicalSpecBytes" {
+                            hash(&parsed)? == expected
+                        } else {
+                            &parsed == spec
+                        };
+                        if !matches {
                             return Err(code("workspace_strategy_source_invalid"));
                         }
                     }
@@ -920,6 +954,10 @@ fn parent_directory(path: &Path) -> Result<(std::os::fd::OwnedFd, &std::ffi::OsS
 }
 #[cfg(unix)]
 pub fn read_file(path: &Path) -> Result<Vec<u8>, String> {
+    read_bounded_file(path, MAX_BUNDLE_BYTES)
+}
+#[cfg(unix)]
+fn read_bounded_file(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     use rustix::fs::{openat, Mode, OFlags};
     let (directory, filename) = parent_directory(path)?;
     let fd = openat(
@@ -938,10 +976,10 @@ pub fn read_file(path: &Path) -> Result<Vec<u8>, String> {
         return Err(code("workspace_file_invalid"));
     }
     let mut raw = Vec::new();
-    file.take((MAX_BUNDLE_BYTES + 1) as u64)
+    file.take((limit + 1) as u64)
         .read_to_end(&mut raw)
         .map_err(|_| code("workspace_file_unreadable"))?;
-    if raw.len() > MAX_BUNDLE_BYTES {
+    if raw.len() > limit {
         return Err(code("workspace_size_limit"));
     }
     Ok(raw)
@@ -956,9 +994,16 @@ pub fn export_file(service: &TradeAssemblyService, path: &Path) -> Result<Value,
 }
 #[cfg(unix)]
 fn write_bundle_file(bundle: PublicWorkspaceBundle, path: &Path) -> Result<Value, String> {
+    let raw = serde_json::to_vec(&bundle).map_err(|_| code("workspace_bundle_invalid"))?;
+    write_private_file(path, &raw)?;
+    Ok(
+        json!({"ok":true,"schema":WORKSPACE_SCHEMA,"bundleHash":bundle.bundle_hash,"entryCount":bundle.entries.len()}),
+    )
+}
+#[cfg(unix)]
+fn write_private_file(path: &Path, raw: &[u8]) -> Result<(), String> {
     use rustix::fs::{linkat, openat, unlinkat, AtFlags, Mode, OFlags};
     let (directory, filename) = parent_directory(path)?;
-    let raw = serde_json::to_vec(&bundle).map_err(|_| code("workspace_bundle_invalid"))?;
     let temporary = format!(".workspace-{:032x}.tmp", rand::random::<u128>());
     let mut temporary_created = false;
     let result = (|| {
@@ -971,7 +1016,7 @@ fn write_bundle_file(bundle: PublicWorkspaceBundle, path: &Path) -> Result<Value
         .map_err(|_| code("workspace_export_write_failed"))?;
         temporary_created = true;
         let mut file = fs::File::from(fd);
-        file.write_all(&raw)
+        file.write_all(raw)
             .and_then(|_| file.sync_all())
             .map_err(|_| code("workspace_export_write_failed"))?;
         // linkat never replaces a destination. All operations are anchored to
@@ -986,9 +1031,7 @@ fn write_bundle_file(bundle: PublicWorkspaceBundle, path: &Path) -> Result<Value
         )
         .map_err(|_| code("workspace_export_destination_exists_or_unavailable"))?;
         rustix::fs::fsync(&directory).map_err(|_| code("workspace_export_sync_failed"))?;
-        Ok(
-            json!({"ok":true,"schema":WORKSPACE_SCHEMA,"bundleHash":bundle.bundle_hash,"entryCount":bundle.entries.len()}),
-        )
+        Ok(())
     })();
     if temporary_created {
         let _ = unlinkat(&directory, temporary.as_str(), AtFlags::empty());
@@ -1002,6 +1045,137 @@ pub fn export_file(_: &TradeAssemblyService, _: &Path) -> Result<Value, String> 
 #[cfg(not(unix))]
 fn write_bundle_file(_: PublicWorkspaceBundle, _: &Path) -> Result<Value, String> {
     Err(code("workspace_file_io_unsupported"))
+}
+
+#[cfg(unix)]
+const BACKUP_HEADER: &[u8] = b"TradeAssembly workspace backup v1 AES-256-GCM\0";
+#[cfg(unix)]
+const BACKUP_NONCE_LEN: usize = 12;
+#[cfg(unix)]
+const BACKUP_TAG_LEN: usize = 16;
+
+// The key is supplied independently of the backup. Keep the explicit key
+// file format fixed and never silently substitute or regenerate a key.
+#[cfg(unix)]
+fn backup_cipher(path: &Path) -> Result<Aes256Gcm, String> {
+    use rustix::fs::{fstat, openat, Mode, OFlags};
+    use std::os::unix::fs::MetadataExt;
+    let (directory, filename) = parent_directory(path)?;
+    let owner = rustix::process::geteuid().as_raw();
+    let parent = fstat(&directory).map_err(|_| code("workspace_backup_key_invalid"))?;
+    if parent.st_uid != owner || parent.st_mode & 0o777 != 0o700 {
+        return Err(code("workspace_backup_key_invalid"));
+    }
+    let fd = openat(
+        &directory,
+        filename,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(|_| code("workspace_backup_key_unavailable"))?;
+    let file = fs::File::from(fd);
+    let metadata = file
+        .metadata()
+        .map_err(|_| code("workspace_backup_key_invalid"))?;
+    if !metadata.is_file()
+        || metadata.uid() != owner
+        || metadata.mode() & 0o777 != 0o600
+        || metadata.len() != 32
+    {
+        return Err(code("workspace_backup_key_invalid"));
+    }
+    let mut key = zeroize::Zeroizing::new(Vec::with_capacity(33));
+    file.take(33)
+        .read_to_end(&mut key)
+        .map_err(|_| code("workspace_backup_key_unavailable"))?;
+    Aes256Gcm::new_from_slice(&key).map_err(|_| code("workspace_backup_key_invalid"))
+}
+
+#[cfg(unix)]
+fn write_encrypted_bundle(
+    bundle: PublicWorkspaceBundle,
+    output: &Path,
+    key: &Path,
+) -> Result<Value, String> {
+    let cipher = backup_cipher(key)?;
+    let mut payload = zeroize::Zeroizing::new(
+        serde_json::to_vec(&bundle).map_err(|_| code("workspace_bundle_invalid"))?,
+    );
+    if payload.len() > MAX_BUNDLE_BYTES {
+        return Err(code("workspace_size_limit"));
+    }
+    let mut nonce = [0u8; BACKUP_NONCE_LEN];
+    OsRng
+        .try_fill_bytes(&mut nonce)
+        .map_err(|_| code("workspace_backup_rng_failed"))?;
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(&nonce), BACKUP_HEADER, &mut payload)
+        .map_err(|_| code("workspace_backup_encrypt_failed"))?;
+    let encrypted = [BACKUP_HEADER, &nonce, &payload, tag.as_slice()].concat();
+    write_private_file(output, &encrypted)?;
+    Ok(
+        json!({"ok":true,"schema":"tradeassembly.workspace-backup/v1","entryCount":bundle.entries.len()}),
+    )
+}
+
+#[cfg(unix)]
+fn read_encrypted_bundle(
+    input: &Path,
+    key: &Path,
+    import: impl FnOnce(&[u8]) -> Result<Value, String>,
+) -> Result<Value, String> {
+    let cipher = backup_cipher(key)?;
+    let raw = read_bounded_file(
+        input,
+        MAX_BUNDLE_BYTES + BACKUP_HEADER.len() + BACKUP_NONCE_LEN + BACKUP_TAG_LEN,
+    )?;
+    let content = raw
+        .strip_prefix(BACKUP_HEADER)
+        .filter(|value| value.len() >= BACKUP_NONCE_LEN + BACKUP_TAG_LEN)
+        .ok_or_else(|| code("workspace_backup_invalid"))?;
+    let (nonce, remaining) = content.split_at(BACKUP_NONCE_LEN);
+    let (ciphertext, tag) = remaining.split_at(remaining.len() - BACKUP_TAG_LEN);
+    let mut plaintext = zeroize::Zeroizing::new(ciphertext.to_vec());
+    cipher
+        .decrypt_in_place_detached(
+            Nonce::from_slice(nonce),
+            BACKUP_HEADER,
+            &mut plaintext,
+            Tag::from_slice(tag),
+        )
+        .map_err(|_| code("workspace_backup_authentication_failed"))?;
+    import(&plaintext)
+}
+
+#[cfg(not(unix))]
+fn write_encrypted_bundle(_: PublicWorkspaceBundle, _: &Path, _: &Path) -> Result<Value, String> {
+    Err(code("workspace_file_io_unsupported"))
+}
+
+#[cfg(not(unix))]
+fn read_encrypted_bundle(
+    _: &Path,
+    _: &Path,
+    _: impl FnOnce(&[u8]) -> Result<Value, String>,
+) -> Result<Value, String> {
+    Err(code("workspace_file_io_unsupported"))
+}
+
+pub fn backup_file(
+    service: &TradeAssemblyService,
+    destination: &Path,
+    key: &Path,
+) -> Result<Value, String> {
+    write_encrypted_bundle(export(service)?, destination, key)
+}
+
+pub fn restore_file(
+    service: &TradeAssemblyService,
+    source: &Path,
+    key: &Path,
+) -> Result<Value, String> {
+    local_process(service)?;
+    read_encrypted_bundle(source, key, |bundle| import_owned(service, bundle))
 }
 
 pub fn result_summary(service: &TradeAssemblyService, id: &str) -> Result<Value, String> {
@@ -1135,6 +1309,61 @@ mod authority_tests {
             read_file(&bundle_path).unwrap(),
             serde_json::to_vec(&workspace.export().unwrap()).unwrap()
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let backup = root.join("encrypted.backup");
+            let keys = root.join("backup-keys");
+            fs::DirBuilder::new().mode(0o700).create(&keys).unwrap();
+            let key = keys.join("backup-key");
+            write_private_file(&key, &[11; 32]).unwrap();
+            let cli = Cli::try_parse_from([
+                "tradeassembly",
+                "workspace",
+                "backup",
+                "--out",
+                backup.to_str().unwrap(),
+                "--key-file",
+                key.to_str().unwrap(),
+            ])
+            .unwrap();
+            assert_eq!(run_with_service(cli, &source, &config).await, 0);
+            let original = read_file(&bundle_path).unwrap();
+            let checked = read_encrypted_bundle(&backup, &key, |raw| {
+                assert_eq!(raw, original);
+                Ok(json!({"ok":true}))
+            })
+            .unwrap();
+            assert_eq!(checked["ok"], true);
+
+            let wrong_key = keys.join("other-key");
+            write_private_file(&wrong_key, &[22; 32]).unwrap();
+            let mut bytes = fs::read(&backup).unwrap();
+            assert!(bytes.starts_with(BACKUP_HEADER));
+            *bytes.last_mut().unwrap() ^= 1;
+            let tampered = root.join("tampered.backup");
+            write_private_file(&tampered, &bytes).unwrap();
+            for (input, key) in [(&backup, &wrong_key), (&tampered, &key)] {
+                assert_eq!(
+                    read_encrypted_bundle(input, key, |_| panic!("unauthenticated import")),
+                    Err(code("workspace_backup_authentication_failed"))
+                );
+            }
+            let mut restored_config = config.clone();
+            restored_config.database_path = Some(root.join("restored.db").display().to_string());
+            let restored = local_service(&restored_config);
+            let cli = Cli::try_parse_from([
+                "tradeassembly",
+                "workspace",
+                "restore",
+                "--from",
+                backup.to_str().unwrap(),
+                "--key-file",
+                key.to_str().unwrap(),
+            ])
+            .unwrap();
+            assert_eq!(run_with_service(cli, &restored, &restored_config).await, 0);
+        }
         for profile in ["self_hosted", "serverless"] {
             // Even a server profile with SQLite injected cannot mint the local
             // process capability. Check before any export or restore mutation.

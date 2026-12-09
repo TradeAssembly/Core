@@ -1,7 +1,7 @@
 {
   "schema_version": "apf.policy_bundle.v1",
   "bundle_id": "tradeassembly-studio-core",
-  "version": "2026-09-11.2",
+  "version": "2026-09-11.4",
   "owner": {
     "kind": "application",
     "id": "tradeassembly-studio-core"
@@ -94,6 +94,69 @@
       "rule_id": "tradeassembly-08a-capability-binding-revision-save",
       "action": "capability.binding.revision.save",
       "resource_kind": "execution_config",
+      "side_effect_class": "write",
+      "min_pep_coverage": "c3",
+      "required_decision": "allow",
+      "requires_receipt": true
+    },
+    {
+      "rule_id": "tradeassembly-option-selection-create",
+      "action": "strategy.option_selection.create",
+      "resource_kind": "strategy_option_selection",
+      "side_effect_class": "write",
+      "min_pep_coverage": "c3",
+      "required_decision": "allow",
+      "requires_receipt": true
+    },
+    {
+      "rule_id": "tradeassembly-data-capture-create",
+      "action": "strategy.data_capture.create",
+      "resource_kind": "strategy_data_capture",
+      "side_effect_class": "write",
+      "min_pep_coverage": "c3",
+      "required_decision": "allow",
+      "requires_receipt": true
+    },
+    {
+      "rule_id": "tradeassembly-selection-plan-prepare",
+      "action": "strategy.selection_plan.prepare",
+      "resource_kind": "strategy_selection_plan",
+      "side_effect_class": "write",
+      "min_pep_coverage": "c3",
+      "required_decision": "allow",
+      "requires_receipt": true
+    },
+    {
+      "rule_id": "tradeassembly-data-plan-prepare",
+      "action": "strategy.data_plan.prepare",
+      "resource_kind": "strategy_data_plan",
+      "side_effect_class": "write",
+      "min_pep_coverage": "c3",
+      "required_decision": "allow",
+      "requires_receipt": true
+    },
+    {
+      "rule_id": "tradeassembly-data-recipe-prepare",
+      "action": "strategy.data_recipe.prepare",
+      "resource_kind": "strategy_data_recipe",
+      "side_effect_class": "write",
+      "min_pep_coverage": "c3",
+      "required_decision": "allow",
+      "requires_receipt": true
+    },
+    {
+      "rule_id": "tradeassembly-data-recipe-step",
+      "action": "strategy.data_recipe.step",
+      "resource_kind": "strategy_data_recipe",
+      "side_effect_class": "write",
+      "min_pep_coverage": "c3",
+      "required_decision": "allow",
+      "requires_receipt": true
+    },
+    {
+      "rule_id": "tradeassembly-data-run-step",
+      "action": "strategy.data_run.step",
+      "resource_kind": "strategy_data_run",
       "side_effect_class": "write",
       "min_pep_coverage": "c3",
       "required_decision": "allow",
@@ -211,6 +274,60 @@
       "rule_id": "tradeassembly-20-research-monte_carlo-run",
       "action": "research.monte_carlo.run",
       "resource_kind": "research_run",
+      "side_effect_class": "write",
+      "min_pep_coverage": "c3",
+      "required_decision": "allow",
+      "requires_receipt": true
+    },
+    {
+      "rule_id": "tradeassembly-research-robustness-run",
+      "action": "research.robustness.run",
+      "resource_kind": "robustness_run",
+      "side_effect_class": "write",
+      "min_pep_coverage": "c3",
+      "required_decision": "allow",
+      "requires_receipt": true
+    },
+    {
+      "rule_id": "tradeassembly-research-robustness-read",
+      "action": "research.robustness.read",
+      "resource_kind": "robustness_run",
+      "side_effect_class": "write",
+      "min_pep_coverage": "c3",
+      "required_decision": "allow",
+      "requires_receipt": true
+    },
+    {
+      "rule_id": "tradeassembly-research-derivatives-run",
+      "action": "research.derivatives.run",
+      "resource_kind": "derivatives_analysis",
+      "side_effect_class": "write",
+      "min_pep_coverage": "c3",
+      "required_decision": "allow",
+      "requires_receipt": true
+    },
+    {
+      "rule_id": "tradeassembly-research-derivatives-read",
+      "action": "research.derivatives.read",
+      "resource_kind": "derivatives_analysis",
+      "side_effect_class": "write",
+      "min_pep_coverage": "c3",
+      "required_decision": "allow",
+      "requires_receipt": true
+    },
+    {
+      "rule_id": "tradeassembly-research-comparison-run",
+      "action": "research.comparison.run",
+      "resource_kind": "research_comparison",
+      "side_effect_class": "write",
+      "min_pep_coverage": "c3",
+      "required_decision": "allow",
+      "requires_receipt": true
+    },
+    {
+      "rule_id": "tradeassembly-research-comparison-read",
+      "action": "research.comparison.read",
+      "resource_kind": "research_comparison",
       "side_effect_class": "write",
       "min_pep_coverage": "c3",
       "required_decision": "allow",
@@ -517,6 +634,51 @@
       "rule_id": "tradeassembly-49-execution-position-lifecycle-manage",
       "action": "execution.position_lifecycle.manage",
       "resource_kind": "position_lifecycle",
+      "side_effect_class": "write",
+      "min_pep_coverage": "c3",
+      "required_decision": "allow",
+      "requires_receipt": true
+    },
+    {
+      "rule_id": "tradeassembly-data-collection-create",
+      "action": "strategy.data_collection.create",
+      "resource_kind": "strategy_data_collection",
+      "side_effect_class": "write",
+      "min_pep_coverage": "c3",
+      "required_decision": "allow",
+      "requires_receipt": true
+    },
+    {
+      "rule_id": "tradeassembly-instrument-screen-create",
+      "action": "strategy.instrument_screen.create",
+      "resource_kind": "strategy_instrument_screen",
+      "side_effect_class": "write",
+      "min_pep_coverage": "c3",
+      "required_decision": "allow",
+      "requires_receipt": true
+    },
+    {
+      "rule_id": "tradeassembly-session-schedule-prepare",
+      "action": "strategy.session_schedule.prepare",
+      "resource_kind": "strategy_session_schedule",
+      "side_effect_class": "write",
+      "min_pep_coverage": "c3",
+      "required_decision": "allow",
+      "requires_receipt": true
+    },
+    {
+      "rule_id": "tradeassembly-order-plan-manage",
+      "action": "strategy.order_plan.manage",
+      "resource_kind": "strategy_order_plan",
+      "side_effect_class": "write",
+      "min_pep_coverage": "c3",
+      "required_decision": "allow",
+      "requires_receipt": true
+    },
+    {
+      "rule_id": "tradeassembly-order-plan-submit",
+      "action": "strategy.order_plan.submit",
+      "resource_kind": "strategy_order_plan",
       "side_effect_class": "write",
       "min_pep_coverage": "c3",
       "required_decision": "allow",

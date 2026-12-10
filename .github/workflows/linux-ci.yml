@@ -4,7 +4,7 @@ name: Linux CI
 on:
   pull_request:
   push:
-    branches: ['codex/f2-browser-onboarding']
+    branches: ['main']
   workflow_dispatch:
 permissions:
   contents: read

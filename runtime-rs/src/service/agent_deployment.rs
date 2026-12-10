@@ -332,16 +332,42 @@ fn set_desired_state(
     if context.authority.account_mode != current.mode {
         return error("agent_deployment_authority_mode_mismatch");
     }
-    if let Err(code) = agent_runner::set_desired_state_with_context(
-        &service.runtime(),
-        &deployment_id,
-        desired_state,
-        &context,
-    ) {
-        return error(&code);
-    }
-    let updated = match deployment(service, &deployment_id) {
-        Ok(deployment) => deployment,
+    let transition = match request
+        .get("reachExecutionConstraint")
+        .filter(|v| !v.is_null())
+    {
+        Some(Value::String(constraint)) if constraint == "paper_only" => {
+            let Some(version) = request["reachDeploymentVersion"].as_str() else {
+                return error("agent_deployment_constraint_mismatch");
+            };
+            let Some(command_digest) = request["reachCommandDigest"].as_str() else {
+                return error("agent_deployment_constraint_mismatch");
+            };
+            agent_runner::set_paper_state_with_context(
+                &service.runtime(),
+                &deployment_id,
+                version,
+                command_digest,
+                desired_state,
+                &context,
+            )
+            .map(Some)
+        }
+        Some(_) => return error("agent_deployment_constraint_mismatch"),
+        None => agent_runner::set_desired_state_with_context(
+            &service.runtime(),
+            &deployment_id,
+            desired_state,
+            &context,
+        )
+        .map(|_| None),
+    };
+    let updated = match transition {
+        Ok(Some(deployment)) => deployment,
+        Ok(None) => match deployment(service, &deployment_id) {
+            Ok(deployment) => deployment,
+            Err(code) => return error(&code),
+        },
         Err(code) => return error(&code),
     };
     if record_lifecycle_evidence(

@@ -930,12 +930,13 @@ pub fn advance(s: &TradeAssemblyService, id: &str) -> Result<Job, String> {
         .retry
         .clone();
     ensure_queue(s, &mut j)?;
-    let lease = s.runtime().leases.acquire(
-        &format!("session-dispatch:{id}"),
-        &format!("worker:{}", j.owner_sha256),
-        now,
-        LEASE_MS,
-    )?;
+    // The same authenticated owner can dispatch the same job concurrently.
+    // A separate claimant per call keeps the original worker's fence intact.
+    let claimant = format!("session-worker:{:032x}", rand::random::<u128>());
+    let lease =
+        s.runtime()
+            .leases
+            .acquire(&format!("session-dispatch:{id}"), &claimant, now, LEASE_MS)?;
     let Some(lease) = lease else { return Ok(j) };
     let result = (|| {
         // Re-read after the fence; stale callers cannot overwrite another phase.

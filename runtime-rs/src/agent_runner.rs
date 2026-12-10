@@ -4,8 +4,8 @@
 //! a future Codex adapter receives only the opaque session reference and redacted trigger.
 
 use crate::ports::{
-    AuthorityContext, EventAppend, IdempotencyKey, ImmutablePutOutcome, LeaseClaim, OutboxRecord,
-    ServiceRuntime, SideEffectContext,
+    AuthorityContext, ComparePutOutcome, EventAppend, IdempotencyKey, ImmutablePutOutcome,
+    LeaseClaim, OutboxRecord, ServiceRuntime, SideEffectContext, StorageExpectation, StorageWrite,
 };
 use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
 use rand::{rngs::OsRng, RngCore};
@@ -669,10 +669,10 @@ pub fn put_deployment_with_context(
         return Err("agent_deployment_invalid".to_string());
     }
     let binding_digest = deployment_binding_digest(deployment);
-    if let Some(existing) = runtime
+    let previous = runtime
         .storage
-        .get_json(DEPLOYMENTS_NS, &deployment.deployment_id)?
-    {
+        .get_json(DEPLOYMENTS_NS, &deployment.deployment_id)?;
+    if let Some(existing) = &previous {
         let existing_deployment = existing
             .get("deployment")
             .cloned()
@@ -683,7 +683,7 @@ pub fn put_deployment_with_context(
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| deployment_binding_digest(&existing_deployment));
-        if existing_binding != binding_digest {
+        if existing_binding != binding_digest || existing_deployment.mode != deployment.mode {
             let has_active_run = runtime
                 .storage
                 .get_json(ACTIVE_RUNS_NS, &deployment.deployment_id)?
@@ -698,20 +698,34 @@ pub fn put_deployment_with_context(
             }
         }
     }
-    runtime.storage.put_json(
-        DEPLOYMENTS_NS,
-        &deployment.deployment_id,
-        json!({
-            "schemaVersion": SCHEMA_VERSION,
-            "kind": "AgentDeployment",
-            "orchestrator": "agent",
-            "host": "local",
-            "deployment": deployment,
-            "bindingDigest": binding_digest,
-            "credentialPosture": "customer-managed; no credential material is persisted in agent records",
-        }),
-        side_effect_context,
-    )?;
+    let replacement = json!({
+        "schemaVersion": SCHEMA_VERSION,
+        "kind": "AgentDeployment",
+        "orchestrator": "agent",
+        "host": "local",
+        "deployment": deployment,
+        "bindingDigest": binding_digest,
+        "credentialPosture": "customer-managed; no credential material is persisted in agent records",
+    });
+    let updated = if let Some(previous) = previous {
+        runtime.storage.compare_and_put_json(
+            DEPLOYMENTS_NS,
+            &deployment.deployment_id,
+            previous,
+            replacement,
+            side_effect_context,
+        )? == ComparePutOutcome::Updated
+    } else {
+        runtime.storage.put_json_if_absent(
+            DEPLOYMENTS_NS,
+            &deployment.deployment_id,
+            replacement,
+            side_effect_context,
+        )? == ImmutablePutOutcome::Created
+    };
+    if !updated {
+        return Err("agent_deployment_conflict".into());
+    }
     if let Some(schedule) = schedule {
         if runtime
             .storage
@@ -1545,6 +1559,67 @@ pub fn set_desired_state_with_context(
         .ok_or_else(|| "agent_deployment_not_found".to_string())?;
     deployment.desired_state = desired_state.to_string();
     put_deployment_with_context(runtime, &deployment, side_effect_context)
+}
+
+/// Applies a constrained command against exactly the inspected durable record.
+/// The mode and version checks and state update share one compare-and-swap.
+pub fn set_paper_state_with_context(
+    runtime: &ServiceRuntime,
+    deployment_id: &str,
+    version: &str,
+    command_digest: &str,
+    desired_state: &str,
+    context: &SideEffectContext,
+) -> Result<AgentDeployment, String> {
+    if !matches!(desired_state, "active" | "paused" | "stopped")
+        || context.authority.account_mode != "paper"
+    {
+        return Err("agent_deployment_authority_mode_mismatch".into());
+    }
+    const RECEIPTS: &str = "paper_lifecycle_receipts";
+    let key = short_hash(
+        &json!([
+            deployment_id,
+            context.authority.actor,
+            context.idempotency_key.as_str()
+        ])
+        .to_string(),
+    );
+    let binding = json!([version, command_digest, desired_state, context.authority]);
+    if let Some(receipt) = runtime.storage.get_json(RECEIPTS, &key)? {
+        if receipt["binding"] != binding {
+            return Err("agent_deployment_idempotency_conflict".into());
+        }
+        return serde_json::from_value(receipt["deployment"].clone())
+            .map_err(|_| "agent_deployment_receipt_invalid".into());
+    }
+    let previous = runtime
+        .storage
+        .get_json(DEPLOYMENTS_NS, deployment_id)?
+        .ok_or_else(|| "agent_deployment_not_found".to_string())?;
+    let mut deployment: AgentDeployment = serde_json::from_value(previous["deployment"].clone())
+        .map_err(|_| "agent_deployment_invalid".to_string())?;
+    if deployment.mode != "paper" || deployment_binding_digest(&deployment) != version {
+        return Err("agent_deployment_constraint_mismatch".into());
+    }
+    deployment.desired_state = desired_state.into();
+    let mut replacement = previous.clone();
+    replacement["deployment"] = json!(deployment);
+    let receipt = json!({"binding":binding,"deployment":deployment});
+    if runtime.storage.put_json_batch(
+        &[
+            StorageWrite::new(DEPLOYMENTS_NS, deployment_id, replacement, context.clone()),
+            StorageWrite::new(RECEIPTS, &key, receipt, context.clone()),
+        ],
+        &[
+            StorageExpectation::new(DEPLOYMENTS_NS, deployment_id, Some(previous)),
+            StorageExpectation::new(RECEIPTS, &key, None),
+        ],
+    )? != ComparePutOutcome::Updated
+    {
+        return Err("agent_deployment_conflict".into());
+    }
+    Ok(deployment)
 }
 
 pub fn deployments(runtime: &ServiceRuntime) -> Result<Vec<AgentDeployment>, String> {

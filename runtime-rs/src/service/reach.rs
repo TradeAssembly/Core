@@ -57,6 +57,7 @@ impl ConnectedReachConsumer {
             return Err(ConnectedRunnerError::invalid_contract());
         }
 
+        let accepted_digest = record.command_digest.clone();
         if record.state == ReachState::Delivered {
             let request = self.signed_request(
                 record.command.request_id.clone(),
@@ -68,7 +69,7 @@ impl ConnectedReachConsumer {
                 command_digest: record.command_digest.clone(),
             })?;
             record.validate_for(&self.node, self.clock.now_ms())?;
-            if record.state != ReachState::Accepted {
+            if record.state != ReachState::Accepted || record.command_digest != accepted_digest {
                 return Err(ConnectedRunnerError::invalid_contract());
             }
         }
@@ -151,6 +152,11 @@ impl ConnectedReachConsumer {
             return self.rejected_evidence(record, &json!({"code":"mode_invalid"}));
         }
 
+        if record.command.execution_constraint.is_some() && mode != "paper" {
+            return self
+                .rejected_evidence(record, &json!({"code":"execution_constraint_mismatch"}));
+        }
+
         let result = match record.command.operation {
             ReachOperation::Inspect => inspect,
             ReachOperation::Activate | ReachOperation::Stop => {
@@ -174,6 +180,7 @@ impl ConnectedReachConsumer {
                         "reachDeploymentVersion": record.command.deployment_version,
                         "reachAuthorityRef": record.command.authority_ref,
                         "reachCommandDigest": record.command_digest,
+                        "reachExecutionConstraint": record.command.execution_constraint,
                     }),
                 ))
             }

@@ -1393,13 +1393,44 @@ fn response(service: &TradeAssemblyService, record: &DatasetIngestionRecord) -> 
         },
         None => None,
     };
+    let completion = committed_import_receipt(record, snapshot.as_ref());
     json!({
         "status": state_name(&record.aggregate.state),
         "ingestion": record.aggregate,
         "source": record.source,
         "snapshot": snapshot,
+        "completionReceipt": completion,
         "noAdvice": true,
     })
+}
+
+// A local domain receipt, not telemetry consent or permission to export. Derive
+// it from the durable outcome on reads as well as creation so retries/restarts
+// cannot turn a UI attempt into a second completed action. No Hub dependency,
+// actor identity, source path, strategy data or network sink belongs here.
+fn committed_import_receipt(
+    record: &DatasetIngestionRecord,
+    snapshot: Option<&DatasetSnapshot>,
+) -> Option<Value> {
+    let snapshot = snapshot?;
+    if record.aggregate.state != DatasetIngestionState::Completed
+        || record.aggregate.snapshot_id.as_deref() != Some(snapshot.dataset_id.as_str())
+        || record.aggregate.request_hash != snapshot.content.source.source_request_hash
+        || record.aggregate.strategy_id != snapshot.content.strategy_id
+        || snapshot.verify().is_err()
+    {
+        return None;
+    }
+    let digest = Sha256::digest(format!(
+        "core.dataset_import_committed/v1\0{}\0{}",
+        record.aggregate.ingestion_id, snapshot.content_hash
+    ));
+    Some(json!({
+        "schema": "tradeassembly.domain_action_completion.v1",
+        "action": "dataset_import_committed",
+        "outcomeReference": format!("outcome_{:x}", digest)[..40].to_string(),
+        "occurredAtMs": record.aggregate.updated_at_ms,
+    }))
 }
 
 fn not_found() -> Value {
@@ -1761,6 +1792,9 @@ mod tests {
         let created = create(&first, body("dataset-f02-restart"));
         assert_eq!(created["status"], "completed", "{created:#}");
         assert_eq!(created["snapshot"]["rowCount"], 3);
+        let completion = created["completionReceipt"].clone();
+        assert_eq!(completion["action"], "dataset_import_committed");
+        assert_eq!(completion["outcomeReference"].as_str().unwrap().len(), 40);
         assert_eq!(
             created["snapshot"]["content"]["source"]["sourceClass"],
             "test"
@@ -1775,6 +1809,7 @@ mod tests {
         let restarted = service(&temp, source);
         let replay = create(&restarted, body("dataset-f02-restart"));
         assert_eq!(replay["status"], "completed");
+        assert_eq!(replay["completionReceipt"], completion);
         assert_eq!(
             replay["snapshot"]["datasetId"],
             created["snapshot"]["datasetId"]
@@ -1782,7 +1817,52 @@ mod tests {
         assert_eq!(list(&restarted).len(), 1);
         let ingestion_id = replay["ingestion"]["ingestionId"].as_str().expect("id");
         assert_eq!(get(&restarted, ingestion_id)["status"], "completed");
+        assert_eq!(
+            get(&restarted, ingestion_id)["completionReceipt"],
+            completion
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn completion_receipt_requires_a_committed_bound_intact_snapshot() {
+        let temp = TempDir::new().expect("temp");
+        let service = default_service(&temp);
+        let created = create(&service, body("completion-boundary"));
+        assert_eq!(created["status"], "completed", "{created:#}");
+        let id = created["ingestion"]["ingestionId"].as_str().unwrap();
+        let record = read_record(&service, id).unwrap();
+        let snapshot = service
+            .runtime()
+            .dataset_snapshots
+            .get(record.aggregate.snapshot_id.as_deref().unwrap())
+            .unwrap()
+            .unwrap();
+        let receipt = committed_import_receipt(&record, Some(&snapshot)).unwrap();
+        let fields = receipt.as_object().unwrap();
+        assert_eq!(fields.len(), 4);
+        assert_eq!(receipt["occurredAtMs"], record.aggregate.updated_at_ms);
+        assert!(!receipt.to_string().contains(id));
+        assert!(!receipt.to_string().contains(&snapshot.dataset_id));
+        assert!(!receipt.to_string().contains(&record.aggregate.strategy_id));
+        assert!(committed_import_receipt(&record, None).is_none());
+        for state in [
+            DatasetIngestionState::Requested,
+            DatasetIngestionState::Validating,
+            DatasetIngestionState::Blocked,
+            DatasetIngestionState::Failed,
+            DatasetIngestionState::Canceled,
+        ] {
+            let mut incomplete = record.clone();
+            incomplete.aggregate.state = state;
+            assert!(committed_import_receipt(&incomplete, Some(&snapshot)).is_none());
+        }
+        let mut mismatched = record.clone();
+        mismatched.aggregate.request_hash.push('x');
+        assert!(committed_import_receipt(&mismatched, Some(&snapshot)).is_none());
+        let mut corrupt = snapshot.clone();
+        corrupt.row_count += 1;
+        assert!(committed_import_receipt(&record, Some(&corrupt)).is_none());
     }
 
     #[test]

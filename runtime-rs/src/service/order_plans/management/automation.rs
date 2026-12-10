@@ -1601,12 +1601,13 @@ pub(crate) fn advance(
     };
     let now = s.runtime().clock.trusted_now_ms()?;
     let resource = format!("managed-automation:{}", state_id(&b)?);
-    let Some(lease) = s.runtime().leases.acquire(
-        &resource,
-        &format!("managed-worker:{}", job.job_id),
-        now,
-        LEASE_MS,
-    )?
+    // A durable job can be invoked concurrently. A fresh claimant prevents
+    // another invocation of the same job from renewing this worker's lease.
+    let claimant = format!("paper-order-invocation:{:032x}", rand::random::<u128>());
+    let Some(lease) = s
+        .runtime()
+        .leases
+        .acquire(&resource, &claimant, now, LEASE_MS)?
     else {
         return Ok(
             json!({"activationId":b.activation,"status":"lease_busy","nextAttemptAtMs":now.saturating_add(1000),"executionAuthorityGranted":false}),

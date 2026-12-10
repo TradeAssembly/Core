@@ -89,9 +89,10 @@ pub use plugin_package::{
 pub use plugin_sandbox::{PluginProcessSandboxPort, PluginSandboxRequest, SandboxedPluginProcess};
 pub use provider::{ProviderCapability, ProviderPort};
 pub use reach::{
-    ReachCommand, ReachFinishRequest, ReachNodeRequest, ReachNodeScope, ReachOperation, ReachPoll,
-    ReachReceipt, ReachRecord, ReachState, ReachTransitionRequest, ReachTransportPort,
-    REACH_COMMAND_SCHEMA, REACH_NODE_REQUEST_SCHEMA, REACH_RECEIPT_SCHEMA,
+    ReachCommand, ReachExecutionConstraint, ReachFinishRequest, ReachNodeRequest, ReachNodeScope,
+    ReachOperation, ReachPoll, ReachReceipt, ReachRecord, ReachState, ReachTransitionRequest,
+    ReachTransportPort, REACH_COMMAND_SCHEMA, REACH_NODE_REQUEST_SCHEMA,
+    REACH_PAPER_COMMAND_SCHEMA, REACH_RECEIPT_SCHEMA,
 };
 pub use robustness::{RobustnessImmutableWrite, RobustnessRunRepository};
 pub use storage::{

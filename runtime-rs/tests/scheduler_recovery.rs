@@ -561,3 +561,75 @@ fn outbox_append_is_idempotent_by_tick_identity() {
     );
     let _ = std::fs::remove_file(db);
 }
+
+#[test]
+fn missed_and_duplicate_wakes_do_not_duplicate_a_concurrent_claim() {
+    let state = tempfile::tempdir().unwrap();
+    let database = state.path().join("concurrent-claims.db");
+    let first = TradeAssemblyService::test_local(database.to_string_lossy());
+    let second = TradeAssemblyService::test_local(database.to_string_lossy());
+    let first = &first.runtime().scheduler;
+    let second = &second.runtime().scheduler;
+    let now = 1_000;
+    let work = ScheduledWork {
+        schedule_key: "execution:activation-race:cycle:1".into(),
+        queue: "execution-ticks".into(),
+        payload: json!({"activationId":"activation-race","cycle":1}),
+        due_at_ms: now,
+        idempotency_key: IdempotencyKey::new("concurrent-due-occurrence").unwrap(),
+        fencing_token: 0,
+    };
+    first.schedule(work.clone()).unwrap();
+    assert!(second
+        .claim_due("early", now - 1, 10, 1)
+        .unwrap()
+        .is_empty());
+
+    // No wake is delivered. Both independent connections poll durable due work.
+    let start = std::sync::Barrier::new(2);
+    let (winner, claim) = std::thread::scope(|scope| {
+        let contender = scope.spawn(|| {
+            start.wait();
+            first.claim_due("worker-a", now, 10, 1).unwrap()
+        });
+        start.wait();
+        let mut right = second.claim_due("worker-b", now, 10, 1).unwrap();
+        let mut left = contender.join().unwrap();
+        assert_eq!(left.len() + right.len(), 1);
+        match left.pop() {
+            Some(claim) => ("worker-a", claim),
+            None => ("worker-b", right.pop().unwrap()),
+        }
+    });
+    assert_eq!(claim.schedule_key, work.schedule_key);
+    assert_eq!(claim.idempotency_key, work.idempotency_key);
+    second.schedule(work.clone()).unwrap();
+    assert!(first
+        .claim_due("duplicate", now + 1, 10, 1)
+        .unwrap()
+        .is_empty());
+
+    let replacement = second
+        .claim_due("replacement", now + 10, 10, 1)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(replacement.idempotency_key, claim.idempotency_key);
+    assert!(replacement.fencing_token > claim.fencing_token);
+    assert!(first
+        .complete(&work.schedule_key, winner, claim.fencing_token, now + 10)
+        .is_err());
+    second
+        .complete(
+            &work.schedule_key,
+            "replacement",
+            replacement.fencing_token,
+            now + 10,
+        )
+        .unwrap();
+    first.schedule(work).unwrap();
+    assert!(second
+        .claim_due("late-duplicate", now + 100, 10, 1)
+        .unwrap()
+        .is_empty());
+}

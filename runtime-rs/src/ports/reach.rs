@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 
 pub const REACH_COMMAND_SCHEMA: &str = "tradeassembly.relay.reach-command/v1";
+pub const REACH_PAPER_COMMAND_SCHEMA: &str = "tradeassembly.relay.reach-command/v2";
 pub const REACH_RECEIPT_SCHEMA: &str = "tradeassembly.relay.reach-receipt/v1";
 pub const REACH_NODE_REQUEST_SCHEMA: &str = "tradeassembly.relay.reach-node-request/v1";
 const MAX_COMMAND_BYTES: usize = 32 * 1024;
@@ -19,10 +20,18 @@ pub enum ReachOperation {
     Stop,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReachExecutionConstraint {
+    PaperOnly,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReachCommand {
     pub schema: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_constraint: Option<ReachExecutionConstraint>,
     pub tenant_id: String,
     pub workspace_id: String,
     pub node_id: String,
@@ -40,10 +49,11 @@ pub struct ReachCommand {
 
 impl ReachCommand {
     pub fn validate(&self) -> Result<(), ConnectedRunnerError> {
-        if self.schema != REACH_COMMAND_SCHEMA
-            || self.issued_at_ms < 0
-            || self.expires_at_ms <= self.issued_at_ms
-        {
+        let version_valid = (self.schema == REACH_COMMAND_SCHEMA
+            && self.execution_constraint.is_none())
+            || (self.schema == REACH_PAPER_COMMAND_SCHEMA
+                && self.execution_constraint == Some(ReachExecutionConstraint::PaperOnly));
+        if !version_valid || self.issued_at_ms < 0 || self.expires_at_ms <= self.issued_at_ms {
             return Err(ConnectedRunnerError::invalid_contract());
         }
         for value in [

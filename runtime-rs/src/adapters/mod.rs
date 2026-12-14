@@ -17,6 +17,7 @@ pub mod plugin_sandbox;
 pub(crate) mod plugin_submission_failure;
 pub mod reach_data_http;
 pub mod robustness_repository;
+#[cfg(feature = "self-hosted")]
 pub mod self_hosted;
 pub mod studio_identity;
 

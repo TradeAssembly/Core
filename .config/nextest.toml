@@ -7,3 +7,8 @@
 [[profile.default.overrides]]
 filter = 'test(=adapters::external_plugin_host::tests::malformed_and_multiple_plugin_responses_are_rejected)'
 threads-required = "num-test-threads"
+
+# Reserve slots so deterministic single-tick tests own their initial tick without host-saturation preemption.
+[[profile.default.overrides]]
+filter = 'test(=public_workspace::advertised_mcp_ids_reach_real_durable_activation_and_one_bounded_paper_tick) or test(=evaluation_failure_diagnostics::scheduler_retains_owned_evaluation_causes_without_receipt_payloads)'
+threads-required = "num-test-threads"

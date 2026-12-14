@@ -547,8 +547,7 @@ pub fn get(service: &TradeAssemblyService, run_id: &str) -> ServiceResponse {
                 match report_projection(service, run_id) {
                     Ok(report) => {
                         let strategy_id = report.run.strategy_id.clone();
-                        value["report"] =
-                            serde_json::to_value(report).unwrap_or_else(|_| Value::Null);
+                        value["report"] = serde_json::to_value(report).unwrap_or(Value::Null);
                         value["navigation"] = navigation(service, run_id, &strategy_id);
                     }
                     Err(code) => return ServiceResponse::conflict(&code),
@@ -1114,7 +1113,7 @@ fn complete(
     let mut value = run_value(&runtime, completed.clone(), false, true);
     match report_projection(service, &completed.run_id) {
         Ok(report) => {
-            value["report"] = serde_json::to_value(report).unwrap_or_else(|_| Value::Null);
+            value["report"] = serde_json::to_value(report).unwrap_or(Value::Null);
             ServiceResponse::ok(value)
         }
         Err(code) => ServiceResponse::conflict(&code),

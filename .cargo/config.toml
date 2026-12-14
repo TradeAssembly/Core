@@ -1,2 +1,15 @@
 [alias]
 xtask = "run --package tradeassembly-xtask --"
+
+# Low-disk development defaults matching coordinator configuration.
+# Release/distribution profiles remain explicitly controlled.
+[build]
+jobs = 2
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false

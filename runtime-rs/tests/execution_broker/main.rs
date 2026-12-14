@@ -1,0 +1,15 @@
+mod broker_boundary_wiring;
+mod broker_current_state;
+mod broker_warden_e2e;
+mod continuous_market_release_soak;
+mod continuous_paper_execution;
+mod controlled_broker_fixture;
+mod evaluation_failure_diagnostics;
+mod execution_config_replay;
+mod execution_dashboard;
+mod execution_parity;
+mod market_session_release_soak;
+mod provider_marketdata_parity;
+mod provider_outage_fixtures;
+mod scheduler_recovery;
+mod stale_runtime_calls;

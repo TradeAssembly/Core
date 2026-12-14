@@ -1,0 +1,10 @@
+mod archive_outbox;
+mod bus_factory;
+mod dependency_failure_safety;
+mod outbox_publisher;
+mod platform_compute;
+mod platform_events;
+mod platform_storage;
+mod self_hosted_operational_conformance;
+mod service_ports;
+mod test_database_handoff;

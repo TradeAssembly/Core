@@ -16,6 +16,7 @@ pub use tradeassembly_strategy::backtest_accounting;
 pub mod backtest_contracts;
 pub mod backtest_engine;
 pub mod backtest_report;
+#[cfg(feature = "hosted-identity")]
 mod bitwarden_session;
 mod broker_order_intent;
 pub mod broker_submission;
@@ -103,4 +104,61 @@ pub mod warden_launchd;
 #[path = "../../platform/windows_private.rs"]
 pub mod windows_private;
 pub mod worker_observation;
+#[cfg(feature = "hosted-identity")]
 pub mod workos_identity;
+#[cfg(not(feature = "hosted-identity"))]
+pub mod workos_identity {
+    use crate::cli_identity::CliIdentity;
+    use crate::runtime_config::RuntimeConfig;
+
+    #[derive(Clone, Debug)]
+    pub struct WorkosAuthManager {
+        _config: RuntimeConfig,
+    }
+
+    impl WorkosAuthManager {
+        pub fn new(config: RuntimeConfig) -> Self {
+            Self { _config: config }
+        }
+
+        pub async fn login(&self) -> Result<CliIdentity, String> {
+            Err("hosted_identity_feature_disabled".into())
+        }
+
+        pub async fn login_with_browser_opener<F>(&self, _open: F) -> Result<CliIdentity, String>
+        where
+            F: FnOnce(String) -> Result<(), String>,
+        {
+            Err("hosted_identity_feature_disabled".into())
+        }
+
+        pub async fn current_identity(&self) -> Result<CliIdentity, String> {
+            Err("hosted_identity_feature_disabled".into())
+        }
+
+        pub fn logout(&self) -> Result<(), String> {
+            Err("hosted_identity_feature_disabled".into())
+        }
+
+        pub async fn access_token_for_actor(&self, _actor: &str) -> Result<String, String> {
+            Err("hosted_identity_feature_disabled".into())
+        }
+
+        pub async fn import_session(
+            &self,
+            _raw: &[u8],
+            _subject_sha256: &str,
+            _tenant_sha256: &str,
+        ) -> Result<CliIdentity, String> {
+            Err("hosted_identity_feature_disabled".into())
+        }
+
+        pub async fn migrate_to_bitwarden(&self) -> Result<(), String> {
+            Err("hosted_identity_feature_disabled".into())
+        }
+
+        pub fn migrate_to_local_file(&self, _source: &str) -> Result<(), String> {
+            Err("hosted_identity_feature_disabled".into())
+        }
+    }
+}

@@ -744,6 +744,7 @@ pub struct BootstrapSecrets {
 }
 
 impl BootstrapSecrets {
+    #[cfg_attr(not(feature = "self-hosted"), allow(dead_code))]
     fn resolve(config: &RuntimeConfig, resolver: &dyn SecretResolver) -> Result<Self, String> {
         Ok(Self {
             postgres_url: resolver.resolve(
@@ -838,15 +839,22 @@ impl RuntimeBuilder {
             }
             (_, Some(runtime)) => runtime,
             (RuntimeProfile::SelfHosted, None) => {
-                let resolver = self
-                    .secret_resolver
-                    .unwrap_or_else(|| Arc::new(EnvSecretResolver));
-                let secrets = BootstrapSecrets::resolve(&self.config, resolver.as_ref())?;
-                adapters::self_hosted::runtime_from_config_with_authority(
-                    &self.config,
-                    &secrets,
-                    self.finance_authority,
-                )?
+                #[cfg(feature = "self-hosted")]
+                {
+                    let resolver = self
+                        .secret_resolver
+                        .unwrap_or_else(|| Arc::new(EnvSecretResolver));
+                    let secrets = BootstrapSecrets::resolve(&self.config, resolver.as_ref())?;
+                    adapters::self_hosted::runtime_from_config_with_authority(
+                        &self.config,
+                        &secrets,
+                        self.finance_authority,
+                    )?
+                }
+                #[cfg(not(feature = "self-hosted"))]
+                {
+                    return Err("self_hosted_feature_disabled".to_string());
+                }
             }
             (RuntimeProfile::Serverless, None) => {
                 return Err(

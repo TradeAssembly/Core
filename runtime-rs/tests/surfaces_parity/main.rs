@@ -1,0 +1,10 @@
+mod attribution_journal_service;
+mod backend_parity;
+mod control_plane_parity;
+mod graphql_parity;
+mod http_parity;
+mod idempotency_parity;
+mod journal_frontdoor;
+mod journal_read_contract;
+mod parity_manifest;
+mod studio_contract_parity;

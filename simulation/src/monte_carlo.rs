@@ -695,36 +695,33 @@ fn assumption_ledger(assumptions: &Value) -> Value {
         .get("returnInput")
         .or_else(|| assumptions.get("return_input"))
         .cloned()
-        .unwrap_or_else(|| json!(null));
+        .unwrap_or(Value::Null);
     let volatility_input = assumptions
         .get("volatilityInput")
         .or_else(|| assumptions.get("volatility_input"))
         .cloned()
-        .unwrap_or_else(|| json!(null));
+        .unwrap_or(Value::Null);
     let correlation_input = assumptions
         .get("correlationInput")
         .or_else(|| assumptions.get("correlation_input"))
         .cloned()
-        .unwrap_or_else(|| json!(null));
-    let cadence = assumptions
-        .get("cadence")
-        .cloned()
-        .unwrap_or_else(|| json!(null));
+        .unwrap_or(Value::Null);
+    let cadence = assumptions.get("cadence").cloned().unwrap_or(Value::Null);
     let cost_assumptions = assumptions
         .get("costAssumptions")
         .or_else(|| assumptions.get("cost_assumptions"))
         .cloned()
-        .unwrap_or_else(|| json!(null));
+        .unwrap_or(Value::Null);
     let data_window = assumptions
         .get("dataWindow")
         .or_else(|| assumptions.get("data_window"))
         .cloned()
-        .unwrap_or_else(|| json!(null));
+        .unwrap_or(Value::Null);
     let source_provenance = assumptions
         .get("sourceProvenance")
         .or_else(|| assumptions.get("source_provenance"))
         .cloned()
-        .unwrap_or_else(|| json!(null));
+        .unwrap_or(Value::Null);
     let core = json!({
         "schemaVersion": MONTE_CARLO_CONTRACT_VERSION,
         "distribution": str_field_value(assumptions, "distribution", "distribution"),

@@ -4123,6 +4123,8 @@ dependencies = [
 name = "tradeassembly-sandbox-launcher"
 version = "0.2.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 

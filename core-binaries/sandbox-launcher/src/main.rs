@@ -1,8 +1,16 @@
-//! Launch the bundled Sandbox Runtime without consulting the host Node install.
+//! Native OS sandbox & cross-platform sandbox launcher for TradeAssembly.
 //!
-//! The release bundle is deliberately self-contained. Keep this launcher minimal
-//! and dependency-free: it resolves the two files from its own bundle, scrubs
-//! Node/dynamic-loader injection variables, and replaces itself with Node.
+//! Preserves `--settings <json> <executable> [args...]`, environment scrubbing,
+//! and fail-closed isolation. On macOS, executes the child directly inside an
+//! in-process Seatbelt + allowlisted loopback HTTP proxy profile (no Node.js or
+//! external npm runtime required). Linux and Windows preserve bundled launcher
+//! support.
+
+mod policy;
+#[cfg(any(target_os = "macos", test))]
+mod proxy;
+#[cfg(any(target_os = "macos", test))]
+mod seatbelt;
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -16,12 +24,14 @@ const NODE_RELATIVE: &str = "runtime/node/bin/node";
 const NODE_RELATIVE: &str = "runtime/node/bin/node.exe";
 const CLI_RELATIVE: &str = "runtime/node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js";
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BundlePaths {
     node: PathBuf,
     cli: PathBuf,
 }
 
+#[allow(dead_code)]
 fn resolve_bundle_paths(root: &Path) -> Result<BundlePaths, ()> {
     let root = root.canonicalize().map_err(|_| ())?;
     let node = contained_file(&root, &root.join(NODE_RELATIVE))?;
@@ -29,6 +39,7 @@ fn resolve_bundle_paths(root: &Path) -> Result<BundlePaths, ()> {
     Ok(BundlePaths { node, cli })
 }
 
+#[allow(dead_code)]
 fn contained_file(root: &Path, candidate: &Path) -> Result<PathBuf, ()> {
     let resolved = candidate.canonicalize().map_err(|_| ())?;
     if !resolved.starts_with(root) {
@@ -58,6 +69,7 @@ fn windows_ordinary_path(path: &Path) -> Result<PathBuf, ()> {
     Ok(PathBuf::from(ordinary))
 }
 
+#[allow(dead_code)]
 fn bundle_root(executable: &Path) -> Result<PathBuf, ()> {
     let executable = executable.canonicalize().map_err(|_| ())?;
     let bin = executable.parent().ok_or(())?;
@@ -67,6 +79,7 @@ fn bundle_root(executable: &Path) -> Result<PathBuf, ()> {
     bin.parent().map(Path::to_path_buf).ok_or(())
 }
 
+#[allow(dead_code)]
 fn forwarded_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
     args.into_iter().collect()
 }
@@ -161,6 +174,79 @@ fn scrubbed_environment(command: &mut Command) -> Result<(), ()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
+struct ParsedInvocation {
+    settings: PathBuf,
+    executable: PathBuf,
+    args: Vec<OsString>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_invocation(args: &[OsString]) -> Result<ParsedInvocation, String> {
+    if args.len() < 4 || args[1].as_os_str() != OsStr::new("--settings") {
+        return Err("usage: tradeassembly-sandbox --settings <json> <executable> [args...]".into());
+    }
+    let settings = PathBuf::from(&args[2]);
+    let executable = PathBuf::from(&args[3]);
+    if !executable.is_file() {
+        return Err("target executable unavailable".into());
+    }
+    Ok(ParsedInvocation {
+        settings,
+        executable,
+        args: args[4..].to_vec(),
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn build_macos_command(
+    invocation: &ParsedInvocation,
+) -> Result<(Command, Option<proxy::AllowlistProxy>), String> {
+    let policy = policy::ValidatedPolicy::from_file(&invocation.settings)?;
+    let proxy = if policy.needs_proxy() {
+        Some(proxy::AllowlistProxy::start(policy.clone()).map_err(|_| "proxy startup failed")?)
+    } else {
+        None
+    };
+    let profile =
+        seatbelt::build_profile(&policy, proxy.as_ref().map(proxy::AllowlistProxy::port))?;
+    let mut command = Command::new("/usr/bin/sandbox-exec");
+    command
+        .arg("-p")
+        .arg(profile)
+        .arg("--")
+        .arg(&invocation.executable)
+        .args(&invocation.args);
+    scrubbed_environment(&mut command).map_err(|_| "environment scrub failed".to_string())?;
+    if let Some(ref active_proxy) = proxy {
+        let proxy_url = format!("http://127.0.0.1:{}", active_proxy.port());
+        command.env("HTTP_PROXY", &proxy_url);
+        command.env("HTTPS_PROXY", &proxy_url);
+        command.env("http_proxy", &proxy_url);
+        command.env("https_proxy", &proxy_url);
+        command.env("ALL_PROXY", &proxy_url);
+        command.env("NO_PROXY", "");
+        command.env("no_proxy", "");
+    }
+    Ok((command, proxy))
+}
+
+#[cfg(target_os = "macos")]
+fn run_macos(args: Vec<OsString>) -> Result<ExitCode, String> {
+    let invocation = parse_invocation(&args)?;
+    let (mut command, proxy) = build_macos_command(&invocation)?;
+    let status = command
+        .status()
+        .map_err(|_| "sandbox-exec spawn failed".to_string())?;
+    drop(proxy);
+    Ok(status
+        .code()
+        .and_then(|code| u8::try_from(code).ok())
+        .map(ExitCode::from)
+        .unwrap_or(ExitCode::FAILURE))
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn bundled_command(args: Vec<OsString>) -> Result<Command, ()> {
     let executable = std::env::current_exe().map_err(|_| ())?;
     let root = bundle_root(&executable)?;
@@ -194,7 +280,7 @@ fn bundled_command(args: Vec<OsString>) -> Result<Command, ()> {
     Ok(command)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 fn exec_bundled(args: Vec<OsString>) -> Result<(), ()> {
     use std::os::unix::process::CommandExt;
     let mut command = bundled_command(args)?;
@@ -203,7 +289,18 @@ fn exec_bundled(args: Vec<OsString>) -> Result<(), ()> {
     Err(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn main() -> ExitCode {
+    match run_macos(std::env::args_os().collect()) {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("tradeassembly-sandbox: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn main() -> ExitCode {
     if exec_bundled(std::env::args_os().collect()).is_err() {
         eprintln!("tradeassembly-sandbox: bundled runtime unavailable");
@@ -336,5 +433,219 @@ mod tests {
             .get_envs()
             .any(|(name, value)| name == "PATH"
                 && value != Some(OsStr::new("fixture-untrusted-path"))));
+    }
+
+    #[test]
+    fn proxy_policy_rejects_private_and_metadata_ips() {
+        use std::net::{IpAddr, Ipv4Addr};
+        let policy = policy::ValidatedPolicy::from_settings(policy::SandboxSettings {
+            network: policy::NetworkPolicy {
+                allowed_domains: vec!["example.com".into(), "127.0.0.1".into()],
+                denied_domains: vec!["blocked.example.com".into()],
+                allow_unix_sockets: vec![],
+                allow_local_binding: true,
+            },
+            filesystem: Default::default(),
+            allow_apple_events: false,
+        })
+        .unwrap();
+        assert!(policy.is_host_allowed("example.com"));
+        assert!(!policy.is_host_allowed("blocked.example.com"));
+        assert!(!policy.is_ip_allowed("example.com", IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
+        assert!(!policy.is_ip_allowed("example.com", IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
+        assert!(!policy.is_ip_allowed("example.com", IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200))));
+        assert!(policy.is_ip_allowed("example.com", IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))));
+        assert!(policy.is_ip_allowed("127.0.0.1", IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+        assert!(!policy.is_ip_allowed("example.com", IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+    }
+
+    #[cfg(target_os = "macos")]
+    mod macos_seatbelt_tests {
+        use super::*;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn make_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+            let p = dir.join(name);
+            fs::write(&p, body).unwrap();
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+            p
+        }
+
+        fn write_settings(dir: &Path, value: serde_json::Value) -> PathBuf {
+            let path = dir.join("settings.json");
+            fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+            path
+        }
+
+        #[test]
+        fn seatbelt_preserves_arguments_and_metacharacters() {
+            let tmp = tempdir().unwrap();
+            let settings = write_settings(
+                tmp.path(),
+                serde_json::json!({
+                    "network": { "allowedDomains": [], "deniedDomains": [], "allowUnixSockets": [], "allowLocalBinding": false },
+                    "filesystem": { "denyRead": [], "allowRead": [], "allowWrite": [], "denyWrite": [] },
+                    "allowAppleEvents": false
+                }),
+            );
+            let invocation = ParsedInvocation {
+                settings,
+                executable: PathBuf::from("/bin/echo"),
+                args: vec![OsString::from("two words; $HOME && 'single' \"double\"")],
+            };
+            let (mut cmd, proxy) = build_macos_command(&invocation).unwrap();
+            let out = cmd.output().unwrap();
+            drop(proxy);
+            assert!(
+                out.status.success(),
+                "stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim_end(),
+                "two words; $HOME && 'single' \"double\""
+            );
+        }
+
+        #[test]
+        fn seatbelt_enforces_nested_read_and_write_rules() {
+            let tmp = tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let denied_dir = root.join("home");
+            let allowed_sub = denied_dir.join("plugin");
+            let write_ok = root.join("writable");
+            let write_blocked = write_ok.join("sealed");
+            fs::create_dir_all(&allowed_sub).unwrap();
+            fs::create_dir_all(&write_blocked).unwrap();
+            fs::write(denied_dir.join("secret.txt"), "top-secret").unwrap();
+            fs::write(allowed_sub.join("plugin.txt"), "plugin-ok").unwrap();
+            let probe = make_script(
+                &root,
+                "fs_probe.sh",
+                &format!(
+                    "#!/bin/sh\nset -e\ncat \"{}\" >/dev/null\nif cat \"{}\" >/dev/null 2>&1; then exit 11; fi\necho ok > \"{}/out.txt\"\nif (echo bad > \"{}/nope.txt\") 2>/dev/null; then exit 12; fi\n",
+                    allowed_sub.join("plugin.txt").display(),
+                    denied_dir.join("secret.txt").display(),
+                    write_ok.display(),
+                    write_blocked.display(),
+                ),
+            );
+            let settings = write_settings(
+                &root,
+                serde_json::json!({
+                    "network": { "allowedDomains": [], "deniedDomains": [], "allowUnixSockets": [], "allowLocalBinding": false },
+                    "filesystem": {
+                        "denyRead": [denied_dir],
+                        "allowRead": [allowed_sub],
+                        "allowWrite": [write_ok],
+                        "denyWrite": [write_blocked]
+                    },
+                    "allowAppleEvents": false
+                }),
+            );
+            let (mut cmd, proxy) = build_macos_command(&ParsedInvocation {
+                settings,
+                executable: probe,
+                args: vec![],
+            })
+            .unwrap();
+            let out = cmd.output().unwrap();
+            drop(proxy);
+            assert!(
+                out.status.success(),
+                "fs sandbox failed (code {:?}): {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                fs::read_to_string(write_ok.join("out.txt")).unwrap().trim(),
+                "ok"
+            );
+            assert!(!write_blocked.join("nope.txt").exists());
+        }
+
+        #[test]
+        fn seatbelt_denies_undeclared_direct_network_and_routes_allowlisted_proxy_traffic() {
+            let tmp = tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+
+            // 1. Direct connection without allowedDomains fails closed.
+            let listener1 = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener1.set_nonblocking(true).unwrap();
+            let addr1 = listener1.local_addr().unwrap();
+            let deny_script = make_script(
+                &root,
+                "deny_net.sh",
+                &format!("#!/bin/sh\nexec /usr/bin/curl --silent --show-error --max-time 1 http://{addr1}/\n"),
+            );
+            let deny_settings = write_settings(
+                &root,
+                serde_json::json!({
+                    "network": { "allowedDomains": [], "deniedDomains": [], "allowUnixSockets": [], "allowLocalBinding": false },
+                    "filesystem": { "denyRead": [], "allowRead": [], "allowWrite": [], "denyWrite": [] },
+                    "allowAppleEvents": false
+                }),
+            );
+            let (mut deny_cmd, deny_proxy) = build_macos_command(&ParsedInvocation {
+                settings: deny_settings,
+                executable: deny_script,
+                args: vec![],
+            })
+            .unwrap();
+            let deny_out = deny_cmd.output().unwrap();
+            drop(deny_proxy);
+            assert!(!deny_out.status.success());
+            assert!(
+                listener1.accept().is_err(),
+                "undeclared loopback request escaped sandbox"
+            );
+
+            // 2. Allowlisted loopback traffic succeeds through proxy while non-allowlisted host is denied (403).
+            let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr2 = listener2.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut conn, _) = listener2.accept().unwrap();
+                let mut buf = [0u8; 512];
+                let _ = conn.read(&mut buf);
+                conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .unwrap();
+            });
+            let proxy_script = make_script(
+                &root,
+                "proxy_net.sh",
+                &format!(
+                    "#!/bin/sh\nset -e\nRESP=$(/usr/bin/curl --fail --silent --show-error --max-time 3 http://{addr2}/ok)\n[ \"$RESP\" = \"ok\" ]\nif /usr/bin/curl --fail --silent --max-time 2 http://denied.example/ >/dev/null 2>&1; then exit 22; fi\n"
+                ),
+            );
+            let allow_settings = write_settings(
+                &root,
+                serde_json::json!({
+                    "network": { "allowedDomains": ["127.0.0.1"], "deniedDomains": [], "allowUnixSockets": [], "allowLocalBinding": true },
+                    "filesystem": { "denyRead": [], "allowRead": [], "allowWrite": [], "denyWrite": [] },
+                    "allowAppleEvents": false
+                }),
+            );
+            let (mut allow_cmd, allow_proxy) = build_macos_command(&ParsedInvocation {
+                settings: allow_settings,
+                executable: proxy_script,
+                args: vec![],
+            })
+            .unwrap();
+            let allow_out = allow_cmd.output().unwrap();
+            drop(allow_proxy);
+            server.join().unwrap();
+            assert!(
+                allow_out.status.success(),
+                "proxy test failed (code {:?}): {}",
+                allow_out.status.code(),
+                String::from_utf8_lossy(&allow_out.stderr)
+            );
+        }
     }
 }

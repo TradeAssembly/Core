@@ -9,5 +9,9 @@ license-file = "../../LICENSE"
 name = "tradeassembly-sandbox"
 path = "src/main.rs"
 
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
 [dev-dependencies]
 tempfile = "3"

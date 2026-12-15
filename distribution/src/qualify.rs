@@ -298,8 +298,8 @@ pub fn qualify(
     cargo_test(
         &source,
         "tradeassembly-runtime",
-        "packaged_sandbox",
-        "packaged_sandbox_runs_and_denies_files_and_network_without_host_node",
+        "plugins_agents_mcp",
+        "packaged_sandbox::packaged_sandbox_runs_and_denies_files_and_network_without_host_node",
         "1 passed",
         &env,
         &out.join("sandbox.log"),
@@ -329,8 +329,8 @@ pub fn qualify(
         cargo_test(
             &source,
             "tradeassembly-runtime",
-            "alpaca_submission_sandbox",
-            "",
+            "plugins_agents_mcp",
+            "alpaca_submission_sandbox::",
             "2 passed",
             &env,
             &out.join("alpaca-submission-sandbox.log"),

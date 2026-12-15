@@ -153,10 +153,14 @@ workspace exports do not include these execution-authority checkpoints.
 `tradeassembly-strategy` owns StrategySpec, strategy evaluation and backtest
 accounting. `tradeassembly-simulation` owns Monte Carlo and robustness algorithms.
 The runtime re-exports their existing module paths; wire formats and numerical
-behavior are unchanged. `tradeassembly-core-binaries` owns the five executable
-targets and their compiled revision; runtime/domain libraries do not embed Git
-identity. Startup installs one immutable process identity, and legal receipt
-verification fails closed without it. Exact receipt/replay bindings remain.
+behavior are unchanged. `tradeassembly-core-binaries` owns the executable targets (`tradeassembly` multi-call binary with `argv[0]` symlink dispatch for `tradeassembly-core-runner`, `tradeassembly-connected-runner`, and `tradeassembly-reach-node`, plus `core-binaries/sandbox-launcher`'s `tradeassembly-sandbox`) and their compiled revision; runtime/domain libraries do not embed Git identity. Startup installs one immutable process identity, and legal receipt verification fails closed without it. Exact receipt/replay bindings remain.
+
+## Current Runtime Architecture (Dec 2026 Rearchitecture)
+
+- **Multi-call binary & size profile**: `tradeassembly` unifies CLI, HTTP/GraphQL server, MCP stdio, execution/connected runner, and Reach client modes (`25.79 MB` full / `22.26 MB` `--no-default-features` stripped under `[profile.release-small]`), paired with zero-DB CLI contract/demo/plugin helpers (`contract-metadata`, `contract-verify-mutation`, `ai-draft`, `demo-runner-list`, `demo-runner-run`, `plugins providers`).
+- **Hand-written GraphQL & opt-out feature gates**: `async-graphql` was removed in favor of Core's direct operation router at `/graphql`. Optional subsystems sit behind default-enabled features (`self-hosted`, `legacy-keyring`, `hosted-identity`, `pq-receipts`).
+- **Native macOS OS sandbox**: `core-binaries/sandbox-launcher` (`tradeassembly-sandbox`, `466,768 B` stripped under `release-small`) enforces macOS `/usr/bin/sandbox-exec` Seatbelt filesystem isolation + an in-process Rust loopback HTTP/HTTPS domain-allowlisting proxy directly (requiring no Node or `packaging/sandbox/node_modules` on macOS; Linux and Windows retain the bundled SRT launcher path).
+- **Consolidated test suite**: 92 legacy integration crates are consolidated into 9 domain binaries (`31` nextest suites) plus a BTC/USD reference round-trip regression suite (`strategy/tests/reference_btc_roundtrip.rs`, `runtime-rs/tests/strategy_backtest/reference_btc_roundtrip.rs`).
 
 The default xtask has no runtime dependency. It delegates `plugin-contract` and
 `bundle-local` to `tradeassembly-runtime-tools`, preserving real implementations.

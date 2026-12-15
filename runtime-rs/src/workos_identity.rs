@@ -370,10 +370,17 @@ impl WorkosAuthManager {
         if self.config.oidc_session_store == "file" {
             return LocalWorkosStore::new(&self.config).delete();
         }
-        let entry = self.keyring_entry()?;
-        match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(_) => Err("oidc_session_store_unavailable".to_string()),
+        #[cfg(feature = "legacy-keyring")]
+        {
+            let entry = self.keyring_entry()?;
+            match entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                Err(_) => Err("oidc_session_store_unavailable".to_string()),
+            }
+        }
+        #[cfg(not(feature = "legacy-keyring"))]
+        {
+            Err("legacy_keyring_feature_disabled".to_string())
         }
     }
 
@@ -594,9 +601,12 @@ impl WorkosAuthManager {
             }
             store.save(&raw)?;
         } else {
+            #[cfg(feature = "legacy-keyring")]
             self.keyring_entry()?
                 .set_password(&raw)
                 .map_err(|_| "oidc_session_store_unavailable".to_string())?;
+            #[cfg(not(feature = "legacy-keyring"))]
+            return Err("legacy_keyring_feature_disabled".to_string());
         }
         Ok(())
     }
@@ -620,18 +630,25 @@ impl WorkosAuthManager {
 
     /// Explicit copy-and-verify migration. The legacy entry is never deleted.
     pub async fn migrate_to_bitwarden(&self) -> Result<(), String> {
-        if self.config.oidc_profile != "workos" || self.config.oidc_session_store != "keyring" {
-            return Err("workos_migration_source_invalid".into());
+        #[cfg(not(feature = "legacy-keyring"))]
+        {
+            Err("legacy_keyring_feature_disabled".into())
         }
-        self.current_identity().await?;
-        let _lock = self.session_lock()?;
-        let raw = self
-            .keyring_entry()?
-            .get_password()
-            .map_err(|_| "oidc_session_required".to_string())?;
-        let _: WorkosSession =
-            serde_json::from_str(&raw).map_err(|_| "oidc_session_invalid".to_string())?;
-        self.bitwarden_store().migrate(&raw)
+        #[cfg(feature = "legacy-keyring")]
+        {
+            if self.config.oidc_profile != "workos" || self.config.oidc_session_store != "keyring" {
+                return Err("workos_migration_source_invalid".into());
+            }
+            self.current_identity().await?;
+            let _lock = self.session_lock()?;
+            let raw = self
+                .keyring_entry()?
+                .get_password()
+                .map_err(|_| "oidc_session_required".to_string())?;
+            let _: WorkosSession =
+                serde_json::from_str(&raw).map_err(|_| "oidc_session_invalid".to_string())?;
+            self.bitwarden_store().migrate(&raw)
+        }
     }
 
     /// Explicitly copy a legacy vault record into the default local file.
@@ -649,10 +666,13 @@ impl WorkosAuthManager {
             Err(code) => return Err(code),
         };
         let raw = match source {
+            #[cfg(feature = "legacy-keyring")]
             "keyring" => self
                 .keyring_entry()?
                 .get_password()
                 .map_err(|_| "oidc_session_required")?,
+            #[cfg(not(feature = "legacy-keyring"))]
+            "keyring" => return Err("legacy_keyring_feature_disabled".into()),
             "bitwarden" => self
                 .bitwarden_store()
                 .load()
@@ -690,6 +710,7 @@ impl WorkosAuthManager {
         Ok(())
     }
 
+    #[cfg(feature = "legacy-keyring")]
     fn keyring_entry(&self) -> Result<keyring::Entry, String> {
         keyring::Entry::new("tradeassembly-workos", &self.session_account())
             .map_err(|_| "oidc_session_store_unavailable".to_string())
@@ -701,9 +722,16 @@ impl WorkosAuthManager {
         } else if self.config.oidc_session_store == "file" {
             LocalWorkosStore::new(&self.config).load()?
         } else {
-            self.keyring_entry()?
-                .get_password()
-                .map_err(|_| "oidc_session_required".to_string())?
+            #[cfg(feature = "legacy-keyring")]
+            {
+                self.keyring_entry()?
+                    .get_password()
+                    .map_err(|_| "oidc_session_required".to_string())?
+            }
+            #[cfg(not(feature = "legacy-keyring"))]
+            {
+                return Err("legacy_keyring_feature_disabled".to_string());
+            }
         };
         serde_json::from_str(&raw).map_err(|_| "oidc_session_invalid".to_string())
     }
@@ -1552,7 +1580,13 @@ mod tests {
         #[cfg(unix)]
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut config = RuntimeConfig::local(":memory:");
-        config.oidc_session_path = root.path().join("session.bin").display().to_string();
+        config.oidc_session_path = root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("session.bin")
+            .display()
+            .to_string();
         let first = WorkosAuthManager::new(config.clone());
         let second = WorkosAuthManager::new(config);
         let held = first.session_lock().unwrap();
@@ -2007,6 +2041,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "legacy-keyring")]
     #[test]
     #[ignore = "requires desktop OS credential store"]
     fn native_keyring_round_trip_uses_os_store() {

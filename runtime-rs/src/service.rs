@@ -4155,7 +4155,6 @@ impl TradeAssemblyService {
         // Export remains a protected action, but an implicit retry must observe
         // a newly completed run instead of replaying a cached pre-completion error.
         // Explicit caller idempotency keys keep their existing replay semantics.
-        let mut arguments = arguments;
         if name == "tradeassembly.strategy.draft.select_node"
             && arguments.get("idempotency_key").is_none()
             && arguments.get("idempotencyKey").is_none()

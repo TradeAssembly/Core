@@ -4,6 +4,7 @@ members = [
   "strategy",
   "simulation",
   "core-binaries",
+  "core-binaries/sandbox-launcher",
   "runtime-tools",
   "distribution",
   "identity-sdk",
@@ -17,3 +18,11 @@ members = [
 # Keep SHA throughput realistic without caching trust or extending data TTLs.
 [profile.dev.package."sha2@0.10.9"]
 opt-level = 3
+
+[profile.release-small]
+inherits = "release"
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

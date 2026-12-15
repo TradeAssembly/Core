@@ -66,10 +66,18 @@ impl IdentityBootstrap {
 
     /// Start login and return immediately. Existing encrypted sessions win.
     pub async fn start(&self) -> Result<Value, String> {
-        self.start_with_browser_opener(|authorization_url| {
-            webbrowser::open(&authorization_url).map_err(|_| "oidc_browser_open_failed".to_string())
-        })
-        .await
+        #[cfg(feature = "hosted-identity")]
+        {
+            self.start_with_browser_opener(|authorization_url| {
+                webbrowser::open(&authorization_url)
+                    .map_err(|_| "oidc_browser_open_failed".to_string())
+            })
+            .await
+        }
+        #[cfg(not(feature = "hosted-identity"))]
+        {
+            Err("hosted_identity_feature_disabled".to_string())
+        }
     }
 
     /// Keep the same PKCE callback flow but let the caller choose its browser.

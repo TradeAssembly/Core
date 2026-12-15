@@ -240,6 +240,36 @@ pub enum Command {
         #[command(subcommand)]
         command: AgentCommand,
     },
+    /// Inspect documented HTTP routes, GraphQL operations, and version constants (read-only).
+    ContractMetadata,
+    /// Verify one GraphQL mutation envelope against Warden authority definitions (read-only).
+    ContractVerifyMutation {
+        #[arg(long)]
+        operation_name: String,
+        #[arg(long)]
+        field: String,
+        #[arg(long, default_value = "{}")]
+        variables_json: String,
+    },
+    /// Generate a strategy draft payload from an AI gateway config or deterministic stub.
+    AiDraft {
+        #[arg(long)]
+        brief: String,
+        #[arg(long, default_value = "crypto")]
+        market: String,
+        #[arg(long, default_value = "intraday")]
+        horizon: String,
+    },
+    /// List deterministic in-memory demo descriptors without database or Warden state.
+    DemoRunnerList {
+        #[arg(long, default_value_t = false)]
+        all: bool,
+    },
+    /// Execute a deterministic in-memory demo without database or Warden state.
+    DemoRunnerRun {
+        #[arg(long)]
+        demo_id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -367,6 +397,68 @@ pub fn run_installation_command(cli: &Cli) -> Option<i32> {
                     })
             }
         }),
+        Command::ContractMetadata => Ok(json!({
+            "graphqlOperations": crate::service::GRAPHQL_OPERATIONS,
+            "routes": crate::http::documented_routes(),
+            "wardenRequiredVersion": crate::finance_authority::REQUIRED_WARDEN_SERVICE_VERSION,
+            "localSchemaVersion": crate::adapters::local::schema::LOCAL_SCHEMA_VERSION,
+        })),
+        Command::ContractVerifyMutation {
+            operation_name,
+            field,
+            variables_json,
+        } => {
+            let parsed_variables = serde_json::from_str::<Value>(variables_json)
+                .map_err(|_| "invalid_variables_json".to_string())
+                .and_then(|variables| {
+                    let envelope = crate::control_plane::graphql_envelope(&json!({
+                        "operationName": operation_name,
+                        "query": format!("mutation {operation_name} {{ {field} }}"),
+                        "variables": variables,
+                    }))?;
+                    let warden_action = if envelope.side_effect_class == "read" {
+                        None
+                    } else {
+                        Some(crate::finance_authority::authority_definition(&envelope)?.action)
+                    };
+                    Ok(json!({
+                        "commandName": envelope.command_name,
+                        "sideEffectClass": envelope.side_effect_class,
+                        "wardenAction": warden_action,
+                    }))
+                });
+            parsed_variables
+        }
+        Command::AiDraft {
+            brief,
+            market,
+            horizon,
+        } => {
+            let config = crate::ai::load_ai_gateway_config();
+            crate::ai::strategy_draft_payload(&config, brief, market, horizon)
+        }
+        Command::DemoRunnerList { all } => {
+            let demos = if *all {
+                demos::demo_descriptors()
+            } else {
+                demos::runnable_demo_descriptors()
+            };
+            Ok(json!({
+                "demos": demos.into_iter().map(|demo| json!({
+                    "id": demo.id,
+                    "title": demo.title,
+                    "summary": demo.summary,
+                    "asset_classes": demo.asset_classes,
+                    "proof": demo.proof,
+                    "requires_credentials": demo.requires_credentials,
+                    "live_capable": demo.live_capable,
+                    "excluded_reason": demo.excluded_reason,
+                })).collect::<Vec<_>>()
+            }))
+        }
+        Command::DemoRunnerRun { demo_id } => demos::DemoRunner
+            .run(demo_id)
+            .and_then(|result| serde_json::to_value(result).map_err(|e| e.to_string())),
         _ => return None,
     };
     let (code, payload) = match result {
@@ -864,6 +956,7 @@ pub enum DemoCommand {
 #[derive(Subcommand)]
 pub enum PluginCommand {
     Status,
+    Providers,
     InstallDefault(PluginDefaultInstallArgs),
     Install(PluginPackageArgs),
     Create(PluginCreateArgs),
@@ -1240,7 +1333,13 @@ pub async fn run_with_service(
 ) -> i32 {
     let identity_manager = CliIdentityManager::new(config.clone());
     match cli.command {
-        Command::Setup { .. } | Command::Policy { .. } => {
+        Command::Setup { .. }
+        | Command::Policy { .. }
+        | Command::ContractMetadata
+        | Command::ContractVerifyMutation { .. }
+        | Command::AiDraft { .. }
+        | Command::DemoRunnerList { .. }
+        | Command::DemoRunnerRun { .. } => {
             eprintln!("installation commands must run before service initialization");
             2
         }
@@ -2641,6 +2740,11 @@ fn execute_command_with_agent(
                     .handle_http_from_source("cli", "GET", "/plugins/instances", json!({}))
                     .body
             }
+            PluginCommand::Providers => {
+                service
+                    .handle_http_from_source("cli", "POST", "/product/plugins/providers", json!({}))
+                    .body
+            }
             PluginCommand::InstallDefault(args) => install_default_external_plugin(service, args),
             PluginCommand::Install(args) => {
                 service
@@ -3190,7 +3294,12 @@ fn execute_command_with_agent(
         | Command::Policy { .. }
         | Command::Api { .. }
         | Command::Mcp { .. }
-        | Command::Auth { .. } => unreachable!(),
+        | Command::Auth { .. }
+        | Command::ContractMetadata
+        | Command::ContractVerifyMutation { .. }
+        | Command::AiDraft { .. }
+        | Command::DemoRunnerList { .. }
+        | Command::DemoRunnerRun { .. } => unreachable!(),
     }
 }
 
@@ -3949,6 +4058,11 @@ fn command_name(command: &Command) -> &'static str {
         Command::Execution { .. } => "execution",
         Command::Events { .. } => "events",
         Command::Agent { .. } => "agent",
+        Command::ContractMetadata => "contract-metadata",
+        Command::ContractVerifyMutation { .. } => "contract-verify-mutation",
+        Command::AiDraft { .. } => "ai-draft",
+        Command::DemoRunnerList { .. } => "demo-runner-list",
+        Command::DemoRunnerRun { .. } => "demo-runner-run",
     }
 }
 

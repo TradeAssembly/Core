@@ -10,24 +10,15 @@ build = "build.rs"
 name = "tradeassembly"
 path = "src/bin/tradeassembly.rs"
 
-[[bin]]
-name = "tradeassembly-core-runner"
-path = "src/bin/tradeassembly_core_runner.rs"
+[features]
+default = ["full"]
+full = ["tradeassembly-runtime/default"]
 
-[[bin]]
-name = "tradeassembly-connected-runner"
-path = "src/bin/tradeassembly_connected_runner.rs"
-
-[[bin]]
-name = "tradeassembly-reach-node"
-path = "src/bin/tradeassembly_reach_node.rs"
-
-[[bin]]
-name = "tradeassembly-sandbox"
-path = "src/bin/tradeassembly_sandbox.rs"
+[package.metadata.cargo-machete]
+ignored = ["serde"]
 
 [dependencies]
-tradeassembly-runtime = { path = "../runtime-rs" }
+tradeassembly-runtime = { path = "../runtime-rs", default-features = false }
 aes-gcm = "0.10"
 axum = "0.8"
 base64 = "0.22"

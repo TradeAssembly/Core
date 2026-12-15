@@ -297,6 +297,33 @@ pub fn resolve_sandbox_command(configured: &str) -> PathBuf {
     if configured != "srt" {
         return PathBuf::from(configured);
     }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                for dir in [Some(parent), parent.parent()].into_iter().flatten() {
+                    let candidate = dir.join("tradeassembly-sandbox");
+                    if candidate.is_file() {
+                        return candidate;
+                    }
+                }
+            }
+        }
+        #[cfg(debug_assertions)]
+        {
+            if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR") {
+                let candidate = PathBuf::from(target_dir).join("debug/tradeassembly-sandbox");
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+            let workspace_debug = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../target/debug/tradeassembly-sandbox");
+            if workspace_debug.is_file() {
+                return workspace_debug;
+            }
+        }
+    }
     #[cfg(debug_assertions)]
     {
         let source_tree = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

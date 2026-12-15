@@ -1,20 +1,33 @@
 // Copyright (c) 2026 OptionLab LLC. All rights reserved.
 
-use crate::runtime_config::{EnvSecretResolver, RuntimeConfig, SecretResolver};
+use crate::runtime_config::RuntimeConfig;
+#[cfg(feature = "hosted-identity")]
+use crate::runtime_config::{EnvSecretResolver, SecretResolver};
 use crate::{ports::IdentityClaims, service::TradeAssemblyService};
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+#[cfg(any(test, feature = "hosted-identity"))]
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+#[cfg(not(any(test, feature = "hosted-identity")))]
+use std::fs;
+#[cfg(any(test, feature = "hosted-identity"))]
 use std::fs::{self, OpenOptions};
+#[cfg(any(test, feature = "hosted-identity"))]
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "hosted-identity")]
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(feature = "hosted-identity")]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(feature = "hosted-identity")]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(feature = "hosted-identity")]
 use tokio::net::TcpListener;
+#[cfg(feature = "hosted-identity")]
 use tradeassembly_identity_sdk::{
     AuthorizationCallback, AuthorizationGrant, MemoryPendingAuthorizationStore, OidcClientConfig,
     OidcProviderPort, OidcService, SecretString, SystemClock,
@@ -23,6 +36,7 @@ use url::Url;
 
 const SESSION_VERSION: u8 = 1;
 const SESSION_AAD: &[u8] = b"tradeassembly.auth-oidc-session.v1";
+#[cfg(feature = "hosted-identity")]
 const MAX_CALLBACK_BYTES: usize = 8_192;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -87,10 +101,18 @@ impl CliIdentityManager {
                 .login()
                 .await;
         }
-        self.login_with_browser_opener(|authorization_url| {
-            webbrowser::open(&authorization_url).map_err(|_| "oidc_browser_open_failed".to_string())
-        })
-        .await
+        #[cfg(feature = "hosted-identity")]
+        {
+            self.login_with_browser_opener(|authorization_url| {
+                webbrowser::open(&authorization_url)
+                    .map_err(|_| "oidc_browser_open_failed".to_string())
+            })
+            .await
+        }
+        #[cfg(not(feature = "hosted-identity"))]
+        {
+            Err("hosted_identity_feature_disabled".to_string())
+        }
     }
 
     pub(crate) async fn login_with_browser_opener<F>(
@@ -105,45 +127,53 @@ impl CliIdentityManager {
                 .login_with_browser_opener(open_browser)
                 .await;
         }
-        let redirect = validated_loopback_redirect(&self.config.oidc_redirect_uri)?;
-        let listener = TcpListener::bind((
-            redirect
-                .host_str()
-                .map(|host| host.trim_matches(['[', ']']))
-                .ok_or_else(|| "oidc_callback_binding_invalid".to_string())?,
-            redirect
-                .port()
-                .ok_or_else(|| "oidc_callback_binding_invalid".to_string())?,
-        ))
-        .await
-        .map_err(|_| "oidc_callback_listener_unavailable".to_string())?;
-        let service = self.oidc_service()?;
-        let authorization = service
-            .begin_authorization()
+        #[cfg(not(feature = "hosted-identity"))]
+        {
+            let _ = open_browser;
+            Err("hosted_identity_feature_disabled".to_string())
+        }
+        #[cfg(feature = "hosted-identity")]
+        {
+            let redirect = validated_loopback_redirect(&self.config.oidc_redirect_uri)?;
+            let listener = TcpListener::bind((
+                redirect
+                    .host_str()
+                    .map(|host| host.trim_matches(['[', ']']))
+                    .ok_or_else(|| "oidc_callback_binding_invalid".to_string())?,
+                redirect
+                    .port()
+                    .ok_or_else(|| "oidc_callback_binding_invalid".to_string())?,
+            ))
             .await
-            .map_err(|_| "oidc_authorization_start_failed".to_string())?;
-        open_browser(authorization.authorization_url)?;
-        let callback = wait_for_callback(
-            listener,
-            &redirect,
-            Duration::from_secs(self.config.oidc_callback_timeout_seconds),
-        )
-        .await?;
-        let grant = service
-            .complete_authorization_grant(callback)
-            .await
-            .map_err(|_| "oidc_authorization_failed".to_string())?;
-        let identity = cli_identity_from_grant(&grant, &self.config)?;
-        self.session_store().write(&StoredSession {
-            version: SESSION_VERSION,
-            identity: identity.clone(),
-            refresh_token: grant
-                .refresh_token
-                .as_ref()
-                .map(SecretString::expose_secret)
-                .map(str::to_string),
-        })?;
-        Ok(identity)
+            .map_err(|_| "oidc_callback_listener_unavailable".to_string())?;
+            let service = self.oidc_service()?;
+            let authorization = service
+                .begin_authorization()
+                .await
+                .map_err(|_| "oidc_authorization_start_failed".to_string())?;
+            open_browser(authorization.authorization_url)?;
+            let callback = wait_for_callback(
+                listener,
+                &redirect,
+                Duration::from_secs(self.config.oidc_callback_timeout_seconds),
+            )
+            .await?;
+            let grant = service
+                .complete_authorization_grant(callback)
+                .await
+                .map_err(|_| "oidc_authorization_failed".to_string())?;
+            let identity = cli_identity_from_grant(&grant, &self.config)?;
+            self.session_store().write(&StoredSession {
+                version: SESSION_VERSION,
+                identity: identity.clone(),
+                refresh_token: grant
+                    .refresh_token
+                    .as_ref()
+                    .map(SecretString::expose_secret)
+                    .map(str::to_string),
+            })?;
+            Ok(identity)
+        }
     }
 
     pub async fn current_identity(&self) -> Result<CliIdentity, String> {
@@ -165,32 +195,40 @@ impl CliIdentityManager {
             let _ = store.delete();
             return Err("oidc_session_required".to_string());
         };
-        let service = self.oidc_service()?;
-        let grant = match service
-            .refresh_authorization_grant(
-                &SecretString::new(refresh_token),
-                &session.identity.issuer,
-                &session.identity.subject,
-            )
-            .await
+        #[cfg(not(feature = "hosted-identity"))]
         {
-            Ok(grant) => grant,
-            Err(_) => {
-                let _ = store.delete();
-                return Err("oidc_session_required".to_string());
-            }
-        };
-        let identity = cli_identity_from_grant(&grant, &self.config)?;
-        store.write(&StoredSession {
-            version: SESSION_VERSION,
-            identity: identity.clone(),
-            refresh_token: grant
-                .refresh_token
-                .as_ref()
-                .map(SecretString::expose_secret)
-                .map(str::to_string),
-        })?;
-        Ok(identity)
+            let _ = refresh_token;
+            Err("hosted_identity_feature_disabled".to_string())
+        }
+        #[cfg(feature = "hosted-identity")]
+        {
+            let service = self.oidc_service()?;
+            let grant = match service
+                .refresh_authorization_grant(
+                    &SecretString::new(refresh_token),
+                    &session.identity.issuer,
+                    &session.identity.subject,
+                )
+                .await
+            {
+                Ok(grant) => grant,
+                Err(_) => {
+                    let _ = store.delete();
+                    return Err("oidc_session_required".to_string());
+                }
+            };
+            let identity = cli_identity_from_grant(&grant, &self.config)?;
+            store.write(&StoredSession {
+                version: SESSION_VERSION,
+                identity: identity.clone(),
+                refresh_token: grant
+                    .refresh_token
+                    .as_ref()
+                    .map(SecretString::expose_secret)
+                    .map(str::to_string),
+            })?;
+            Ok(identity)
+        }
     }
 
     pub async fn status(&self) -> Value {
@@ -212,6 +250,7 @@ impl CliIdentityManager {
         self.session_store().delete()
     }
 
+    #[cfg(feature = "hosted-identity")]
     fn oidc_service(
         &self,
     ) -> Result<OidcService<MemoryPendingAuthorizationStore, SystemClock>, String> {
@@ -357,6 +396,7 @@ fn bind_authenticated_service(
     ))
 }
 
+#[cfg(feature = "hosted-identity")]
 fn oidc_client_config(config: &RuntimeConfig) -> Result<OidcClientConfig, String> {
     let mut oidc = match config.oidc_profile.as_str() {
         "tradeassembly_hub_production" => {
@@ -398,6 +438,7 @@ fn oidc_client_config(config: &RuntimeConfig) -> Result<OidcClientConfig, String
     Ok(oidc)
 }
 
+#[cfg(feature = "hosted-identity")]
 fn cli_identity_from_grant(
     grant: &AuthorizationGrant,
     config: &RuntimeConfig,
@@ -428,6 +469,7 @@ fn validate_stored_binding(identity: &CliIdentity, config: &RuntimeConfig) -> Re
     Ok(())
 }
 
+#[cfg(feature = "hosted-identity")]
 pub(crate) async fn wait_for_callback(
     listener: TcpListener,
     redirect: &Url,
@@ -491,6 +533,7 @@ pub(crate) async fn wait_for_callback(
     callback
 }
 
+#[cfg(feature = "hosted-identity")]
 fn parse_callback_request(request: &str, redirect: &Url) -> Result<AuthorizationCallback, String> {
     let mut lines = request.split("\r\n");
     let request_line = lines
@@ -564,6 +607,7 @@ struct EncryptedSessionStore {
 }
 
 impl EncryptedSessionStore {
+    #[cfg(feature = "hosted-identity")]
     fn write(&self, session: &StoredSession) -> Result<(), String> {
         let key = self.load_or_create_key()?;
         let cipher = Aes256Gcm::new_from_slice(&key)
@@ -619,6 +663,7 @@ impl EncryptedSessionStore {
         remove_private_material(&self.key_path)
     }
 
+    #[cfg(feature = "hosted-identity")]
     fn load_or_create_key(&self) -> Result<[u8; 32], String> {
         match self.load_existing_key() {
             Ok(key) => return Ok(key),
@@ -652,6 +697,7 @@ fn remove_private_material(path: &Path) -> Result<(), String> {
     }
 }
 
+#[cfg(feature = "hosted-identity")]
 fn atomic_private_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     ensure_parent(path)?;
     let mut suffix = [0_u8; 8];
@@ -665,6 +711,7 @@ fn atomic_private_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     ensure_private_file(path)
 }
 
+#[cfg(feature = "hosted-identity")]
 fn create_private_file(path: &Path, contents: impl AsRef<[u8]>) -> Result<(), String> {
     ensure_parent(path)?;
     let mut options = OpenOptions::new();
@@ -683,6 +730,7 @@ fn create_private_file(path: &Path, contents: impl AsRef<[u8]>) -> Result<(), St
     ensure_private_file(path)
 }
 
+#[cfg(feature = "hosted-identity")]
 fn ensure_parent(path: &Path) -> Result<(), String> {
     if let Some(parent) = path
         .parent()
@@ -739,7 +787,7 @@ fn now_ms() -> i64 {
         .unwrap_or(i64::MAX)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "hosted-identity"))]
 mod tests {
     use super::*;
     use axum::extract::{Form, State};

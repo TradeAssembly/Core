@@ -326,6 +326,7 @@ pub(crate) fn onboarding_verify() -> i32 {
                     "-p",
                     "tradeassembly-core-binaries",
                     "--test",
+                    "cli_mcp_auth",
                     "browser_onboarding_stdio",
                 ],
             },

@@ -5,6 +5,7 @@ use crate::ports::{
     PortKind, VerifiedLegalReceipt, VersionedPort, LEGAL_CANONICALIZATION_PROFILE,
     LEGAL_RECEIPT_EXPORT_SCHEMA, LEGAL_RECEIPT_SCHEMA, LEGAL_SIGNING_ALGORITHM,
 };
+#[cfg(feature = "pq-receipts")]
 use aws_lc_rs::signature::{ParsedPublicKey, ML_DSA_65};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, TimeZone, Utc};
@@ -18,6 +19,7 @@ use std::path::{Path, PathBuf};
 const MAX_KEY_FILE_BYTES: u64 = 64 * 1024;
 const MAX_EXPORT_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_CLOCK_SKEW_SECONDS: i64 = 300;
+#[cfg(feature = "pq-receipts")]
 const ML_DSA_65_SPKI_BASE64URL_BYTES: usize = 2_632;
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -39,6 +41,7 @@ impl ReceiptSignatureAlgorithm {
 
 enum LegalVerificationKey {
     Ed25519(VerifyingKey),
+    #[cfg(feature = "pq-receipts")]
     MlDsa65(ParsedPublicKey),
 }
 
@@ -110,13 +113,21 @@ impl FileLegalReceiptVerifier {
                     )
                 }
                 ReceiptSignatureAlgorithm::MlDsa65 => {
-                    if entry.public_key_base64url.len() != ML_DSA_65_SPKI_BASE64URL_BYTES {
+                    #[cfg(feature = "pq-receipts")]
+                    {
+                        if entry.public_key_base64url.len() != ML_DSA_65_SPKI_BASE64URL_BYTES {
+                            return Err(LegalReceiptFailure::Unavailable);
+                        }
+                        LegalVerificationKey::MlDsa65(
+                            ParsedPublicKey::new(&ML_DSA_65, bytes)
+                                .map_err(|_| LegalReceiptFailure::Unavailable)?,
+                        )
+                    }
+                    #[cfg(not(feature = "pq-receipts"))]
+                    {
+                        let _ = bytes;
                         return Err(LegalReceiptFailure::Unavailable);
                     }
-                    LegalVerificationKey::MlDsa65(
-                        ParsedPublicKey::new(&ML_DSA_65, bytes)
-                            .map_err(|_| LegalReceiptFailure::Unavailable)?,
-                    )
                 }
             };
             keys.insert(entry.key_id, key);
@@ -381,6 +392,7 @@ fn verify_signed_payload<T: Serialize>(
             key.verify(&message, &signature)
                 .map_err(|_| LegalReceiptFailure::Invalid)
         }
+        #[cfg(feature = "pq-receipts")]
         (LegalVerificationKey::MlDsa65(key), "ML-DSA-65") => key
             .verify_sig(&message, &signature_bytes)
             .map_err(|_| LegalReceiptFailure::Invalid),
@@ -894,6 +906,7 @@ pub(crate) mod tests {
         assert!(valid_digest(&verified.export_digest));
     }
 
+    #[cfg(feature = "pq-receipts")]
     #[test]
     fn policy_can_require_pq_export_and_retain_historical_receipt() {
         use aws_lc_rs::encoding::AsDer;

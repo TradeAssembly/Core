@@ -185,7 +185,7 @@ pub(crate) fn workspace_projection(
         return unavailable();
     }
     let backtests = super::backtest_lifecycle::workspace_runs(service, strategy_id);
-    let selected_backtest = backtests.last().cloned().unwrap_or_else(|| json!(null));
+    let selected_backtest = backtests.last().cloned().unwrap_or(Value::Null);
     let robustness_runs = service
         .runtime()
         .robustness
@@ -246,7 +246,7 @@ pub(crate) fn workspace_projection(
         "metrics": selected_backtest["report"]["overview"].clone(),
         "datasetSetup": {
             "title": "Backtest dataset",
-            "selectedDataset": datasets.last().cloned().unwrap_or_else(|| json!(null)),
+            "selectedDataset": datasets.last().cloned().unwrap_or(Value::Null),
             "actions": [
                 {"action": "create_dataset", "label": "Create Dataset", "enabled": true},
                 {"action": "run_backtest", "label": "Run Backtest", "enabled": true}

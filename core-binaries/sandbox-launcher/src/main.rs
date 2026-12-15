@@ -6,6 +6,8 @@
 //! external npm runtime required). Linux and Windows preserve bundled launcher
 //! support.
 
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod policy;
 #[cfg(target_os = "macos")]
 mod proxy;
@@ -174,14 +176,14 @@ fn scrubbed_environment(command: &mut Command) -> Result<(), ()> {
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 struct ParsedInvocation {
     settings: PathBuf,
     executable: PathBuf,
     args: Vec<OsString>,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn parse_invocation(args: &[OsString]) -> Result<ParsedInvocation, String> {
     if args.len() < 4 || args[1].as_os_str() != OsStr::new("--settings") {
         return Err("usage: tradeassembly-sandbox --settings <json> <executable> [args...]".into());
@@ -198,7 +200,7 @@ fn parse_invocation(args: &[OsString]) -> Result<ParsedInvocation, String> {
     })
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn build_macos_command(
     invocation: &ParsedInvocation,
 ) -> Result<(Command, Option<proxy::AllowlistProxy>), String> {

@@ -14,6 +14,9 @@ path = "src/bin/tradeassembly.rs"
 default = ["full"]
 full = ["tradeassembly-runtime/default"]
 
+[package.metadata.cargo-machete]
+ignored = ["serde"]
+
 [dependencies]
 tradeassembly-runtime = { path = "../runtime-rs", default-features = false }
 aes-gcm = "0.10"

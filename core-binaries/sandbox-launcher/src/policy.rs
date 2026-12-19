@@ -52,12 +52,14 @@ pub struct FilesystemPolicy {
 pub struct ValidatedPolicy {
     pub allowed_domains: BTreeSet<String>,
     pub denied_domains: BTreeSet<String>,
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub allow_unix_sockets: Vec<String>,
     pub allow_local_binding: bool,
     pub deny_read: Vec<String>,
     pub allow_read: Vec<String>,
     pub allow_write: Vec<String>,
     pub deny_write: Vec<String>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub allow_apple_events: bool,
 }
 

@@ -1,18 +1,20 @@
 //! Native OS sandbox & cross-platform sandbox launcher for TradeAssembly.
 //!
 //! Preserves `--settings <json> <executable> [args...]`, environment scrubbing,
-//! and fail-closed isolation. On macOS, executes the child directly inside an
-//! in-process Seatbelt + allowlisted loopback HTTP proxy profile (no Node.js or
-//! external npm runtime required). Linux and Windows preserve bundled launcher
-//! support.
+//! and fail-closed isolation across macOS (Seatbelt + proxy), Linux (Landlock
+//! LSM + seccomp-bpf + proxy), and Windows (AppContainer + Job Objects +
+//! proxy), with no Node.js or external npm runtime required.
 
-#[cfg(any(target_os = "macos", test))]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[allow(dead_code)]
+mod linux;
 mod policy;
-#[cfg(target_os = "macos")]
 mod proxy;
 #[cfg(target_os = "macos")]
 mod seatbelt;
+#[cfg(any(target_os = "windows", test))]
+#[allow(dead_code)]
+mod windows;
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -87,6 +89,7 @@ fn forwarded_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
 }
 
 #[cfg(any(windows, test))]
+#[allow(dead_code)]
 fn windows_cmd_argument(value: &str) -> Result<String, ()> {
     if value.is_empty()
         || value
@@ -106,6 +109,7 @@ fn windows_cmd_argument(value: &str) -> Result<String, ()> {
 }
 
 #[cfg(any(windows, test))]
+#[allow(dead_code)]
 fn windows_srt_command(executable: &str, args: &[&str]) -> Result<String, ()> {
     let ordinary = executable.strip_prefix(r"\\?\").unwrap_or(executable);
     let bytes = ordinary.as_bytes();
@@ -126,6 +130,7 @@ fn windows_srt_command(executable: &str, args: &[&str]) -> Result<String, ()> {
     Ok(command)
 }
 
+#[allow(dead_code)]
 fn scrubbed_environment(command: &mut Command) -> Result<(), ()> {
     command.env_clear();
     for name in [
@@ -176,14 +181,12 @@ fn scrubbed_environment(command: &mut Command) -> Result<(), ()> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-struct ParsedInvocation {
-    settings: PathBuf,
-    executable: PathBuf,
-    args: Vec<OsString>,
+pub(crate) struct ParsedInvocation {
+    pub(crate) settings: PathBuf,
+    pub(crate) executable: PathBuf,
+    pub(crate) args: Vec<OsString>,
 }
 
-#[cfg(target_os = "macos")]
 fn parse_invocation(args: &[OsString]) -> Result<ParsedInvocation, String> {
     if args.len() < 4 || args[1].as_os_str() != OsStr::new("--settings") {
         return Err("usage: tradeassembly-sandbox --settings <json> <executable> [args...]".into());
@@ -248,49 +251,6 @@ fn run_macos(args: Vec<OsString>) -> Result<ExitCode, String> {
         .unwrap_or(ExitCode::FAILURE))
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-fn bundled_command(args: Vec<OsString>) -> Result<Command, ()> {
-    let executable = std::env::current_exe().map_err(|_| ())?;
-    let root = bundle_root(&executable)?;
-    let paths = resolve_bundle_paths(&root)?;
-    let mut command = Command::new(paths.node);
-    command.arg(paths.cli);
-    let forwarded = forwarded_args(args.into_iter().skip(1));
-    #[cfg(windows)]
-    {
-        if forwarded.len() < 3 || forwarded[0].as_os_str() != OsStr::new("--settings") {
-            return Err(());
-        }
-        let executable = PathBuf::from(&forwarded[2]);
-        if !executable.is_absolute() || !executable.is_file() {
-            return Err(());
-        }
-        let executable = executable.to_str().ok_or(())?;
-        let arguments = forwarded[3..]
-            .iter()
-            .map(|argument| argument.to_str().ok_or(()))
-            .collect::<Result<Vec<_>, _>>()?;
-        command
-            .arg("--settings")
-            .arg(&forwarded[1])
-            .arg("-c")
-            .arg(windows_srt_command(executable, &arguments)?);
-    }
-    #[cfg(not(windows))]
-    command.args(forwarded);
-    scrubbed_environment(&mut command)?;
-    Ok(command)
-}
-
-#[cfg(target_os = "linux")]
-fn exec_bundled(args: Vec<OsString>) -> Result<(), ()> {
-    use std::os::unix::process::CommandExt;
-    let mut command = bundled_command(args)?;
-    let error = command.exec();
-    let _ = error;
-    Err(())
-}
-
 #[cfg(target_os = "macos")]
 fn main() -> ExitCode {
     match run_macos(std::env::args_os().collect()) {
@@ -304,27 +264,25 @@ fn main() -> ExitCode {
 
 #[cfg(target_os = "linux")]
 fn main() -> ExitCode {
-    if exec_bundled(std::env::args_os().collect()).is_err() {
-        eprintln!("tradeassembly-sandbox: bundled runtime unavailable");
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
+    let args: Vec<OsString> = std::env::args_os().collect();
+    match parse_invocation(&args)
+        .and_then(|inv| linux::run_native_linux(&inv, &scrubbed_environment))
+    {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("tradeassembly-sandbox: {error}");
+            ExitCode::FAILURE
+        }
     }
 }
 
 #[cfg(target_os = "windows")]
 fn main() -> ExitCode {
-    match bundled_command(std::env::args_os().collect())
-        .and_then(|mut command| command.status().map_err(|_| ()))
-    {
-        Ok(status) => ExitCode::from(
-            status
-                .code()
-                .and_then(|code| u8::try_from(code).ok())
-                .unwrap_or(1),
-        ),
-        Err(()) => {
-            eprintln!("tradeassembly-sandbox: bundled runtime unavailable");
+    let args: Vec<OsString> = std::env::args_os().collect();
+    match parse_invocation(&args).and_then(|inv| windows::run_native_windows(&inv)) {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("tradeassembly-sandbox: {error}");
             ExitCode::FAILURE
         }
     }

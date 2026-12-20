@@ -10,6 +10,7 @@
 #[allow(dead_code)]
 mod linux;
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg_attr(windows, allow(dead_code))]
 mod policy;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod proxy;

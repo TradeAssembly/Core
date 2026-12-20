@@ -11,20 +11,33 @@ fn real_linux_sandbox_enforces_stdio_proc_self_symlinks_and_netns_proxy() {
     let dir = tempdir().expect("tempdir");
     let root = std::fs::canonicalize(dir.path()).expect("canon");
     let work = root.join("work");
+    let nested_secret = work.join("nested_secret");
+    let nested_secret_file = nested_secret.join("key.txt");
+    let public_file = work.join("public.txt");
     let secret_dir = root.join("secret");
     let secret_file = secret_dir.join("key.txt");
     let link_to_secret = work.join("link_secret");
+    let alias_to_work = work.join("alias_work");
+    let dangling_link = work.join("dangling_link");
     std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&nested_secret).unwrap();
     std::fs::create_dir_all(&secret_dir).unwrap();
+    std::fs::write(&public_file, b"PUBLIC_OK").unwrap();
+    std::fs::write(&nested_secret_file, b"NESTED_SECRET").unwrap();
     std::fs::write(&secret_file, b"TOP_SECRET").unwrap();
     std::os::unix::fs::symlink(&secret_dir, &link_to_secret).unwrap();
+    std::os::unix::fs::symlink(&work, &alias_to_work).unwrap();
+    std::os::unix::fs::symlink(root.join("missing_target"), &dangling_link).unwrap();
 
-    let py = PathBuf::from("/usr/bin/python3");
-    if !py.is_file() {
-        return;
-    }
+    let py = ["/usr/bin/python3", "/usr/local/bin/python3"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+        .expect("Linux integration test requires python3 binary");
 
-    // 1. Offline mode: stdin/stdout works, /proc/self/exe works, parent /proc/<ppid> and symlink deny_read fail, raw TCP fails.
+    // 1. Offline mode: stdin/stdout works, /proc/self/exe works, parent /proc/<ppid>, nested &
+    //    sibling deny_read, symlink-ancestor bypasses fail, dangling symlinks don't abort launch,
+    //    and raw TCP fails.
     let host_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let host_port = host_listener.local_addr().unwrap().port();
     let settings_offline = dir.path().join("offline.json");
@@ -33,7 +46,7 @@ fn real_linux_sandbox_enforces_stdio_proc_self_symlinks_and_netns_proxy() {
         serde_json::json!({
             "network": { "allowedDomains": [], "deniedDomains": [], "allowLocalBinding": false, "allowUnixSockets": [] },
             "filesystem": {
-                "denyRead": [secret_dir.to_str().unwrap()],
+                "denyRead": [secret_dir.to_str().unwrap(), nested_secret.to_str().unwrap()],
                 "allowRead": [work.to_str().unwrap()],
                 "allowWrite": [],
                 "denyWrite": []
@@ -43,6 +56,7 @@ fn real_linux_sandbox_enforces_stdio_proc_self_symlinks_and_netns_proxy() {
     )
     .unwrap();
 
+    let alias_nested_secret_file = alias_to_work.join("nested_secret/key.txt");
     let script_offline = work.join("check_offline.py");
     std::fs::write(
         &script_offline,
@@ -50,8 +64,9 @@ fn real_linux_sandbox_enforces_stdio_proc_self_symlinks_and_netns_proxy() {
             r#"import os, socket, sys
 assert sys.stdin.read().strip() == "hello-pipe"
 assert os.path.realpath("/proc/self/exe")
+assert open({public:?}, "rb").read() == b"PUBLIC_OK"
 ppid = {ppid}
-for blocked in [{secret:?}, {link:?}, f"/proc/{{ppid}}/cmdline"]:
+for blocked in [{secret:?}, {link:?}, {nested_secret_file:?}, {alias_nested_secret_file:?}, f"/proc/{{ppid}}/cmdline"]:
     try:
         open(blocked, "rb").read()
         raise AssertionError(f"unexpected read access to {{blocked}}")
@@ -66,9 +81,12 @@ except OSError:
     pass
 sys.stdout.write("offline-ok\n")
 "#,
+            public = public_file.to_str().unwrap(),
             ppid = std::process::id(),
             secret = secret_file.to_str().unwrap(),
             link = link_to_secret.to_str().unwrap(),
+            nested_secret_file = nested_secret_file.to_str().unwrap(),
+            alias_nested_secret_file = alias_nested_secret_file.to_str().unwrap(),
         ),
     )
     .unwrap();
@@ -126,19 +144,19 @@ sys.stdout.write("offline-ok\n")
     std::fs::write(
         &script_proxy,
         format!(
-            r#"import socket, sys, urllib.request
+            r#"import socket, sys, urllib.error, urllib.request
 # Direct connect to host port outside proxy must fail inside isolated netns
 try:
     s = socket.create_connection(("127.0.0.1", {host_port}), timeout=1.0)
     raise AssertionError("direct TCP escaped isolated netns!")
 except OSError:
     pass
-# Disallowed domain via proxy must fail
+# Disallowed domain via proxy must fail with HTTP 403
 try:
     urllib.request.urlopen("http://example.com/", timeout=2.0)
     raise AssertionError("disallowed domain succeeded through proxy!")
-except Exception:
-    pass
+except urllib.error.HTTPError as err:
+    assert err.code == 403, f"expected 403, got {{err.code}}"
 # Allowlisted localhost through proxy must succeed
 body = urllib.request.urlopen("http://localhost:{target_port}/", timeout=3.0).read().decode()
 assert body == "pong", f"unexpected body: {{body!r}}"
@@ -147,10 +165,14 @@ sys.stdout.write("proxy-ok\n")
         ),
     )
     .unwrap();
+    // Invoke with a relative executable name (`./<exe>`) to verify proxied netns helper path resolution.
+    let py_parent = py.parent().expect("python3 parent");
+    let py_rel = PathBuf::from(".").join(py.file_name().expect("python3 file name"));
     let proxy_out = Command::new(&bin_path)
+        .current_dir(py_parent)
         .arg("--settings")
         .arg(&settings_proxy)
-        .arg(&py)
+        .arg(&py_rel)
         .arg(&script_proxy)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

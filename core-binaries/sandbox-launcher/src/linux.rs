@@ -122,68 +122,75 @@ pub fn allowed_access_mask(intent: FsAccessIntent, is_dir: bool, abi: u32) -> u6
     mask & handled_fs_mask_for_abi(abi)
 }
 
-/// Resolves symlinks and `.`/`..` segments to a canonical path even when the leaf
-/// does not exist yet, returning `None` if no existing ancestor can be canonicalized.
-fn resolve_policy_path(path: &Path) -> Option<PathBuf> {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return Some(canon);
+/// Resolves symlinks and `.`/`..` segments to an absolute canonical prefix + normalized tail,
+/// anchoring relative paths to the current working directory. Fails closed if `current_dir`
+/// cannot be read or the path uses a non-POSIX prefix.
+fn resolve_policy_path(path: &Path) -> Result<PathBuf, String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let cwd = std::env::current_dir().map_err(|e| {
+            format!(
+                "failed to resolve relative policy path '{}': {e}",
+                path.display()
+            )
+        })?;
+        cwd.join(path)
+    };
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return Ok(canon);
     }
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = path;
-    loop {
-        if cur.as_os_str().is_empty() {
-            return None;
-        }
-        if let Ok(canon) = std::fs::canonicalize(cur) {
-            let mut full = canon;
-            for seg in tail.into_iter().rev() {
-                full.push(seg);
-            }
-            return Some(full);
-        }
-        let name = cur.file_name()?;
-        if name == ".." || name == "." {
-            return None;
-        }
-        tail.push(name.to_os_string());
-        cur = cur.parent()?;
-    }
-}
 
-fn clean_lexical_abs(path: &Path) -> Option<PathBuf> {
-    if !path.is_absolute() {
-        return None;
-    }
-    let mut stack: Vec<std::ffi::OsString> = Vec::new();
-    for comp in path.components() {
+    let mut base = PathBuf::from("/");
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    for comp in abs.components() {
         match comp {
             Component::RootDir | Component::CurDir => {}
-            Component::ParentDir => {
-                stack.pop();
+            Component::Normal(seg) => {
+                if missing.is_empty() {
+                    let candidate = base.join(seg);
+                    if let Ok(canon) = std::fs::canonicalize(&candidate) {
+                        base = canon;
+                    } else {
+                        missing.push(seg.to_os_string());
+                    }
+                } else {
+                    missing.push(seg.to_os_string());
+                }
             }
-            Component::Normal(part) => stack.push(part.to_os_string()),
-            Component::Prefix(_) => return None,
+            Component::ParentDir => {
+                if !missing.is_empty() {
+                    missing.pop();
+                } else {
+                    base.pop();
+                }
+            }
+            Component::Prefix(_) => {
+                return Err(format!(
+                    "unsupported non-POSIX prefix in policy path '{}'",
+                    path.display()
+                ));
+            }
         }
     }
-    let mut out = PathBuf::from("/");
-    for part in stack {
-        out.push(part);
+    for seg in missing {
+        base.push(seg);
     }
-    Some(out)
+    Ok(base)
 }
 
-fn resolve_canonical_rules(paths: &[PathBuf], skip_missing: bool) -> Vec<PathBuf> {
+fn resolve_canonical_rules(paths: &[PathBuf], skip_missing: bool) -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
     for raw in paths {
         if skip_missing {
             if let Ok(canon) = std::fs::canonicalize(raw) {
                 out.push(canon);
             }
-        } else if let Some(resolved) = resolve_policy_path(raw).or_else(|| clean_lexical_abs(raw)) {
-            out.push(resolved);
+        } else {
+            out.push(resolve_policy_path(raw)?);
         }
     }
-    out
+    Ok(out)
 }
 
 fn is_path_covered(candidate: &Path, rules: &[PathBuf]) -> Option<usize> {
@@ -199,8 +206,8 @@ fn expand_allow_with_denies(
     denied_raw: &[PathBuf],
     is_read: bool,
 ) -> Result<Vec<PathBuf>, String> {
-    let allowed = resolve_canonical_rules(allowed_raw, true);
-    let denied = resolve_canonical_rules(denied_raw, false);
+    let allowed = resolve_canonical_rules(allowed_raw, true)?;
+    let denied = resolve_canonical_rules(denied_raw, false)?;
     let mut resolved = Vec::new();
 
     for cand in &allowed {
@@ -271,7 +278,10 @@ fn split_directory_excluding(
             dir.display()
         )
     })?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if !meta.file_type().is_dir() {
         out.push(dir.to_path_buf());
         return Ok(());
     }
@@ -294,6 +304,12 @@ fn split_directory_excluding(
         }
         let child_meta = std::fs::symlink_metadata(&child)
             .map_err(|e| format!("failed to inspect '{}': {e}", child.display()))?;
+        if child_meta.file_type().is_symlink() {
+            // Never grant rules through raw symlinks when partitioning an allow_read directory:
+            // symlinks targeting an ancestor (`work/alias -> work`) or external dir would otherwise
+            // bypass `deny_read`/`allow_read`, and dangling symlinks would fail `open(O_PATH)`/`O_NOFOLLOW`.
+            continue;
+        }
         if child_meta.file_type().is_dir() && relevant.iter().any(|ex| ex.starts_with(&child)) {
             split_directory_excluding(&child, excludes, out)?;
         } else {
@@ -353,9 +369,6 @@ pub fn build_linux_plan(
     }
 
     allow_read_paths.push(executable.to_path_buf());
-    if let Some(parent) = executable.parent() {
-        allow_read_paths.push(parent.to_path_buf());
-    }
     for raw in &policy.allow_read {
         allow_read_paths.push(PathBuf::from(raw));
     }
@@ -864,7 +877,12 @@ fn exec_landlocked_child(
     for (path, intent) in &plan.path_rules {
         let cpath = CString::new(path.as_os_str().as_bytes())
             .map_err(|_| format!("invalid NUL byte in path '{}'", path.display()))?;
-        let raw_fd = unsafe { libc::open(cpath.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        let raw_fd = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
         if raw_fd < 0 {
             return Err(format!(
                 "failed to open Landlock target '{}': {}",
@@ -1252,5 +1270,76 @@ mod tests {
             vec![sibling.join("readonly").to_str().unwrap()],
         );
         assert!(build_linux_plan(&nested_write_err, &exe, 4).is_err());
+
+        // Executable under a deny_read parent must NOT expose executable.parent() siblings.
+        let hidden_dir = real_home.join("bin");
+        let hidden_exe = hidden_dir.join("probe");
+        let hidden_sibling = hidden_dir.join("private.key");
+        std::fs::create_dir_all(&hidden_dir).unwrap();
+        std::fs::write(&hidden_exe, b"bin").unwrap();
+        std::fs::write(&hidden_sibling, b"secret").unwrap();
+        let no_parent_leak = sample_policy(
+            vec![],
+            vec![real_home.to_str().unwrap()],
+            vec![],
+            vec![],
+            vec![],
+        );
+        let plan_no_parent = build_linux_plan(&no_parent_leak, &hidden_exe, 4).expect("plan");
+        assert!(plan_no_parent.path_rules.contains_key(&hidden_exe));
+        assert!(!plan_no_parent.path_rules.contains_key(&hidden_dir));
+        assert!(!plan_no_parent.path_rules.contains_key(&hidden_sibling));
+    }
+
+    #[test]
+    fn split_directory_skips_symlink_ancestor_escape_and_dangling_and_resolves_dotted_tails() {
+        let dir = tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canon");
+        let work = root.join("work");
+        let nested_secret = work.join("secret");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&nested_secret).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(work.join("public.txt"), b"ok").unwrap();
+        std::fs::write(nested_secret.join("key.txt"), b"no").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&work, work.join("alias")).unwrap();
+            std::os::unix::fs::symlink(&outside, work.join("escape")).unwrap();
+            std::os::unix::fs::symlink(root.join("missing_target"), work.join("dangling")).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("sym_outside")).unwrap();
+        }
+
+        let exe = work.join("public.txt");
+        let policy = sample_policy(
+            vec![],
+            vec![nested_secret.to_str().unwrap()],
+            vec![work.to_str().unwrap()],
+            vec![],
+            vec![],
+        );
+        let plan = build_linux_plan(&policy, &exe, 4).expect("plan");
+        assert!(plan.path_rules.contains_key(&work.join("public.txt")));
+        assert!(!plan.path_rules.contains_key(&nested_secret));
+        assert!(!plan.path_rules.contains_key(&work.join("alias")));
+        assert!(!plan.path_rules.contains_key(&work.join("escape")));
+        assert!(!plan.path_rules.contains_key(&work.join("dangling")));
+        assert!(!plan.path_rules.contains_key(&outside));
+
+        // Missing `.`/`..` tail behind a symlinked ancestor still resolves to the real canonical
+        // parent and fails closed when nested inside allow_write.
+        #[cfg(unix)]
+        {
+            let dotted_deny = root.join("sym_outside/missing/../readonly");
+            let write_conflict = sample_policy(
+                vec![],
+                vec![],
+                vec![],
+                vec![outside.to_str().unwrap()],
+                vec![dotted_deny.to_str().unwrap()],
+            );
+            assert!(build_linux_plan(&write_conflict, &exe, 4).is_err());
+        }
     }
 }

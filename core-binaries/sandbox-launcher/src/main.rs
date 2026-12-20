@@ -190,12 +190,26 @@ pub(crate) struct ParsedInvocation {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn make_absolute(path: &Path) -> Result<PathBuf, String> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    let cwd = std::env::current_dir().map_err(|e| {
+        format!(
+            "failed to read working directory for '{}': {e}",
+            path.display()
+        )
+    })?;
+    Ok(cwd.join(path))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn parse_invocation(args: &[OsString]) -> Result<ParsedInvocation, String> {
     if args.len() < 4 || args[1].as_os_str() != OsStr::new("--settings") {
         return Err("usage: tradeassembly-sandbox --settings <json> <executable> [args...]".into());
     }
-    let settings = PathBuf::from(&args[2]);
-    let executable = PathBuf::from(&args[3]);
+    let settings = make_absolute(&PathBuf::from(&args[2]))?;
+    let executable = make_absolute(&PathBuf::from(&args[3]))?;
     if !executable.is_file() {
         return Err("target executable unavailable".into());
     }
@@ -464,6 +478,14 @@ mod tests {
         assert!(policy.is_ip_allowed("example.com", IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))));
         assert!(policy.is_ip_allowed("127.0.0.1", IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
         assert!(!policy.is_ip_allowed("example.com", IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn make_absolute_anchors_relative_paths_without_following_symlinks() {
+        let abs = make_absolute(Path::new("rel/bin/python3")).expect("abs");
+        assert!(abs.is_absolute());
+        assert!(abs.ends_with("rel/bin/python3"));
     }
 
     #[cfg(target_os = "macos")]

@@ -1,16 +1,20 @@
-# TradeAssembly Native Plugin Sandbox Support Matrix
+# Sandbox Support Matrix
 
-`tradeassembly-sandbox` (`core-binaries/sandbox-launcher`) enforces plugin filesystem and egress isolation using OS-native kernel primitives paired with an in-process domain-allowlist HTTP/CONNECT proxy (`proxy.rs`). It does not require Node.js or `@anthropic-ai/sandbox-runtime`.
+TradeAssembly uses a thin, zero-Node native Rust sandbox launcher (`tradeassembly-sandbox` / `tradeassembly-sandbox-launcher`) on macOS and Linux, and preserves the bundled launcher path on Windows until a dedicated Windows-CI WFP AppContainer or WASI follow-up lands. All supported hosts fail closed when required isolation primitives are absent.
 
-## Supported Operating Systems & Minimum Versions
+## Operating Systems & Minimum Versions
 
-| OS | Minimum Version | Filesystem Isolation | Network Isolation | Behavior Below Minimum |
-|---|---|---|---|---|
-| **macOS** | macOS 12+ (`darwin/arm64`, `darwin/x86_64`) | Seatbelt (`sandbox-exec -p`) | Seatbelt deny-all + proxy TCP port rule (`127.0.0.1:<port>`) | Fails closed on spawn failure |
-| **Linux (offline / compute-only)** | **Linux 5.13+** (Landlock ABI >= 1) + `seccomp-bpf` (`x86_64` / `aarch64`) | Landlock LSM (`LANDLOCK_RULE_PATH_BENEATH`, unprivileged; works under Ubuntu 24.04 AppArmor `userns` restrictions) | `seccomp-bpf` rejects `AF_INET`, `AF_INET6`, `AF_PACKET` with `EPERM` | Fails closed loudly with required kernel version (`5.13`) |
-| **Linux (outbound domain allowlist)** | **Linux 6.7+** (Landlock ABI >= 4) + `seccomp-bpf` (`x86_64` / `aarch64`) | Landlock LSM (longest-match override handling + deterministic nested-deny exclusion) | Landlock `LANDLOCK_RULE_NET_PORT` restricted strictly to `127.0.0.1:<proxy_port>` + `seccomp-bpf` blocks `AF_PACKET` and non-`SOCK_STREAM` UDP/raw egress | Fails closed loudly (`requires kernel >= 6.7`) rather than falling back to weaker isolation |
-| **Windows** | **Windows 10 1809+ / Windows 11 / Server 2019+** | Per-invocation **AppContainer** SID + explicit DACLs (`allow_read` / `allow_write` / `deny_*`) + **Job Object** (`KILL_ON_JOB_CLOSE`) | No `INTERNET_CLIENT` capability (zero internet without proxy; `PrivateNetworkClientServer` only when routing through `AllowlistProxy`) | Fails closed loudly on `CreateAppContainerProfile` / ACL / `CreateProcessW` failure |
+| OS | Mechanism | Minimum Requirement | Network Allowlist Strategy | Fail-Closed Behavior |
+| :--- | :--- | :--- | :--- | :--- |
+| **macOS** | Seatbelt (`sandbox-exec` SBPL) | macOS (any supported Apple Silicon / x86_64 release) | Host `AllowlistProxy` on `127.0.0.1:<port>` + `(remote tcp "localhost:<port>")`; non-loopback & all other traffic denied | Exits non-zero if `sandbox-exec` or settings fail validation |
+| **Linux (`x86_64`, `aarch64`)** | Landlock LSM + `seccomp-bpf` + unprivileged netns relay | **Kernel >= 5.13** (Landlock ABI >= 1) + `CONFIG_SECCOMP_FILTER` | **Offline (`allowedDomains == []`):** `seccomp` allowlists `AF_UNIX` only (blocks `x32`, `io_uring`, `AF_INET`/`AF_INET6`/`AF_PACKET`) + Landlock ABI >= 4 TCP denial when available.<br>**Proxied:** Child runs inside unprivileged `CLONE_NEWUSER \| CLONE_NEWNET` with only `lo` configured and a `127.0.0.1:<port>` ↔ host UDS relay to `AllowlistProxy`; `seccomp` allows `AF_UNIX` and IP `SOCK_STREAM` TCP only (child has no route off `lo`) | Returns an explicit error if Landlock ABI < 1, arch != `x86_64`/`aarch64`, nested `deny_write` under `allow_write` is requested, or `CLONE_NEWUSER \| CLONE_NEWNET` is blocked (e.g., Ubuntu 24.04 AppArmor without userns profile) |
+| **Windows** | Bundled launcher path | Supported Windows release | Retains existing bundled launcher (`PACKAGE` runtime) | Exits non-zero if bundled runtime is unavailable (no silent host execution). Native AppContainer tracked separately |
 
-## Retirement Path for Bundled Node / `srt`
+## Linux Landlock Filesystem Rules
 
-Consumer repositories (such as `TradeAssembly/components/Studio/packaging/sandbox/`) retain `@anthropic-ai/sandbox-runtime` only for pinned release bundles consumed before this Core release is tagged and pinned in `core-pin.json`. Once tagged and consumed downstream, bundled Node and `@anthropic-ai/sandbox-runtime` can be retired completely.
+1. **Canonicalization & Tie-Breaking:** Existing allowed and denied paths (and nearest existing ancestors for non-existent denied paths) are resolved before rule generation so symlinks and `..` segments cannot bypass `deny_read` or `deny_write`. On equal path depth ties, deny wins.
+2. **Allowlist-Only Semantics:**
+   - **Nested `deny_read` under `allow_read`:** Supported when every nested denied target already exists by partitioning non-excluded sibling entries (including rejecting symlinks whose target points to a denied path). Missing nested targets fail closed.
+   - **Nested `deny_write` under `allow_write`:** Landlock has no negative path rule, and sibling partitioning prevents creating new files in the parent directory; nested `deny_write` inside `allow_write` fails closed with an explicit error.
+3. **`/proc/self` Isolation:** Opened inside `pre_exec` (post-`fork()`) before `landlock_restrict_self` so the child sees its own `/proc/self` without exposing the parent launcher's `/proc/<parent_pid>`.
+4. **Defense-in-Depth (`ABI >= 6`):** Enables `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET` when supported by the running kernel.

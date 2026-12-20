@@ -72,7 +72,16 @@ fn send_error(stream: &mut TcpStream, status: &str) -> io::Result<()> {
     stream.flush()
 }
 
-fn resolve_allowed_addr(policy: &ValidatedPolicy, host: &str, port: u16) -> Option<SocketAddr> {
+enum UpstreamError {
+    Forbidden,
+    BadGateway,
+}
+
+fn resolve_allowed_addrs(
+    policy: &ValidatedPolicy,
+    host: &str,
+    port: u16,
+) -> Option<Vec<SocketAddr>> {
     if !policy.is_host_allowed(host) {
         return None;
     }
@@ -83,10 +92,28 @@ fn resolve_allowed_addr(policy: &ValidatedPolicy, host: &str, port: u16) -> Opti
     if let Ok(ip) = clean_host.parse::<IpAddr>() {
         return policy
             .is_ip_allowed(host, ip)
-            .then_some(SocketAddr::new(ip, port));
+            .then(|| vec![SocketAddr::new(ip, port)]);
     }
-    let mut addrs = (clean_host, port).to_socket_addrs().ok()?;
-    addrs.find(|&addr| policy.is_ip_allowed(host, addr.ip()))
+    let addrs: Vec<SocketAddr> = (clean_host, port)
+        .to_socket_addrs()
+        .ok()?
+        .filter(|addr| policy.is_ip_allowed(host, addr.ip()))
+        .collect();
+    (!addrs.is_empty()).then_some(addrs)
+}
+
+fn connect_allowed(
+    policy: &ValidatedPolicy,
+    host: &str,
+    port: u16,
+) -> Result<TcpStream, UpstreamError> {
+    let addrs = resolve_allowed_addrs(policy, host, port).ok_or(UpstreamError::Forbidden)?;
+    for addr in addrs {
+        if let Ok(conn) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            return Ok(conn);
+        }
+    }
+    Err(UpstreamError::BadGateway)
 }
 
 fn parse_connect_target(target: &str) -> Option<(String, u16)> {
@@ -182,12 +209,10 @@ fn handle_connection(mut stream: TcpStream, policy: &ValidatedPolicy) -> io::Res
         let Some((host, port)) = parse_connect_target(target) else {
             return send_error(&mut stream, "400 Bad Request");
         };
-        let Some(addr) = resolve_allowed_addr(policy, &host, port) else {
-            return send_error(&mut stream, "403 Forbidden");
-        };
-        let upstream = match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+        let upstream = match connect_allowed(policy, &host, port) {
             Ok(conn) => conn,
-            Err(_) => return send_error(&mut stream, "502 Bad Gateway"),
+            Err(UpstreamError::Forbidden) => return send_error(&mut stream, "403 Forbidden"),
+            Err(UpstreamError::BadGateway) => return send_error(&mut stream, "502 Bad Gateway"),
         };
         upstream.set_read_timeout(Some(IO_TIMEOUT))?;
         upstream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -199,12 +224,10 @@ fn handle_connection(mut stream: TcpStream, policy: &ValidatedPolicy) -> io::Res
     let Some((host, port, origin_target)) = parse_http_proxy_target(target) else {
         return send_error(&mut stream, "400 Bad Request");
     };
-    let Some(addr) = resolve_allowed_addr(policy, &host, port) else {
-        return send_error(&mut stream, "403 Forbidden");
-    };
-    let mut upstream = match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+    let mut upstream = match connect_allowed(policy, &host, port) {
         Ok(conn) => conn,
-        Err(_) => return send_error(&mut stream, "502 Bad Gateway"),
+        Err(UpstreamError::Forbidden) => return send_error(&mut stream, "403 Forbidden"),
+        Err(UpstreamError::BadGateway) => return send_error(&mut stream, "502 Bad Gateway"),
     };
     upstream.set_read_timeout(Some(IO_TIMEOUT))?;
     upstream.set_write_timeout(Some(IO_TIMEOUT))?;

@@ -52,12 +52,14 @@ pub struct FilesystemPolicy {
 pub struct ValidatedPolicy {
     pub allowed_domains: BTreeSet<String>,
     pub denied_domains: BTreeSet<String>,
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub allow_unix_sockets: Vec<String>,
     pub allow_local_binding: bool,
     pub deny_read: Vec<String>,
     pub allow_read: Vec<String>,
     pub allow_write: Vec<String>,
     pub deny_write: Vec<String>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub allow_apple_events: bool,
 }
 
@@ -137,6 +139,9 @@ impl ValidatedPolicy {
                     || v4.octets()[0] >= 224)
             }
             IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    return self.is_ip_allowed(&host, IpAddr::V4(v4));
+                }
                 if self.allow_local_binding && loopback_host && v6.is_loopback() {
                     return true;
                 }
@@ -219,4 +224,42 @@ fn is_ipv6_unique_local(address: Ipv6Addr) -> bool {
 
 fn is_ipv6_link_local(address: Ipv6Addr) -> bool {
     address.segments()[0] & 0xffc0 == 0xfe80
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn policy_with_local(allow_local_binding: bool) -> ValidatedPolicy {
+        ValidatedPolicy {
+            allowed_domains: BTreeSet::from(["example.com".to_string()]),
+            denied_domains: BTreeSet::new(),
+            allow_local_binding,
+            deny_read: Vec::new(),
+            allow_read: Vec::new(),
+            allow_write: Vec::new(),
+            deny_write: Vec::new(),
+            allow_unix_sockets: Vec::new(),
+            allow_apple_events: false,
+        }
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_is_filtered_by_ipv4_rules() {
+        let p = policy_with_local(false);
+        let mapped_loopback: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        let mapped_metadata: IpAddr = "::ffff:169.254.169.254".parse().unwrap();
+        let mapped_private: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
+        let mapped_public: IpAddr = "::ffff:93.184.216.34".parse().unwrap();
+
+        assert!(!p.is_ip_allowed("localhost", mapped_loopback));
+        assert!(!p.is_ip_allowed("example.com", mapped_metadata));
+        assert!(!p.is_ip_allowed("example.com", mapped_private));
+        assert!(p.is_ip_allowed("example.com", mapped_public));
+
+        let p_local = policy_with_local(true);
+        assert!(p_local.is_ip_allowed("localhost", mapped_loopback));
+        assert!(!p_local.is_ip_allowed("localhost", mapped_metadata));
+    }
 }

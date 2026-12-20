@@ -297,7 +297,7 @@ pub fn resolve_sandbox_command(configured: &str) -> PathBuf {
     if configured != "srt" {
         return PathBuf::from(configured);
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(parent) = exe.parent() {

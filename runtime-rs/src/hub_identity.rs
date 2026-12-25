@@ -138,7 +138,7 @@ mod tests {
         let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0; 4096];
+            let mut request = [0; 16384];
             let count = socket.read(&mut request).await.unwrap();
             assert!(String::from_utf8_lossy(&request[..count])
                 .starts_with("POST /v1/identity/session "));
@@ -161,6 +161,45 @@ mod tests {
                 .tenant_id,
             "user:user_test"
         );
+        #[cfg(feature = "hosted-identity")]
+        {
+            let pq_signer = tradeassembly_identity_sdk::pq_jwt::MlDsa65TokenSigner::from_seed(
+                "hub-pq-test",
+                &[11u8; 32],
+            )
+            .unwrap();
+            let now = chrono::Utc::now().timestamp();
+            let pq_bearer = pq_signer
+                .sign_compact_jws(
+                    tradeassembly_identity_sdk::pq_jwt::HUB_GRANT_TOKEN_TYP,
+                    &tradeassembly_identity_sdk::pq_jwt::HubAccessGrantClaims {
+                        iss: "https://hub.tradeassembly.ai".into(),
+                        sub: "user_test".into(),
+                        aud: "tradeassembly-core".into(),
+                        client_id: "client_test".into(),
+                        org_id: Some("org_pq".into()),
+                        permissions: vec!["hub:identity:read".into()],
+                        jti: "jti-pq-test".into(),
+                        iat: now,
+                        nbf: now,
+                        exp: now + 300,
+                    },
+                )
+                .unwrap();
+            assert!(pq_bearer.len() > 4_400);
+            let endpoint = respond(
+                "200 OK",
+                r#"{"subject_id":"user_test","tenant_id":"org_pq"}"#,
+            )
+            .await;
+            assert_eq!(
+                request_projection(endpoint, &pq_bearer, "user_test")
+                    .await
+                    .unwrap()
+                    .tenant_id,
+                "org_pq"
+            );
+        }
         let endpoint = respond("200 OK", r#"{"subject_id":"other","tenant_id":"tenant"}"#).await;
         assert_eq!(
             request_projection(endpoint, "synthetic-test-token", "user_test")

@@ -560,3 +560,241 @@ async fn external_oidc_server_mock_uses_the_same_provider_port_when_configured()
         .await
         .unwrap();
 }
+
+struct PqIssuerState {
+    issuer: String,
+    keyring: tradeassembly_identity_sdk::pq_jwt::MlDsa65Keyring,
+    expected_nonce: Option<String>,
+    force_rs256_token: bool,
+    force_bad_at_hash: bool,
+    omit_jwks: bool,
+}
+
+#[derive(Clone)]
+struct SharedPqIssuer(Arc<Mutex<PqIssuerState>>);
+
+struct PqTestIssuer {
+    issuer: String,
+    state: SharedPqIssuer,
+}
+
+impl PqTestIssuer {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind pq test issuer");
+        let address = listener.local_addr().expect("pq issuer address");
+        let issuer = format!("http://{address}");
+        let signer =
+            tradeassembly_identity_sdk::pq_jwt::MlDsa65TokenSigner::from_seed("pq-k1", &[31u8; 32])
+                .unwrap();
+        let state = SharedPqIssuer(Arc::new(Mutex::new(PqIssuerState {
+            issuer: issuer.clone(),
+            keyring: tradeassembly_identity_sdk::pq_jwt::MlDsa65Keyring::new(signer).unwrap(),
+            expected_nonce: None,
+            force_rs256_token: false,
+            force_bad_at_hash: false,
+            omit_jwks: false,
+        })));
+        let app = Router::new()
+            .route("/.well-known/openid-configuration", get(pq_discovery))
+            .route("/token", post(pq_token))
+            .route("/jwks", get(pq_jwks))
+            .with_state(state.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve pq issuer");
+        });
+        Self { issuer, state }
+    }
+
+    fn service(
+        &self,
+        allowed_signing_algorithms: Vec<String>,
+    ) -> OidcService<MemoryPendingAuthorizationStore, SystemClock> {
+        let mut config = OidcClientConfig::oidc_server_mock(&self.issuer, CLIENT_ID, REDIRECT_URI);
+        config.allowed_signing_algorithms = allowed_signing_algorithms;
+        OidcService::new(
+            config,
+            Arc::new(MemoryPendingAuthorizationStore::new(16).unwrap()),
+            Arc::new(SystemClock),
+        )
+        .unwrap()
+    }
+}
+
+async fn pq_discovery(State(state): State<SharedPqIssuer>) -> Json<Value> {
+    let issuer = state.0.lock().unwrap().issuer.clone();
+    Json(json!({
+        "issuer": issuer,
+        "authorization_endpoint": format!("{issuer}/authorize"),
+        "token_endpoint": format!("{issuer}/token"),
+        "jwks_uri": format!("{issuer}/jwks"),
+        "response_types_supported": ["code"],
+        "subject_types_supported": ["public"],
+        "id_token_signing_alg_values_supported": ["ML-DSA-65"],
+    }))
+}
+
+async fn pq_jwks(State(state): State<SharedPqIssuer>) -> Json<Value> {
+    let guard = state.0.lock().unwrap();
+    if guard.omit_jwks {
+        Json(json!({ "keys": [] }))
+    } else {
+        Json(guard.keyring.jwks_value())
+    }
+}
+
+async fn pq_token(
+    State(state): State<SharedPqIssuer>,
+    Form(form): Form<std::collections::HashMap<String, String>>,
+) -> Json<Value> {
+    let guard = state.0.lock().unwrap();
+    let grant_type = form.get("grant_type").map(String::as_str);
+    let at_hash_source = if guard.force_bad_at_hash {
+        "wrong-access-token"
+    } else {
+        ACCESS_TOKEN
+    };
+    let at_hash = URL_SAFE_NO_PAD.encode(&Sha256::digest(at_hash_source.as_bytes())[..16]);
+    let now = Utc::now().timestamp();
+    let mut claims = json!({
+        "iss": guard.issuer,
+        "sub": "pq-user-1",
+        "aud": CLIENT_ID,
+        "exp": now + 300,
+        "iat": now,
+        "nbf": now,
+        "at_hash": at_hash,
+        "email": "pq-user@example.com",
+        "email_verified": true,
+    });
+    if grant_type == Some("authorization_code") {
+        claims["nonce"] = json!(guard.expected_nonce.clone().expect("nonce"));
+    }
+    let id_token = if guard.force_rs256_token {
+        let (first, _) = test_keys();
+        encode_id_token(first, "RS256", &claims)
+    } else {
+        guard
+            .keyring
+            .active_signer()
+            .sign_compact_jws("JWT", &claims)
+            .unwrap()
+    };
+    Json(json!({
+        "access_token": ACCESS_TOKEN,
+        "token_type": "Bearer",
+        "expires_in": 300,
+        "refresh_token": "pq-refresh-1",
+        "id_token": id_token,
+    }))
+}
+
+#[tokio::test]
+async fn ml_dsa_65_oidc_login_refresh_rotation_revocation_and_alg_pinning() {
+    let issuer = PqTestIssuer::start().await;
+    let pq_service = issuer.service(vec!["ML-DSA-65".into()]);
+
+    // Login + grant + refresh happy path
+    let req = pq_service.begin_authorization().await.unwrap();
+    let url = Url::parse(&req.authorization_url).unwrap();
+    let pairs: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+    issuer.state.0.lock().unwrap().expected_nonce = Some(pairs["nonce"].clone());
+
+    let grant = pq_service
+        .complete_authorization_grant(AuthorizationCallback::new(
+            "pq-code-1",
+            pairs["state"].clone(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(grant.identity.subject, "pq-user-1");
+
+    let refreshed = pq_service
+        .refresh_authorization_grant(
+            grant.refresh_token.as_ref().unwrap(),
+            &issuer.issuer,
+            "pq-user-1",
+        )
+        .await
+        .unwrap();
+    assert_eq!(refreshed.identity.subject, "pq-user-1");
+
+    // Key rotation succeeds
+    let next_signer =
+        tradeassembly_identity_sdk::pq_jwt::MlDsa65TokenSigner::from_seed("pq-k2", &[32u8; 32])
+            .unwrap();
+    {
+        let mut guard = issuer.state.0.lock().unwrap();
+        guard.keyring.rotate(next_signer).unwrap();
+        guard.keyring.retire_key("pq-k1").unwrap();
+    }
+    let rotated = pq_service
+        .refresh_authorization_grant(
+            refreshed.refresh_token.as_ref().unwrap(),
+            &issuer.issuer,
+            "pq-user-1",
+        )
+        .await
+        .unwrap();
+    assert_eq!(rotated.identity.subject, "pq-user-1");
+
+    // Algorithm pinning: RS256 token is rejected when only ML-DSA-65 is allowed
+    issuer.state.0.lock().unwrap().force_rs256_token = true;
+    assert!(matches!(
+        pq_service
+            .refresh_authorization_grant(
+                rotated.refresh_token.as_ref().unwrap(),
+                &issuer.issuer,
+                "pq-user-1",
+            )
+            .await,
+        Err(OidcError::UnsupportedSigningAlgorithm)
+    ));
+    issuer.state.0.lock().unwrap().force_rs256_token = false;
+
+    // Access token substitution detected via at_hash mismatch
+    issuer.state.0.lock().unwrap().force_bad_at_hash = true;
+    assert!(matches!(
+        pq_service
+            .refresh_authorization_grant(
+                rotated.refresh_token.as_ref().unwrap(),
+                &issuer.issuer,
+                "pq-user-1",
+            )
+            .await,
+        Err(OidcError::AccessTokenSubstitution)
+    ));
+    issuer.state.0.lock().unwrap().force_bad_at_hash = false;
+
+    // Revoked key (removed from JWKS) is rejected
+    issuer.state.0.lock().unwrap().omit_jwks = true;
+    assert!(matches!(
+        pq_service
+            .refresh_authorization_grant(
+                rotated.refresh_token.as_ref().unwrap(),
+                &issuer.issuer,
+                "pq-user-1",
+            )
+            .await,
+        Err(OidcError::IdTokenVerificationFailed)
+    ));
+    issuer.state.0.lock().unwrap().omit_jwks = false;
+
+    // Verify RS256-only config fails closed when completing auth against an ML-DSA-65 issuer
+    let rs256_only_service = issuer.service(vec!["RS256".into()]);
+    let rs256_req = rs256_only_service.begin_authorization().await.unwrap();
+    let rs256_url = Url::parse(&rs256_req.authorization_url).unwrap();
+    let rs256_pairs: std::collections::HashMap<_, _> =
+        rs256_url.query_pairs().into_owned().collect();
+    issuer.state.0.lock().unwrap().expected_nonce = Some(rs256_pairs["nonce"].clone());
+    assert!(matches!(
+        rs256_only_service
+            .complete_authorization_grant(AuthorizationCallback::new(
+                "pq-code-rs256-fail",
+                rs256_pairs["state"].clone(),
+            ))
+            .await,
+        Err(OidcError::UnsupportedSigningAlgorithm | OidcError::TokenExchangeFailed)
+    ));
+}

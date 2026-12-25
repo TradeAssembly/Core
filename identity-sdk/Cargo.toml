@@ -7,6 +7,7 @@ license-file = "../LICENSE"
 
 [dependencies]
 async-trait = "0.1"
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["alloc", "non-fips"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 http = "1"

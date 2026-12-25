@@ -17,6 +17,18 @@ fn powershell_path() -> PathBuf {
     candidate
 }
 
+fn strip_verbatim(path: &std::path::Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    PathBuf::from(raw.strip_prefix(r"\\?\").unwrap_or(&raw))
+}
+
+fn ps_single_quoted(path: &std::path::Path) -> String {
+    strip_verbatim(path)
+        .display()
+        .to_string()
+        .replace('\'', "''")
+}
+
 fn sandbox_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_tradeassembly-sandbox"))
 }
@@ -30,12 +42,25 @@ fn write_settings(dir: &std::path::Path, value: serde_json::Value) -> PathBuf {
 #[test]
 fn appcontainer_piped_stdio_args_and_env_scrubbing() {
     let tmp = tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
+    let root = strip_verbatim(&tmp.path().canonicalize().unwrap());
+    let probe_script = root.join("probe.ps1");
+    fs::write(
+        &probe_script,
+        "Write-Output ('ARG=' + $args[0])\r\n\
+         Write-Output ('SECRET=' + $env:TRADEASSEMBLY_SECRET_LEAK)\r\n\
+         whoami /groups /fo csv /nh\r\n",
+    )
+    .unwrap();
     let settings = write_settings(
         &root,
         json!({
             "network": { "allowedDomains": [], "deniedDomains": [], "allowUnixSockets": [], "allowLocalBinding": false },
-            "filesystem": { "denyRead": [], "allowRead": [], "allowWrite": [], "denyWrite": [] },
+            "filesystem": {
+                "denyRead": [],
+                "allowRead": [probe_script.display().to_string()],
+                "allowWrite": [],
+                "denyWrite": []
+            },
             "allowAppleEvents": false
         }),
     );
@@ -47,8 +72,10 @@ fn appcontainer_piped_stdio_args_and_env_scrubbing() {
         .args([
             "-NoProfile",
             "-NonInteractive",
-            "-Command",
-            "Write-Output ('ARG=' + $args[0]); Write-Output ('SECRET=' + $env:TRADEASSEMBLY_SECRET_LEAK); whoami /groups /fo csv /nh",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &probe_script.display().to_string(),
             "argument with spaces & ; intact",
         ])
         .env("TRADEASSEMBLY_SECRET_LEAK", "must-be-scrubbed")
@@ -79,7 +106,7 @@ fn appcontainer_piped_stdio_args_and_env_scrubbing() {
 #[test]
 fn appcontainer_enforces_fs_acls_and_leaves_zero_orphaned_aces() {
     let tmp = tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
+    let root = strip_verbatim(&tmp.path().canonicalize().unwrap());
     let allow_read_file = root.join("allowed_read.txt");
     let allow_write_file = root.join("allowed_write.txt");
     let deny_read_file = root.join("denied_read.txt");
@@ -111,10 +138,10 @@ fn appcontainer_enforces_fs_acls_and_leaves_zero_orphaned_aces() {
          try {{ [void][System.IO.File]::ReadAllText('{}'); exit 22 }} catch {{ }}; \
          try {{ [System.IO.File]::WriteAllText('{}', 'tampered'); exit 23 }} catch {{ }}; \
          exit 0",
-        allow_read_file.display().to_string().replace('\\', r"\\"),
-        allow_write_file.display().to_string().replace('\\', r"\\"),
-        deny_read_file.display().to_string().replace('\\', r"\\"),
-        deny_write_file.display().to_string().replace('\\', r"\\"),
+        ps_single_quoted(&allow_read_file),
+        ps_single_quoted(&allow_write_file),
+        ps_single_quoted(&deny_read_file),
+        ps_single_quoted(&deny_write_file),
     );
 
     let output = Command::new(sandbox_bin())
@@ -233,12 +260,26 @@ fn proxied_wfp_appcontainer_allows_allowlisted_host_and_blocks_direct_bypass() {
     let script = format!(
         "$ErrorActionPreference = 'Stop'; \
          if ([string]::IsNullOrEmpty($env:HTTP_PROXY)) {{ exit 31 }}; \
-         $resp = (Invoke-WebRequest -UseBasicParsing -Proxy $env:HTTP_PROXY -Uri 'http://localhost:{}/ok').Content; \
-         if ($resp -ne 'ok') {{ exit 32 }}; \
-         try {{ [void](Invoke-WebRequest -UseBasicParsing -Proxy $env:HTTP_PROXY -Uri 'http://blocked.example/'); exit 33 }} catch {{ }}; \
+         $u = [Uri]$env:HTTP_PROXY; \
+         $enc = [System.Text.Encoding]::ASCII; \
+         $c = [System.Net.Sockets.TcpClient]::new($u.Host, $u.Port); \
+         $s = $c.GetStream(); \
+         $req = $enc.GetBytes(\"GET http://localhost:{}/ok HTTP/1.1`r`nHost: localhost:{}`r`nConnection: close`r`n`r`n\"); \
+         $s.Write($req, 0, $req.Length); \
+         $resp = [System.IO.StreamReader]::new($s, $enc).ReadToEnd(); \
+         $c.Close(); \
+         if (-not $resp.Contains('200 OK') -or -not $resp.EndsWith('ok')) {{ exit 32 }}; \
+         $cB = [System.Net.Sockets.TcpClient]::new($u.Host, $u.Port); \
+         $sB = $cB.GetStream(); \
+         $reqB = $enc.GetBytes(\"GET http://blocked.example/ HTTP/1.1`r`nHost: blocked.example`r`nConnection: close`r`n`r`n\"); \
+         $sB.Write($reqB, 0, $reqB.Length); \
+         $respB = [System.IO.StreamReader]::new($sB, $enc).ReadToEnd(); \
+         $cB.Close(); \
+         if (-not $respB.Contains('403')) {{ exit 33 }}; \
          try {{ $c1 = [System.Net.Sockets.TcpClient]::new('127.0.0.1', {}); $c1.Close(); exit 34 }} catch {{ }}; \
          try {{ $c2 = [System.Net.Sockets.TcpClient]::new('127.0.0.1', {}); $c2.Close(); exit 35 }} catch {{ }}; \
          exit 0",
+        allowed_addr.port(),
         allowed_addr.port(),
         allowed_addr.port(),
         blocked_addr.port(),

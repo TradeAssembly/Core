@@ -373,7 +373,7 @@ mod runtime {
         let job = ACTIVE_JOB.load(Ordering::Acquire);
         if !job.is_null() {
             unsafe {
-                let _ = TerminateJobObject(job as HANDLE, 1);
+                let _ = TerminateJobObject(job, 1);
             }
             1
         } else {
@@ -385,7 +385,7 @@ mod runtime {
 
     impl ConsoleCtrlGuard {
         fn install(job: HANDLE) -> Self {
-            ACTIVE_JOB.store(job as *mut c_void, Ordering::Release);
+            ACTIVE_JOB.store(job, Ordering::Release);
             unsafe {
                 let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
             }

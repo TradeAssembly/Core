@@ -218,6 +218,7 @@ mod runtime {
     use super::*;
     use crate::proxy::AllowlistProxy;
     use crate::ParsedInvocation;
+    use std::collections::BTreeSet;
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::process::ExitCode;
@@ -519,10 +520,9 @@ mod runtime {
             let guard = Self { engine };
 
             let pid = unsafe { GetCurrentProcessId() };
-            let sublayer_key = GUID::from_u128(
-                0x7e4c_91b2_0000_4000_8000_0000_0000_0000_u128
-                    ^ ((u128::from(pid) << 64) | u128::from(seq)),
-            );
+            let sublayer_u128 = 0x7e4c_91b2_0000_4000_8000_0000_0000_0000_u128
+                ^ ((u128::from(pid) << 64) | (u128::from(seq) << 4));
+            let sublayer_key = GUID::from_u128(sublayer_u128);
             let mut sublayer_name = to_wide_null(OsStr::new("TradeAssembly Sandbox Sublayer"));
             let sublayer = FWPM_SUBLAYER0 {
                 subLayerKey: sublayer_key,
@@ -560,7 +560,7 @@ mod runtime {
             };
             permit_weight.Anonymous.uint8 = 10;
             let permit_filter = FWPM_FILTER0 {
-                filterKey: GUID::from_u128(sublayer_key.to_u128() ^ 1),
+                filterKey: GUID::from_u128(sublayer_u128 ^ 1),
                 displayData: FWPM_DISPLAY_DATA0 {
                     name: permit_name.as_mut_ptr(),
                     description: null_mut(),
@@ -590,7 +590,7 @@ mod runtime {
                 engine,
                 FWPM_LAYER_ALE_AUTH_CONNECT_V4,
                 sublayer_key,
-                GUID::from_u128(sublayer_key.to_u128() ^ 2),
+                GUID::from_u128(sublayer_u128 ^ 2),
                 "TradeAssembly Block Direct IPv4",
                 app_sid,
             )?;
@@ -600,7 +600,7 @@ mod runtime {
                 engine,
                 FWPM_LAYER_ALE_AUTH_CONNECT_V6,
                 sublayer_key,
-                GUID::from_u128(sublayer_key.to_u128() ^ 3),
+                GUID::from_u128(sublayer_u128 ^ 3),
                 "TradeAssembly Block Direct IPv6",
                 app_sid,
             )?;

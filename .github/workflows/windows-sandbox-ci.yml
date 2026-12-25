@@ -1,0 +1,37 @@
+# Copyright (c) 2026 OptionLab LLC. All rights reserved.
+name: Windows Sandbox CI
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windows-sandbox-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows-sandbox:
+    name: Windows AppContainer + WFP Sandbox
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Format, clippy, native AppContainer + WFP tests, and release build
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy --locked -p tradeassembly-sandbox-launcher --all-targets -- -D warnings
+          cargo test --locked -p tradeassembly-sandbox-launcher
+          cargo build --release --locked -p tradeassembly-sandbox-launcher --bin tradeassembly-sandbox
+          ls -lh target/release/tradeassembly-sandbox.exe

@@ -2,20 +2,21 @@
 //!
 //! Preserves `--settings <json> <executable> [args...]`, environment scrubbing,
 //! and fail-closed isolation. Native in-process sandboxing runs on macOS
-//! (Seatbelt + proxy) and Linux (Landlock LSM + seccomp-bpf + unprivileged
-//! netns proxy bridge), with zero Node.js or npm runtime required; Windows
-//! retains the bundled launcher path until a dedicated Windows CI follow-up.
+//! (Seatbelt + proxy), Linux (Landlock LSM + seccomp-bpf + unprivileged netns
+//! proxy bridge), and Windows (Win32 AppContainer + Job Object + NTFS ACLs +
+//! dynamic WFP outbound fence), with zero Node.js or npm runtime required.
 
 #[cfg(any(target_os = "linux", test))]
 #[allow(dead_code)]
 mod linux;
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
-#[cfg_attr(windows, allow(dead_code))]
 mod policy;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod proxy;
 #[cfg(target_os = "macos")]
 mod seatbelt;
+#[cfg(any(target_os = "windows", test))]
+#[allow(dead_code)]
+mod windows;
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -182,14 +183,14 @@ fn scrubbed_environment(command: &mut Command) -> Result<(), ()> {
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) struct ParsedInvocation {
     pub(crate) settings: PathBuf,
     pub(crate) executable: PathBuf,
     pub(crate) args: Vec<OsString>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn make_absolute(path: &Path) -> Result<PathBuf, String> {
     if path.is_absolute() {
         return Ok(path.to_path_buf());
@@ -203,7 +204,7 @@ fn make_absolute(path: &Path) -> Result<PathBuf, String> {
     Ok(cwd.join(path))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn parse_invocation(args: &[OsString]) -> Result<ParsedInvocation, String> {
     if args.len() < 4 || args[1].as_os_str() != OsStr::new("--settings") {
         return Err("usage: tradeassembly-sandbox --settings <json> <executable> [args...]".into());
@@ -303,47 +304,12 @@ fn main() -> ExitCode {
 }
 
 #[cfg(target_os = "windows")]
-fn bundled_command(args: Vec<OsString>) -> Result<Command, ()> {
-    let executable = std::env::current_exe().map_err(|_| ())?;
-    let root = bundle_root(&executable)?;
-    let paths = resolve_bundle_paths(&root)?;
-    let mut command = Command::new(paths.node);
-    command.arg(paths.cli);
-    let forwarded = forwarded_args(args.into_iter().skip(1));
-    if forwarded.len() < 3 || forwarded[0].as_os_str() != OsStr::new("--settings") {
-        return Err(());
-    }
-    let executable = PathBuf::from(&forwarded[2]);
-    if !executable.is_absolute() || !executable.is_file() {
-        return Err(());
-    }
-    let executable = executable.to_str().ok_or(())?;
-    let arguments = forwarded[3..]
-        .iter()
-        .map(|argument| argument.to_str().ok_or(()))
-        .collect::<Result<Vec<_>, _>>()?;
-    command
-        .arg("--settings")
-        .arg(&forwarded[1])
-        .arg("-c")
-        .arg(windows_srt_command(executable, &arguments)?);
-    scrubbed_environment(&mut command)?;
-    Ok(command)
-}
-
-#[cfg(target_os = "windows")]
 fn main() -> ExitCode {
-    match bundled_command(std::env::args_os().collect())
-        .and_then(|mut command| command.status().map_err(|_| ()))
-    {
-        Ok(status) => ExitCode::from(
-            status
-                .code()
-                .and_then(|code| u8::try_from(code).ok())
-                .unwrap_or(1),
-        ),
-        Err(()) => {
-            eprintln!("tradeassembly-sandbox: bundled runtime unavailable");
+    let args: Vec<OsString> = std::env::args_os().collect();
+    match parse_invocation(&args).and_then(|inv| windows::run_native_windows(&inv)) {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("tradeassembly-sandbox: {error}");
             ExitCode::FAILURE
         }
     }
@@ -378,8 +344,19 @@ mod tests {
     fn bundle_paths_resolve_from_launcher_root() {
         let (_dir, root) = make_bundle();
         let paths = resolve_bundle_paths(&root).expect("valid bundle");
-        assert_eq!(paths.node, root.join(NODE_RELATIVE).canonicalize().unwrap());
-        assert_eq!(paths.cli, root.join(CLI_RELATIVE).canonicalize().unwrap());
+        let expected = |rel: &str| -> PathBuf {
+            let canonical = root.join(rel).canonicalize().unwrap();
+            #[cfg(windows)]
+            {
+                windows_ordinary_path(&canonical).unwrap()
+            }
+            #[cfg(not(windows))]
+            {
+                canonical
+            }
+        };
+        assert_eq!(paths.node, expected(NODE_RELATIVE));
+        assert_eq!(paths.cli, expected(CLI_RELATIVE));
     }
 
     #[test]

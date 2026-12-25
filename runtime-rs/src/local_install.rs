@@ -213,18 +213,7 @@ fn bundled_sandbox_command() -> Option<String> {
     } else {
         "tradeassembly-sandbox"
     });
-    if !launcher.is_file()
-        || !root
-            .join(if cfg!(windows) {
-                "runtime/node/bin/node.exe"
-            } else {
-                "runtime/node/bin/node"
-            })
-            .is_file()
-        || !root
-            .join("runtime/node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js")
-            .is_file()
-    {
+    if !launcher.is_file() {
         return None;
     }
     Some(launcher.display().to_string())

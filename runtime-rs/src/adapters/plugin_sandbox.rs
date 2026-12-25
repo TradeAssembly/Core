@@ -85,15 +85,24 @@ impl SandboxRuntimePluginSandbox {
         check_domain_bounds(&request.allowed_domains)?;
         let allowed_domains =
             normalized_domains(&request.allowed_domains, self.allow_local_egress)?;
-        let home = std::env::var("HOME").ok().filter(|value| !value.is_empty());
-        if home
-            .as_ref()
-            .is_some_and(|value| value.len() > MAX_SANDBOX_PATH_BYTES)
-            || request.install_root.as_os_str().len() > MAX_SANDBOX_PATH_BYTES
-        {
+        let mut deny_read = Vec::new();
+        #[cfg(windows)]
+        let home_vars = ["USERPROFILE", "HOME"];
+        #[cfg(not(windows))]
+        let home_vars = ["HOME"];
+        for var in home_vars {
+            if let Some(value) = std::env::var(var).ok().filter(|v| !v.is_empty()) {
+                if value.len() > MAX_SANDBOX_PATH_BYTES {
+                    return Err("plugin_sandbox_policy_invalid".into());
+                }
+                if !deny_read.iter().any(|existing| existing == &value) {
+                    deny_read.push(value);
+                }
+            }
+        }
+        if request.install_root.as_os_str().len() > MAX_SANDBOX_PATH_BYTES {
             return Err("plugin_sandbox_policy_invalid".into());
         }
-        let deny_read = home.into_iter().collect::<Vec<_>>();
         let settings = json!({
             "network": {
                 "allowedDomains": allowed_domains,
@@ -297,12 +306,17 @@ pub fn resolve_sandbox_command(configured: &str) -> PathBuf {
     if configured != "srt" {
         return PathBuf::from(configured);
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
+        let bin_name = if cfg!(windows) {
+            "tradeassembly-sandbox.exe"
+        } else {
+            "tradeassembly-sandbox"
+        };
         if let Ok(exe) = std::env::current_exe() {
             if let Some(parent) = exe.parent() {
                 for dir in [Some(parent), parent.parent()].into_iter().flatten() {
-                    let candidate = dir.join("tradeassembly-sandbox");
+                    let candidate = dir.join(bin_name);
                     if candidate.is_file() {
                         return candidate;
                     }
@@ -312,13 +326,14 @@ pub fn resolve_sandbox_command(configured: &str) -> PathBuf {
         #[cfg(debug_assertions)]
         {
             if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR") {
-                let candidate = PathBuf::from(target_dir).join("debug/tradeassembly-sandbox");
+                let candidate = PathBuf::from(target_dir).join("debug").join(bin_name);
                 if candidate.is_file() {
                     return candidate;
                 }
             }
             let workspace_debug = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../target/debug/tradeassembly-sandbox");
+                .join("../target/debug")
+                .join(bin_name);
             if workspace_debug.is_file() {
                 return workspace_debug;
             }

@@ -60,8 +60,10 @@ directory for a clean test; never reuse or reset someone else's rig. Upgrades
 and rollback need a dedicated migration procedure before public distribution.
 
 Setup provisions policy state and, when run from the bundle, records the absolute
-bundled sandbox launcher in runtime configuration. Node and SRT are bundled;
-customer npm/Node installation is not required. `sandboxConfigured` reports that
+bundled native sandbox launcher (`bin/tradeassembly-sandbox`) in runtime
+configuration. The launcher uses native OS isolation (Seatbelt on macOS, Landlock
++ seccomp + netns proxy on Linux, AppContainer + WFP on Windows); customer
+npm/Node installation is not required. `sandboxConfigured` reports that
 configuration, not broker connectivity or strategy readiness. Plugin installation
 is the separate command above. Policy/agent supervision and the end-to-end
 broker/agent journey remain required F2 work; setup alone is not complete onboarding.

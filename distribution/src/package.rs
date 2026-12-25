@@ -117,14 +117,16 @@ pub(crate) fn verify_delivery_artifacts(
                 &release.target,
             )?;
         }
-        let node = if release.target == TARGETS[4] {
-            "runtime/node/bin/node.exe"
-        } else {
-            "runtime/node/bin/node"
-        };
-        crate::native::binary_target(&candidate_stage.path().join(node), &release.target)?;
         let candidate_descriptor = payload.join(crate::candidate::NAME);
         let described: Value = read_json(&candidate_descriptor)?;
+        if described["nativeInputs"]["nodeSha256"].as_str().is_some() {
+            let node = if release.target == TARGETS[4] {
+                "runtime/node/bin/node.exe"
+            } else {
+                "runtime/node/bin/node"
+            };
+            crate::native::binary_target(&candidate_stage.path().join(node), &release.target)?;
+        }
         if receipt["candidateDescriptorSha256"] != digest(&candidate_descriptor)?
             || receipt["sourceRevisions"]["core"] != described["nativeInputs"]["coreRevision"]
             || receipt["sourceRevisions"]["warden"] != described["nativeInputs"]["wardenRevision"]
@@ -340,7 +342,18 @@ pub fn pack(
 /// Checks release evidence, never substitutes packaging tests for runtime gates.
 /// Each receipt references nonempty hashed artifacts produced on its own target.
 fn verify_windows_native_proof(root: &Path, receipt: &Value) -> Result<()> {
-    if receipt["checks"]["windowsSandboxElevation"]["artifact"] != "installed-package.log"
+    let native_appcontainer = receipt["checks"]
+        .get("windowsSandboxAppContainer")
+        .is_some();
+    if native_appcontainer {
+        if receipt["checks"]["windowsPrivateAcl"]["artifact"] != "windows-private-acl.json"
+            || receipt["checks"]["windowsSandboxAppContainer"]["artifact"] != "sandbox.log"
+            || receipt["checks"]["windowsSandboxWfp"]["artifact"] != "sandbox.log"
+            || receipt["checks"]["windowsSandboxDeniedOwnerSecret"]["artifact"] != "sandbox.log"
+        {
+            return Err("native_windows_proof_source_invalid".into());
+        }
+    } else if receipt["checks"]["windowsSandboxElevation"]["artifact"] != "installed-package.log"
         || receipt["checks"]["windowsPrivateAcl"]["artifact"] != "windows-private-acl.json"
         || receipt["checks"]["windowsSandboxAccount"]["artifact"] != "sandbox.log"
         || receipt["checks"]["windowsSandboxWfp"]["artifact"] != "sandbox.log"
@@ -351,9 +364,14 @@ fn verify_windows_native_proof(root: &Path, receipt: &Value) -> Result<()> {
     let acl: Value = read_json(&root.join("windows-private-acl.json"))?;
     let sandbox = fs::read_to_string(root.join("sandbox.log"))
         .map_err(|_| "native_windows_sandbox_log_unavailable")?;
-    if installed["installed"] != true
-        || installed["windowsSandboxProvisionedNow"] != true
-        || installed["windowsSandboxBehavioralReady"] != true
+    let installer_ready = if native_appcontainer {
+        installed["installed"] == true
+    } else {
+        installed["installed"] == true
+            && installed["windowsSandboxProvisionedNow"] == true
+            && installed["windowsSandboxBehavioralReady"] == true
+    };
+    if !installer_ready
         || acl["schemaVersion"] != "tradeassembly.windows-private-acl.v1"
         || acl["ownerOnlyState"] != true
         || acl["ownerOnlyAuthorityFiles"] != true
@@ -461,12 +479,24 @@ fn verify_native_targets<'a>(
             "sandboxDeniedFilesystem",
         ];
         if target == TARGETS[4] {
-            checks.extend([
-                "windowsPrivateAcl",
-                "windowsSandboxAccount",
-                "windowsSandboxElevation",
-                "windowsSandboxWfp",
-            ]);
+            if receipt["checks"]
+                .get("windowsSandboxAppContainer")
+                .is_some()
+            {
+                checks.extend([
+                    "windowsPrivateAcl",
+                    "windowsSandboxAppContainer",
+                    "windowsSandboxWfp",
+                    "windowsSandboxDeniedOwnerSecret",
+                ]);
+            } else {
+                checks.extend([
+                    "windowsPrivateAcl",
+                    "windowsSandboxAccount",
+                    "windowsSandboxElevation",
+                    "windowsSandboxWfp",
+                ]);
+            }
         }
         if published {
             checks.extend(["npmPublishedIgnoreScripts", "pnpmPublishedIgnoreScripts"]);
@@ -971,7 +1001,6 @@ fn verify_experimental_target(root: &Path, target: &str, version: &str) -> Resul
         ("core", "coreSha256"),
         ("warden", "wardenSha256"),
         ("sandbox", "launcherSha256"),
-        ("node", "nodeSha256"),
         ("alpaca", "alpacaPackageSha256"),
     ] {
         let output = evidence_file(&target_root, &receipt["buildOutputs"][name])?;
@@ -979,6 +1008,14 @@ fn verify_experimental_target(root: &Path, target: &str, version: &str) -> Resul
             return Err(format!(
                 "experimental_build_output_mismatch:{target}:{name}"
             ));
+        }
+    }
+    if descriptor["nativeInputs"]["nodeSha256"].as_str().is_some()
+        || !receipt["buildOutputs"]["node"].is_null()
+    {
+        let output = evidence_file(&target_root, &receipt["buildOutputs"]["node"])?;
+        if descriptor["nativeInputs"]["nodeSha256"] != digest(&output)? {
+            return Err(format!("experimental_build_output_mismatch:{target}:node"));
         }
     }
     Ok(())
@@ -1804,6 +1841,25 @@ mod tests {
         assert_eq!(
             verify_windows_native_proof(root, &receipt).unwrap_err(),
             "native_windows_proof_semantics_invalid"
+        );
+
+        let native_receipt = json!({"checks":{
+            "windowsPrivateAcl":{"artifact":"windows-private-acl.json"},
+            "windowsSandboxAppContainer":{"artifact":"sandbox.log"},
+            "windowsSandboxWfp":{"artifact":"sandbox.log"},
+            "windowsSandboxDeniedOwnerSecret":{"artifact":"sandbox.log"}
+        }});
+        atomic_json(
+            &root.join("installed-package.log"),
+            &json!({"installed":true}),
+        )
+        .unwrap();
+        assert!(verify_windows_native_proof(root, &native_receipt).is_ok());
+        let mut wrong_native = native_receipt.clone();
+        wrong_native["checks"]["windowsSandboxDeniedOwnerSecret"]["artifact"] = json!("other.log");
+        assert_eq!(
+            verify_windows_native_proof(root, &wrong_native).unwrap_err(),
+            "native_windows_proof_source_invalid"
         );
     }
 

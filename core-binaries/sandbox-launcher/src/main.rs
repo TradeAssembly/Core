@@ -18,120 +18,16 @@ mod seatbelt;
 #[allow(dead_code)]
 mod windows;
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+#[cfg(not(target_os = "windows"))]
+use std::process::Command;
+use std::process::ExitCode;
 
 #[cfg(not(target_os = "windows"))]
 const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
 #[cfg(not(target_os = "windows"))]
-const NODE_RELATIVE: &str = "runtime/node/bin/node";
-#[cfg(target_os = "windows")]
-const NODE_RELATIVE: &str = "runtime/node/bin/node.exe";
-const CLI_RELATIVE: &str = "runtime/node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js";
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct BundlePaths {
-    node: PathBuf,
-    cli: PathBuf,
-}
-
-#[allow(dead_code)]
-fn resolve_bundle_paths(root: &Path) -> Result<BundlePaths, ()> {
-    let root = root.canonicalize().map_err(|_| ())?;
-    let node = contained_file(&root, &root.join(NODE_RELATIVE))?;
-    let cli = contained_file(&root, &root.join(CLI_RELATIVE))?;
-    Ok(BundlePaths { node, cli })
-}
-
-#[allow(dead_code)]
-fn contained_file(root: &Path, candidate: &Path) -> Result<PathBuf, ()> {
-    let resolved = candidate.canonicalize().map_err(|_| ())?;
-    if !resolved.starts_with(root) {
-        return Err(());
-    }
-    if !resolved.is_file() {
-        return Err(());
-    }
-    #[cfg(windows)]
-    return windows_ordinary_path(&resolved);
-    #[cfg(not(windows))]
-    Ok(resolved)
-}
-
-#[cfg(any(windows, test))]
-fn windows_ordinary_path(path: &Path) -> Result<PathBuf, ()> {
-    let value = path.to_str().ok_or(())?;
-    let ordinary = value.strip_prefix(r"\\?\").unwrap_or(value);
-    let bytes = ordinary.as_bytes();
-    if bytes.len() < 4
-        || !bytes[0].is_ascii_alphabetic()
-        || bytes[1] != b':'
-        || !matches!(bytes[2], b'\\' | b'/')
-    {
-        return Err(());
-    }
-    Ok(PathBuf::from(ordinary))
-}
-
-#[allow(dead_code)]
-fn bundle_root(executable: &Path) -> Result<PathBuf, ()> {
-    let executable = executable.canonicalize().map_err(|_| ())?;
-    let bin = executable.parent().ok_or(())?;
-    if bin.file_name() != Some(OsStr::new("bin")) {
-        return Err(());
-    }
-    bin.parent().map(Path::to_path_buf).ok_or(())
-}
-
-#[allow(dead_code)]
-fn forwarded_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
-    args.into_iter().collect()
-}
-
-#[cfg(any(windows, test))]
-#[allow(dead_code)]
-fn windows_cmd_argument(value: &str) -> Result<String, ()> {
-    if value.is_empty()
-        || value
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '"' | '%' | '!' | '^'))
-    {
-        return Err(());
-    }
-    if value
-        .bytes()
-        .all(|c| c.is_ascii_alphanumeric() || b"-_./:".contains(&c))
-    {
-        Ok(value.to_owned())
-    } else {
-        Ok(format!("\"{value}\""))
-    }
-}
-
-#[cfg(any(windows, test))]
-#[allow(dead_code)]
-fn windows_srt_command(executable: &str, args: &[&str]) -> Result<String, ()> {
-    let ordinary = executable.strip_prefix(r"\\?\").unwrap_or(executable);
-    let bytes = ordinary.as_bytes();
-    if bytes.len() < 4
-        || !bytes[0].is_ascii_alphabetic()
-        || bytes[1] != b':'
-        || !matches!(bytes[2], b'\\' | b'/')
-    {
-        return Err(());
-    }
-    let executable = ordinary.replace('\\', "/");
-    windows_cmd_argument(&executable)?;
-    let mut command = format!("\"{executable}\"");
-    for arg in args {
-        command.push(' ');
-        command.push_str(&windows_cmd_argument(arg)?);
-    }
-    Ok(command)
-}
-
 #[allow(dead_code)]
 fn scrubbed_environment(command: &mut Command) -> Result<(), ()> {
     command.env_clear();
@@ -146,40 +42,7 @@ fn scrubbed_environment(command: &mut Command) -> Result<(), ()> {
             command.env(name, value);
         }
     }
-    #[cfg(not(target_os = "windows"))]
     command.env("PATH", SYSTEM_PATH);
-    #[cfg(target_os = "windows")]
-    {
-        let system = PathBuf::from(std::env::var_os("SystemRoot").ok_or(())?);
-        if !system.is_absolute() || !system.join("System32/cmd.exe").is_file() {
-            return Err(());
-        }
-        for name in [
-            "SystemRoot",
-            "WINDIR",
-            "ProgramData",
-            "LOCALAPPDATA",
-            "APPDATA",
-            "USERPROFILE",
-            "TEMP",
-            "TMP",
-        ] {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
-        }
-        command.env("ComSpec", system.join("System32/cmd.exe"));
-        command.env(
-            "PATH",
-            std::env::join_paths([
-                system.join("System32"),
-                system.clone(),
-                system.join("System32/Wbem"),
-                system.join("System32/WindowsPowerShell/v1.0"),
-            ])
-            .map_err(|_| ())?,
-        );
-    }
     Ok(())
 }
 
@@ -206,7 +69,7 @@ fn make_absolute(path: &Path) -> Result<PathBuf, String> {
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn parse_invocation(args: &[OsString]) -> Result<ParsedInvocation, String> {
-    if args.len() < 4 || args[1].as_os_str() != OsStr::new("--settings") {
+    if args.len() < 4 || args[1].as_os_str() != "--settings" {
         return Err("usage: tradeassembly-sandbox --settings <json> <executable> [args...]".into());
     }
     let settings = make_absolute(&PathBuf::from(&args[2]))?;
@@ -324,99 +187,10 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use tempfile::tempdir;
+    #[cfg(not(target_os = "windows"))]
+    use std::ffi::OsStr;
 
-    fn make_bundle() -> (tempfile::TempDir, PathBuf) {
-        let dir = tempdir().expect("temporary bundle");
-        let root = dir.path().to_path_buf();
-        fs::create_dir_all(root.join("bin")).expect("bin");
-        fs::create_dir_all(root.join("runtime/node/bin")).expect("node");
-        fs::create_dir_all(root.join("runtime/node_modules/@anthropic-ai/sandbox-runtime/dist"))
-            .expect("cli");
-        fs::write(root.join("bin/tradeassembly-sandbox"), b"launcher").expect("launcher");
-        fs::write(root.join(NODE_RELATIVE), b"node").expect("node file");
-        fs::write(root.join(CLI_RELATIVE), b"cli").expect("cli file");
-        (dir, root)
-    }
-
-    #[test]
-    fn bundle_paths_resolve_from_launcher_root() {
-        let (_dir, root) = make_bundle();
-        let paths = resolve_bundle_paths(&root).expect("valid bundle");
-        let expected = |rel: &str| -> PathBuf {
-            let canonical = root.join(rel).canonicalize().unwrap();
-            #[cfg(windows)]
-            {
-                windows_ordinary_path(&canonical).unwrap()
-            }
-            #[cfg(not(windows))]
-            {
-                canonical
-            }
-        };
-        assert_eq!(paths.node, expected(NODE_RELATIVE));
-        assert_eq!(paths.cli, expected(CLI_RELATIVE));
-    }
-
-    #[test]
-    fn missing_dependency_fails_closed() {
-        let (dir, root) = make_bundle();
-        fs::remove_file(root.join(CLI_RELATIVE)).expect("remove cli");
-        assert!(resolve_bundle_paths(&root).is_err());
-        drop(dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn dependency_symlink_escape_fails_closed() {
-        let (_dir, root) = make_bundle();
-        let outside = tempdir().expect("outside");
-        let outside_cli = outside.path().join("cli.js");
-        fs::write(&outside_cli, b"cli").expect("outside cli");
-        fs::remove_file(root.join(CLI_RELATIVE)).expect("remove cli");
-        std::os::unix::fs::symlink(&outside_cli, root.join(CLI_RELATIVE)).expect("symlink");
-        assert!(resolve_bundle_paths(&root).is_err());
-    }
-
-    #[test]
-    fn arguments_preserve_spaces_and_metacharacters() {
-        let args = vec![
-            OsString::from("--label"),
-            OsString::from("two words; $HOME && echo unsafe"),
-            OsString::from("quotes='\" and \\slashes"),
-        ];
-        assert_eq!(forwarded_args(args.clone()), args);
-    }
-
-    #[test]
-    fn windows_srt_command_quotes_absolute_path_and_shell_arguments() {
-        assert_eq!(
-            windows_srt_command(
-                r"\\?\C:\Program Files\TradeAssembly\node.exe",
-                &["--eval", "process.exit(0)", "argument with spaces & ; intact"],
-            ),
-            Ok("\"C:/Program Files/TradeAssembly/node.exe\" --eval \"process.exit(0)\" \"argument with spaces & ; intact\"".into())
-        );
-        for unsafe_value in ["x%PATH%", "x!var!", "x^&", "x\"&exit", "x\nexit"] {
-            assert!(windows_srt_command(
-                r"C:\Program Files\TradeAssembly\node.exe",
-                &[unsafe_value]
-            )
-            .is_err());
-        }
-        assert!(windows_srt_command(r"\\server\share\node.exe", &[]).is_err());
-    }
-
-    #[test]
-    fn windows_verbatim_bundle_path_is_only_used_for_containment() {
-        assert_eq!(
-            windows_ordinary_path(Path::new(r"\\?\D:\bundle\runtime\node\bin\node.exe")),
-            Ok(PathBuf::from(r"D:\bundle\runtime\node\bin\node.exe"))
-        );
-        assert!(windows_ordinary_path(Path::new(r"\\?\UNC\server\bundle\node.exe")).is_err());
-    }
-
+    #[cfg(not(target_os = "windows"))]
     #[test]
     fn launcher_drops_injection_and_credential_environment() {
         let mut command = Command::new("not-executed");
@@ -468,9 +242,11 @@ mod tests {
     #[cfg(target_os = "macos")]
     mod macos_seatbelt_tests {
         use super::*;
+        use std::fs;
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::os::unix::fs::PermissionsExt;
+        use tempfile::tempdir;
 
         fn make_script(dir: &Path, name: &str, body: &str) -> PathBuf {
             let p = dir.join(name);

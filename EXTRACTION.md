@@ -18,7 +18,7 @@ includes in strategy/src/spec.rs; copy only the required schema/fixtures.
 
 The existing xtask is retained initially to preserve lockfile and harness code;
 its Studio-specific commands must be separated before this becomes public Core.
-Standalone packaging closure additionally includes packaging/sandbox and
+Standalone packaging closure additionally includes
 docs/reference/local-binary-setup.md. Existing bundle-local uses those pinned
 inputs without webapp. Candidate target/f2-local-candidate was assembled in
 session22135, explicitly unsigned/not notarized/not release ready. Its manifest

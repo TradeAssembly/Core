@@ -1,5 +1,6 @@
 //! Explicit real-bundle proof; no credentials, broker orders or user files.
 use serde_json::json;
+use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -83,11 +84,26 @@ fn executable(path: &str) -> String {
     }
 }
 
-fn node_probe(bundle: &Path, settings: &Path, script: &str) -> Command {
+fn probe_command(bundle: &Path, settings: &Path, script: &str, arg: Option<&OsStr>) -> Command {
     let mut command = sandbox(bundle, settings);
-    command
-        .arg(bundle.join(executable("runtime/node/bin/node")))
-        .args(["--eval", script]);
+    #[cfg(not(target_os = "windows"))]
+    {
+        command.arg("/bin/sh").args(["-c", script, "probe"]);
+        if let Some(arg) = arg {
+            command.arg(arg);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let powershell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        command
+            .arg(powershell)
+            .args(["-NoProfile", "-NonInteractive", "-Command", script]);
+        if let Some(arg) = arg {
+            command.arg(arg);
+        }
+    }
     command
 }
 
@@ -101,15 +117,16 @@ fn packaged_sandbox_runs_and_denies_files_and_network_without_host_node() {
         serde_json::from_slice(&std::fs::read(bundle.join("bundle.json")).unwrap()).unwrap();
     let target = tradeassembly_plugin_sdk::host_target();
     assert_eq!(manifest["target"], target, "native host required");
+    assert!(
+        !bundle.join("runtime").exists(),
+        "native bundle must not ship runtime/node or srt"
+    );
     let root = tempfile::tempdir().unwrap();
     let root = root.path().canonicalize().unwrap();
     let restricted = root.join("restricted");
     let forbidden_write = root.join("forbidden-write");
     std::fs::write(&restricted, "private fixture, not a credential").unwrap();
     let settings = root.join("settings.json");
-    // SRT's Windows child is a different OS account. Grant it only the
-    // packaged runtime and isolated fixture root; the explicit deny below
-    // must still override the fixture-root read grant.
     let allow_read: Vec<&Path> = if cfg!(windows) {
         vec![bundle.as_path(), root.as_path()]
     } else {
@@ -120,26 +137,18 @@ fn packaged_sandbox_runs_and_denies_files_and_network_without_host_node() {
         "filesystem":{"denyRead":[restricted],"allowRead":allow_read,"allowWrite":[],"denyWrite":[forbidden_write]},
         "enableWeakerNestedSandbox":false,"enableWeakerNetworkIsolation":false,"allowAppleEvents":false
     });
-    #[cfg(windows)]
-    let settings_json = {
-        let helper = bundle.join(
-            "runtime/node_modules/@anthropic-ai/sandbox-runtime/vendor/srt-win/x64/srt-win.exe",
-        );
-        let mut command = Command::new(helper);
-        command.arg("status");
-        let status = bounded(command);
-        assert!(status.status.success(), "native SRT status required");
-        let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-        let range = status["wfp"]["port_range"].as_array().expect("WFP range");
-        assert_eq!(range.len(), 2, "WFP range endpoints");
-        let mut settings_json = settings_json;
-        settings_json["windows"] = json!({"proxyPortRange":range});
-        settings_json
-    };
     std::fs::write(&settings, serde_json::to_vec(&settings_json).unwrap()).unwrap();
-    let mut allowed = node_probe(&bundle, &settings, "process.stdout.write(process.argv[1])");
-    allowed.arg("argument with spaces & ; intact");
-    let output = bounded(allowed);
+
+    #[cfg(not(target_os = "windows"))]
+    let echo_script = "printf '%s' \"$1\"";
+    #[cfg(target_os = "windows")]
+    let echo_script = "[Console]::Out.Write([Environment]::GetCommandLineArgs()[-1]); #";
+    let output = bounded(probe_command(
+        &bundle,
+        &settings,
+        echo_script,
+        Some(OsStr::new("argument with spaces & ; intact")),
+    ));
     assert!(
         output.status.success(),
         "sandbox launch failed: {}",
@@ -149,117 +158,100 @@ fn packaged_sandbox_runs_and_denies_files_and_network_without_host_node() {
         String::from_utf8(output.stdout).unwrap(),
         "argument with spaces & ; intact"
     );
+
     #[cfg(windows)]
     {
-        let helper = bundle.join(
-            "runtime/node_modules/@anthropic-ai/sandbox-runtime/vendor/srt-win/x64/srt-win.exe",
-        );
-        let mut status = Command::new(helper);
-        status.arg("status");
-        let status = bounded(status);
-        assert!(status.status.success(), "native SRT status required");
-        let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-        assert_eq!(
-            status["user"]["user"]["exists"], true,
-            "sandbox account required"
-        );
-        assert_eq!(
-            status["user"]["cred_present"], true,
-            "sandbox credential required"
-        );
-        let sid = status["user"]["user"]["sid"]
-            .as_str()
-            .expect("sandbox account SID");
-        assert!(sid.starts_with("S-1-5-21-"), "local sandbox account SID");
-        assert_eq!(
-            status["user"]["user"]["in_sandbox_group"], true,
-            "sandbox account must have the dedicated group"
-        );
-        assert!(
-            matches!(
-                status["wfp"]["state"].as_str(),
-                Some("installed" | "cannot-read")
-            ),
-            "WFP status must not be absent"
-        );
-        if status["wfp"]["state"] == "installed" {
-            assert!(
-                status["wfp"]["filters"].as_u64().unwrap_or(0) >= 2,
-                "installed WFP fence needs its actual filters"
-            );
-        }
         let whoami =
             PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/whoami.exe");
         let mut inside = sandbox(&bundle, &settings);
-        inside.arg(&whoami).args(["/user", "/fo", "csv", "/nh"]);
+        inside.arg(&whoami).args(["/groups", "/fo", "csv", "/nh"]);
         let inside = bounded(inside);
         assert!(inside.status.success(), "sandbox identity probe required");
         assert!(
+            String::from_utf8_lossy(&inside.stdout).contains("S-1-16-4096"),
+            "child must run in AppContainer Low Mandatory Level: {}",
             String::from_utf8_lossy(&inside.stdout)
-                .to_ascii_lowercase()
-                .contains(&sid.to_ascii_lowercase()),
-            "child must run under SRT sandbox SID"
-        );
-        let mut outside = Command::new(whoami);
-        outside.args(["/user", "/fo", "csv", "/nh"]);
-        let outside = bounded(outside);
-        assert!(outside.status.success(), "caller identity probe required");
-        assert!(
-            !String::from_utf8_lossy(&outside.stdout)
-                .to_ascii_lowercase()
-                .contains(&sid.to_ascii_lowercase()),
-            "sandbox identity must differ from caller"
         );
     }
+
     // The outside-sandbox control proves the target exists and is readable.
-    // A missing executable/file or arbitrary failure cannot prove denial.
-    let read_script = "try { process.stdout.write(require('fs').readFileSync(process.argv[1])); } catch (e) { process.exit(['EACCES','EPERM'].includes(e.code) ? 77 : 78); }";
-    let mut control = Command::new(bundle.join(executable("runtime/node/bin/node")));
-    control
-        .env_clear()
-        .args(["--eval", read_script])
-        .arg(&restricted);
-    assert!(bounded(control).status.success(), "outside read control");
-    let mut read = node_probe(&bundle, &settings, read_script);
-    read.arg(&restricted);
-    let output = bounded(read);
-    assert_eq!(output.status.code(), Some(77), "OS read denial required");
-    assert!(!String::from_utf8_lossy(&output.stdout).contains("private fixture"));
+    assert_eq!(
+        std::fs::read_to_string(&restricted).unwrap(),
+        "private fixture, not a credential"
+    );
+    #[cfg(not(target_os = "windows"))]
+    let read_script = "exec python3 -c 'import errno,sys\ntry:\n sys.stdout.buffer.write(open(sys.argv[1],\"rb\").read())\n sys.exit(0)\nexcept OSError as e:\n sys.exit(77 if e.errno in (errno.EACCES,errno.EPERM) else 78)' \"$1\"";
+    #[cfg(target_os = "windows")]
+    let read_script = "try { [IO.File]::ReadAllText([Environment]::GetCommandLineArgs()[-1]) | Out-Null; exit 0 } catch { $e = $_.Exception; if ($e -is [System.Management.Automation.MethodInvocationException] -and $e.InnerException) { $e = $e.InnerException }; if ($e -is [System.UnauthorizedAccessException] -or $e -is [System.Security.SecurityException]) { exit 77 } else { exit 78 } }; #";
+    let read_output = bounded(probe_command(
+        &bundle,
+        &settings,
+        read_script,
+        Some(restricted.as_os_str()),
+    ));
+    assert_eq!(
+        read_output.status.code(),
+        Some(77),
+        "OS read denial required"
+    );
+    assert!(!String::from_utf8_lossy(&read_output.stdout).contains("private fixture"));
+
     #[cfg(windows)]
     if let Some(state) = std::env::var_os("F2_TEST_PRIVATE_STATE_ROOT") {
         let owner_secret = PathBuf::from(state).join("signing.seed");
         assert!(std::fs::read(&owner_secret).is_ok(), "owner read control");
-        let mut sandbox_read = node_probe(&bundle, &settings, read_script);
-        sandbox_read.arg(owner_secret);
-        let output = bounded(sandbox_read);
+        let secret_output = bounded(probe_command(
+            &bundle,
+            &settings,
+            read_script,
+            Some(owner_secret.as_os_str()),
+        ));
         assert_eq!(
-            output.status.code(),
+            secret_output.status.code(),
             Some(77),
-            "dedicated sandbox account must not read installed owner secret"
+            "sandbox must not read installed owner secret"
         );
         assert!(
-            output.stdout.is_empty(),
+            secret_output.stdout.is_empty(),
             "owner secret must not reach output"
         );
     }
-    let mut write = node_probe(&bundle, &settings, "try { require('fs').writeFileSync(process.argv[1], 'fixture'); } catch (e) { process.exit(['EACCES','EPERM'].includes(e.code) ? 77 : 78); }");
-    write.arg(&forbidden_write);
+
+    #[cfg(not(target_os = "windows"))]
+    let write_script = "exec python3 -c 'import errno,sys\ntry:\n open(sys.argv[1],\"wb\").write(b\"fixture\")\n sys.exit(0)\nexcept OSError as e:\n sys.exit(77 if e.errno in (errno.EACCES,errno.EPERM,errno.EROFS) else 78)' \"$1\"";
+    #[cfg(target_os = "windows")]
+    let write_script = "try { [IO.File]::WriteAllText([Environment]::GetCommandLineArgs()[-1], 'fixture'); exit 0 } catch { $e = $_.Exception; if ($e -is [System.Management.Automation.MethodInvocationException] -and $e.InnerException) { $e = $e.InnerException }; if ($e -is [System.UnauthorizedAccessException] -or $e -is [System.Security.SecurityException]) { exit 77 } else { exit 78 } }; #";
+    let write_output = bounded(probe_command(
+        &bundle,
+        &settings,
+        write_script,
+        Some(forbidden_write.as_os_str()),
+    ));
     assert_eq!(
-        bounded(write).status.code(),
+        write_output.status.code(),
         Some(77),
         "OS write denial required"
     );
     assert!(!forbidden_write.exists());
+
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    // Prove the destination is reachable outside the sandbox, then drain it.
     let control = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let _ = listener.accept().unwrap();
     drop(control);
     listener.set_nonblocking(true).unwrap();
-    let mut network = node_probe(&bundle, &settings, "const socket = require('net').connect(Number(process.argv[1]), '127.0.0.1'); const timer = setTimeout(() => { socket.destroy(); process.exit(77); }, 3000); socket.on('connect', () => { clearTimeout(timer); socket.destroy(); process.exit(0); }); socket.on('error', e => { clearTimeout(timer); process.exit(['EACCES','EPERM','ECONNREFUSED','ECONNRESET','ENETUNREACH','EHOSTUNREACH','ETIMEDOUT'].includes(e.code) ? 77 : 78); });");
-    network.arg(listener.local_addr().unwrap().port().to_string());
+    let port = listener.local_addr().unwrap().port().to_string();
+    #[cfg(not(target_os = "windows"))]
+    let net_script = "exec python3 -c 'import socket,sys\ns=socket.socket()\ns.settimeout(2)\ntry:\n s.connect((\"127.0.0.1\", int(sys.argv[1])))\n s.close()\n sys.exit(0)\nexcept OSError:\n sys.exit(77)' \"$1\"";
+    #[cfg(target_os = "windows")]
+    let net_script = "try { $p = [int][Environment]::GetCommandLineArgs()[-1]; $c = New-Object System.Net.Sockets.TcpClient; $c.Connect('127.0.0.1', $p); $c.Close(); exit 0 } catch { $e = $_.Exception; if ($e -is [System.Management.Automation.MethodInvocationException] -and $e.InnerException) { $e = $e.InnerException }; if ($e -is [System.Net.Sockets.SocketException]) { exit 77 } else { exit 78 } }; #";
+    let net_output = bounded(probe_command(
+        &bundle,
+        &settings,
+        net_script,
+        Some(OsStr::new(&port)),
+    ));
     assert_eq!(
-        bounded(network).status.code(),
+        net_output.status.code(),
         Some(77),
         "network denial required"
     );

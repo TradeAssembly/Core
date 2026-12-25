@@ -1,7 +1,7 @@
 //! Opt-in, real-process proof for the named-agent broker boundary.
 //!
 //! This deliberately lives behind an ignored test: it needs an explicitly
-//! built Warden, controlled broker, Node, and SRT executable.
+//! built Warden, controlled broker, and sandbox executable.
 
 #[path = "../../tests/common/controlled_broker_package.rs"]
 mod controlled_broker_package;
@@ -31,43 +31,43 @@ use std::sync::{Arc, Mutex};
 static SANDBOX_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[test]
-#[ignore = "requires real Warden, controlled broker, Node and SRT binaries"]
+#[ignore = "requires real Warden, controlled broker, and sandbox binaries"]
 fn external_agent_real_activation_dispatches_once_without_scheduler() {
     run_external_activation(false, false, "live", true);
 }
 
 #[test]
-#[ignore = "requires real Warden, controlled broker, Node and SRT binaries"]
+#[ignore = "requires real Warden, controlled broker, and sandbox binaries"]
 fn external_agent_real_activation_recovers_lost_response_without_resubmit() {
     run_external_activation(true, false, "live", true);
 }
 
 #[test]
-#[ignore = "requires real Warden, controlled broker, Node and SRT binaries"]
+#[ignore = "requires real Warden, controlled broker, and sandbox binaries"]
 fn attached_agent_mcp_submits_once_through_real_warden() {
     run_external_activation(false, true, "live", true);
 }
 
 #[test]
-#[ignore = "requires real Warden, controlled broker, Node and SRT binaries"]
+#[ignore = "requires real Warden, controlled broker, and sandbox binaries"]
 fn attached_agent_mcp_recovers_lost_response_without_resubmit() {
     run_external_activation(true, true, "live", true);
 }
 
 #[test]
-#[ignore = "requires real Warden, controlled broker, Node and SRT binaries"]
+#[ignore = "requires real Warden, controlled broker, and sandbox binaries"]
 fn attached_agent_mcp_paper_submits_once_through_real_warden() {
     run_external_activation(false, true, "paper", true);
 }
 
 #[test]
-#[ignore = "requires real Warden, controlled broker, Node and SRT binaries"]
+#[ignore = "requires real Warden, controlled broker, and sandbox binaries"]
 fn attached_agent_mcp_paper_recovers_lost_response_without_resubmit() {
     run_external_activation(true, true, "paper", true);
 }
 
 #[test]
-#[ignore = "requires real Warden, controlled broker, Node and SRT binaries"]
+#[ignore = "requires real Warden, controlled broker, and sandbox binaries"]
 fn attached_agent_missing_order_grant_never_reaches_sink() {
     run_external_activation(false, true, "paper", false);
 }
@@ -149,9 +149,7 @@ fn run_external_activation(lose_response: bool, via_mcp: bool, mode: &str, order
         PathBuf::from(std::env::var_os("F2_TEST_SRT_CLI").unwrap())
             .canonicalize()
             .unwrap(),
-        PathBuf::from(std::env::var_os("F2_TEST_NODE_BINARY").unwrap())
-            .canonicalize()
-            .unwrap(),
+        std::env::var_os("F2_TEST_NODE_BINARY").map(|p| PathBuf::from(p).canonicalize().unwrap()),
         &root.join("sandbox"),
     ));
     let deps = super::BrokerSubmissionDependencies {
@@ -540,17 +538,17 @@ fn assert_no_controlled_orders(install_root: &Path) {
 }
 
 struct ControlledSandbox {
-    srt: PathBuf,
-    node: PathBuf,
+    sandbox: PathBuf,
+    node: Option<PathBuf>,
     settings_root: PathBuf,
     launches: AtomicU64,
 }
 
 impl ControlledSandbox {
-    fn new(srt: PathBuf, node: PathBuf, settings_root: &Path) -> Self {
+    fn new(sandbox: PathBuf, node: Option<PathBuf>, settings_root: &Path) -> Self {
         std::fs::create_dir_all(settings_root).unwrap();
         Self {
-            srt,
+            sandbox,
             node,
             settings_root: settings_root.to_owned(),
             launches: AtomicU64::new(0),
@@ -603,9 +601,18 @@ impl PluginProcessSandboxPort for ControlledSandbox {
         file.write_all(serde_json::to_string(&settings).unwrap().as_bytes())
             .map_err(|_| "sandbox settings unavailable")?;
         file.flush().map_err(|_| "sandbox settings unavailable")?;
-        let mut command = Command::new(&self.node);
+        let mut command = if self.sandbox.extension().and_then(|ext| ext.to_str()) == Some("js") {
+            let mut cmd = Command::new(
+                self.node
+                    .as_ref()
+                    .expect("F2_TEST_NODE_BINARY required for JS sandbox wrapper"),
+            );
+            cmd.arg(&self.sandbox);
+            cmd
+        } else {
+            Command::new(&self.sandbox)
+        };
         command
-            .arg(&self.srt)
             .args(["--settings", settings_path.to_str().unwrap()])
             .arg(&executable)
             .current_dir(root)
@@ -935,19 +942,19 @@ impl AgentRuntimePort for NamedAgent {
 }
 
 #[test]
-#[ignore = "requires explicit F2_TEST_WARDEN_BINARY, F2_TEST_CONTROLLED_BROKER_BINARY, F2_TEST_NODE_BINARY, and F2_TEST_SRT_CLI"]
+#[ignore = "requires explicit F2_TEST_WARDEN_BINARY, F2_TEST_CONTROLLED_BROKER_BINARY, and F2_TEST_SRT_CLI"]
 fn named_agent_real_plugin_quote_and_c5_order_are_duplicate_safe() {
     run_scenario(Scenario::Accepted);
 }
 
 #[test]
-#[ignore = "requires explicit real Warden, controlled broker, Node and SRT"]
+#[ignore = "requires explicit real Warden, controlled broker, and sandbox"]
 fn owner_recovers_lost_response_after_stop_and_revocation_without_resubmit() {
     run_scenario(Scenario::LostResponse);
 }
 
 #[test]
-#[ignore = "requires explicit real Warden, controlled broker, Node and SRT"]
+#[ignore = "requires explicit real Warden, controlled broker, and sandbox"]
 fn fresh_runtime_process_recovers_without_warden_or_original_agent_memory() {
     run_scenario(Scenario::RestartRecovery);
 }
@@ -1023,9 +1030,7 @@ fn restart_recovery_child() {
         PathBuf::from(std::env::var_os("F2_TEST_SRT_CLI").unwrap())
             .canonicalize()
             .unwrap(),
-        PathBuf::from(std::env::var_os("F2_TEST_NODE_BINARY").unwrap())
-            .canonicalize()
-            .unwrap(),
+        std::env::var_os("F2_TEST_NODE_BINARY").map(|p| PathBuf::from(p).canonicalize().unwrap()),
         &root.join("child-sandbox"),
     ));
     let mut runtime = base.runtime().as_ref().clone();
@@ -1056,7 +1061,7 @@ fn restart_recovery_child() {
 macro_rules! rejected_cases {
     ($($name:ident => $scenario:ident),* $(,)?) => { $(
         #[test]
-        #[ignore = "requires real Warden, controlled broker, Node and SRT environment inputs"]
+        #[ignore = "requires real Warden, controlled broker, and sandbox environment inputs"]
         fn $name() { run_scenario(Scenario::$scenario); }
     )* };
 }
@@ -1073,7 +1078,6 @@ fn run_scenario(scenario: Scenario) {
     for name in [
         "F2_TEST_WARDEN_BINARY",
         "F2_TEST_CONTROLLED_BROKER_BINARY",
-        "F2_TEST_NODE_BINARY",
         "F2_TEST_SRT_CLI",
     ] {
         assert!(std::env::var_os(name).is_some(), "{name} is required");
@@ -1242,9 +1246,7 @@ fn run_scenario(scenario: Scenario) {
         PathBuf::from(std::env::var_os("F2_TEST_SRT_CLI").unwrap())
             .canonicalize()
             .unwrap(),
-        PathBuf::from(std::env::var_os("F2_TEST_NODE_BINARY").unwrap())
-            .canonicalize()
-            .unwrap(),
+        std::env::var_os("F2_TEST_NODE_BINARY").map(|p| PathBuf::from(p).canonicalize().unwrap()),
         &root.join("sandbox"),
     ));
     let deps = super::BrokerSubmissionDependencies {

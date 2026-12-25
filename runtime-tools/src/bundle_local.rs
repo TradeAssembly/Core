@@ -7,13 +7,12 @@ use std::fs;
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
 use tradeassembly_runtime::adapters::plugin_packages::LocalPluginPackageStore;
 use tradeassembly_runtime::ports::{PluginPackageInstallRequest, PluginPackagePort};
 
-const HELP: &str = "cargo xtask bundle-local --core PATH --warden PATH --sandbox-launcher PATH --alpaca-package PATH --node-archive PATH --output NEW_DIRECTORY [--connection-profile PATH]\nCreates an unsigned macOS arm64 candidate. Uses npm ci on the build host only. Never publishes or signs. Connection profiles contain public deployment configuration only.";
+const NATIVE_SANDBOX_VERSION: &str = "native-rust-v1";
+const HELP: &str = "cargo xtask bundle-local --core PATH --warden PATH --sandbox-launcher PATH --alpaca-package PATH --output NEW_DIRECTORY [--connection-profile PATH] [--native-sandbox]\nCreates an unsigned macOS arm64 candidate with the native Rust sandbox launcher (zero Node/npm runtime). Never publishes or signs. Connection profiles contain public deployment configuration only.";
 
 pub(crate) fn run(args: &[String], root: &Path) -> i32 {
     if args.iter().any(|arg| arg == "--help") {
@@ -43,9 +42,7 @@ fn assemble(args: &[String], root: &Path) -> Result<PathBuf, String> {
         return Err("output_parent_missing".into());
     }
     let stage = tempfile::tempdir_in(parent).map_err(|_| "bundle_stage_failed")?;
-    let node: Value = read_json(&root.join("packaging/sandbox/node.json"))?;
     let alpaca: Value = read_json(&root.join("packaging/alpaca.json"))?;
-    verify_digest(&options["--node-archive"], string(&node, "sha256")?)?;
     verify_digest(
         &options["--alpaca-package"],
         string(&alpaca, "packageSha256")?,
@@ -85,24 +82,6 @@ fn assemble(args: &[String], root: &Path) -> Result<PathBuf, String> {
     }
     let bitwarden_helper = root.join("scripts/bitwarden-session-exec");
     copy_optional_bitwarden_helper(&bitwarden_helper, destination)?;
-    unpack_node(
-        &options["--node-archive"],
-        &destination.join("runtime/node"),
-        string(&node, "version")?,
-    )?;
-    let runtime = destination.join("runtime");
-    for name in ["package.json", "package-lock.json"] {
-        fs::copy(
-            root.join("packaging/sandbox").join(name),
-            runtime.join(name),
-        )
-        .map_err(|_| "sandbox_lock_missing")?;
-    }
-    let lock = read_json(&runtime.join("package-lock.json"))?;
-    if lock["packages"]["node_modules/@anthropic-ai/sandbox-runtime"]["version"] != "0.0.67" {
-        return Err("sandbox_version_not_pinned".into());
-    }
-    npm_ci(&runtime)?;
     let plugins = destination.join("plugins");
     fs::create_dir(&plugins).map_err(|_| "bundle_directory_failed")?;
     let package_name = string(&alpaca, "packageFile")?;
@@ -134,7 +113,8 @@ fn assemble(args: &[String], root: &Path) -> Result<PathBuf, String> {
     let manifest = json!({
         "schemaVersion":"tradeassembly.local-bundle.v1", "target":"aarch64-apple-darwin",
         "releaseReady":false, "signed":false, "notarized":false,
-        "node":node, "alpaca":alpaca, "sandboxVersion":"0.0.67", "files":files,
+        "node":Value::Null, "alpaca":alpaca,
+        "sandboxMode":"native", "sandboxVersion":NATIVE_SANDBOX_VERSION, "files":files,
         "sourceBuildRequiredForCustomer":false,
         "remainingAcceptance":["bundle runtime smoke", "signing and notarization", "public download", "third-party distribution notices", "full release gates"]
     });
@@ -156,24 +136,38 @@ fn options(args: &[String]) -> Result<BTreeMap<String, PathBuf>, String> {
         "--warden",
         "--sandbox-launcher",
         "--alpaca-package",
-        "--node-archive",
         "--output",
     ];
-    if args.len() != names.len() * 2 && args.len() != (names.len() + 1) * 2 {
-        return Err(HELP.into());
-    }
     let mut result = BTreeMap::new();
-    for pair in args.as_chunks::<2>().0 {
-        if (!names.contains(&pair[0].as_str()) && pair[0] != "--connection-profile")
-            || result.contains_key(&pair[0])
+    let mut native_sandbox = false;
+    let mut index = 0;
+    while index < args.len() {
+        let flag = &args[index];
+        if flag == "--native-sandbox" {
+            if native_sandbox {
+                return Err("bundle_option_invalid".into());
+            }
+            native_sandbox = true;
+            index += 1;
+            continue;
+        }
+        if flag == "--node-archive" {
+            return Err("node_archive_retired_use_native_sandbox".into());
+        }
+        if index + 1 >= args.len() {
+            return Err(HELP.into());
+        }
+        if (!names.contains(&flag.as_str()) && flag != "--connection-profile")
+            || result.contains_key(flag)
         {
             return Err("bundle_option_invalid".into());
         }
-        let path = PathBuf::from(&pair[1]);
+        let path = PathBuf::from(&args[index + 1]);
         if !path.is_absolute() {
             return Err("bundle_paths_must_be_absolute".into());
         }
-        result.insert(pair[0].clone(), path);
+        result.insert(flag.clone(), path);
+        index += 2;
     }
     if !names.iter().all(|name| result.contains_key(*name)) {
         return Err(HELP.into());
@@ -270,88 +264,6 @@ fn verify_alpaca_package(archive: &Path, target: &str, root: &Path) -> Result<()
         .ok_or_else(|| "bundle_plugin_binary_missing".into())
 }
 
-fn unpack_node(archive: &Path, output: &Path, version: &str) -> Result<(), String> {
-    let file = fs::File::open(archive).map_err(|_| "node_archive_missing")?;
-    let mut archive = tar::Archive::new(GzDecoder::new(file));
-    let prefix = format!("node-v{version}-darwin-arm64/");
-    let mut binary = false;
-    let mut license = false;
-    for entry in archive.entries().map_err(|_| "node_archive_invalid")? {
-        let mut entry = entry.map_err(|_| "node_archive_invalid")?;
-        let path = entry
-            .path()
-            .map_err(|_| "node_archive_invalid")?
-            .into_owned();
-        if path.is_absolute()
-            || path
-                .components()
-                .any(|component| matches!(component, Component::ParentDir))
-        {
-            return Err("node_archive_path_invalid".into());
-        }
-        let path = path.to_str().ok_or("node_archive_path_invalid")?;
-        let Some(relative) = path.strip_prefix(&prefix) else {
-            return Err("node_archive_root_invalid".into());
-        };
-        if !matches!(relative, "bin/node" | "LICENSE") {
-            continue;
-        }
-        if !entry.header().entry_type().is_file() {
-            return Err("node_archive_link_rejected".into());
-        }
-        if (relative == "bin/node" && binary) || (relative == "LICENSE" && license) {
-            return Err("node_archive_duplicate".into());
-        }
-        let target = output.join(relative);
-        fs::create_dir_all(target.parent().ok_or("node_archive_path_invalid")?)
-            .map_err(|_| "bundle_directory_failed")?;
-        entry
-            .unpack(&target)
-            .map_err(|_| "node_archive_unpack_failed")?;
-        binary |= relative == "bin/node";
-        license |= relative == "LICENSE";
-    }
-    if !binary || !license {
-        return Err("node_archive_incomplete".into());
-    }
-    verify_arm64(&output.join("bin/node"))
-}
-
-fn npm_ci(directory: &Path) -> Result<(), String> {
-    let mut child = Command::new("npm")
-        .args([
-            "ci",
-            "--omit=dev",
-            "--ignore-scripts",
-            "--no-audit",
-            "--no-fund",
-        ])
-        .current_dir(directory)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| "build_host_npm_unavailable")?;
-    let deadline = Instant::now() + Duration::from_secs(120);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                return if status.success() {
-                    Ok(())
-                } else {
-                    Err("sandbox_dependency_install_failed".into())
-                }
-            }
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("sandbox_dependency_install_timeout".into());
-            }
-        }
-    }
-}
-
 fn copy_core_notices(root: &Path, destination: &Path) -> Result<(), String> {
     for name in ["LICENSE", "NOTICE"] {
         fs::copy(root.join(name), destination.join(name))
@@ -446,33 +358,6 @@ mod tests {
             );
         }
     }
-    #[test]
-    fn bundle_local_rejects_node_archive_links() {
-        let root = tempfile::tempdir().unwrap();
-        let file = root.path().join("node.tar.gz");
-        let stream = flate2::write::GzEncoder::new(
-            fs::File::create(&file).unwrap(),
-            flate2::Compression::default(),
-        );
-        let mut archive = tar::Builder::new(stream);
-        let mut header = tar::Header::new_gnu();
-        header
-            .set_path("node-v22.23.2-darwin-arm64/bin/node")
-            .unwrap();
-        header.set_entry_type(tar::EntryType::Symlink);
-        header.set_link_name("/outside-bundle").unwrap();
-        header.set_size(0);
-        header.set_mode(0o755);
-        header.set_cksum();
-        archive.append(&header, std::io::empty()).unwrap();
-        archive.into_inner().unwrap().finish().unwrap();
-        assert_eq!(
-            unpack_node(&file, &root.path().join("out"), "22.23.2").unwrap_err(),
-            "node_archive_link_rejected"
-        );
-        assert!(!root.path().join("out/bin/node").exists());
-    }
-
     #[cfg(unix)]
     #[test]
     fn bundle_local_inventory_rejects_escaping_links() {
@@ -492,13 +377,21 @@ mod tests {
             "--warden",
             "--sandbox-launcher",
             "--alpaca-package",
-            "--node-archive",
             "--output",
         ]
         .into_iter()
         .flat_map(|key| [key.into(), "/tmp/input".into()])
         .collect();
-        assert_eq!(options(&args).unwrap().len(), 6);
+        assert_eq!(options(&args).unwrap().len(), 5);
+        let mut with_flag = args.clone();
+        with_flag.push("--native-sandbox".into());
+        assert_eq!(options(&with_flag).unwrap().len(), 5);
+        let mut with_node = args.clone();
+        with_node.extend(["--node-archive".into(), "/tmp/node.tar.gz".into()]);
+        assert_eq!(
+            options(&with_node).unwrap_err(),
+            "node_archive_retired_use_native_sandbox"
+        );
         let mut duplicate = args.clone();
         duplicate[2] = "--core".into();
         assert!(options(&duplicate).is_err());

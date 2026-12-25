@@ -29,17 +29,6 @@ const VERIFY_CHECKS: &[Check] = &[
         ],
     },
     Check {
-        program: "npm",
-        args: &[
-            "ci",
-            "--prefix",
-            "packaging/sandbox",
-            "--ignore-scripts",
-            "--no-audit",
-            "--no-fund",
-        ],
-    },
-    Check {
         program: "cargo",
         args: &["test", "--workspace", "--doc", "--locked"],
     },
@@ -87,23 +76,10 @@ const VERIFY_CHECKS: &[Check] = &[
     },
 ];
 
-const SETUP_CHECKS: &[Check] = &[
-    Check {
-        program: "cargo",
-        args: &["fetch", "--locked"],
-    },
-    Check {
-        program: "npm",
-        args: &[
-            "ci",
-            "--prefix",
-            "packaging/sandbox",
-            "--ignore-scripts",
-            "--no-audit",
-            "--no-fund",
-        ],
-    },
-];
+const SETUP_CHECKS: &[Check] = &[Check {
+    program: "cargo",
+    args: &["fetch", "--locked"],
+}];
 
 /// Fast component feedback; does not claim release qualification.
 pub(crate) fn check() -> i32 {
@@ -181,7 +157,6 @@ fn prerequisites(root: &Path, development: bool) -> Result<(), String> {
     for input in [
         "Cargo.toml",
         "Cargo.lock",
-        "packaging/sandbox/package-lock.json",
         "docs/rust-source-whitelist.yaml",
         "foss-core-publication.yaml",
     ] {
@@ -192,7 +167,6 @@ fn prerequisites(root: &Path, development: bool) -> Result<(), String> {
     for (program, args) in [
         ("git", vec!["rev-parse", "--verify", "HEAD"]),
         ("cargo", vec!["--version"]),
-        ("npm", vec!["--version"]),
         ("cargo", vec!["nextest", "--version"]),
         ("cargo", vec!["deny", "--version"]),
         ("cargo", vec!["audit", "--version"]),
@@ -475,7 +449,6 @@ mod tests {
             vec![
                 "cargo fmt --check",
                 "cargo clippy --workspace --all-targets -- -D warnings",
-                "npm ci --prefix packaging/sandbox --ignore-scripts --no-audit --no-fund",
                 "cargo test --workspace --doc --locked",
                 "cargo nextest run --workspace --locked --no-fail-fast",
                 "cargo deny check",
@@ -540,13 +513,7 @@ mod tests {
     #[test]
     fn setup_is_locked_and_standalone_without_service_or_plugin_activation() {
         let commands: Vec<_> = SETUP_CHECKS.iter().map(command).collect();
-        assert_eq!(
-            commands,
-            vec![
-                "cargo fetch --locked",
-                "npm ci --prefix packaging/sandbox --ignore-scripts --no-audit --no-fund",
-            ]
-        );
+        assert_eq!(commands, vec!["cargo fetch --locked"]);
         assert!(commands.iter().all(|command| {
             !command.contains("warden")
                 && !command.contains("plugin")

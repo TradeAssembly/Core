@@ -344,8 +344,19 @@ mod tests {
     fn bundle_paths_resolve_from_launcher_root() {
         let (_dir, root) = make_bundle();
         let paths = resolve_bundle_paths(&root).expect("valid bundle");
-        assert_eq!(paths.node, root.join(NODE_RELATIVE).canonicalize().unwrap());
-        assert_eq!(paths.cli, root.join(CLI_RELATIVE).canonicalize().unwrap());
+        let expected = |rel: &str| -> PathBuf {
+            let canonical = root.join(rel).canonicalize().unwrap();
+            #[cfg(windows)]
+            {
+                windows_ordinary_path(&canonical).unwrap()
+            }
+            #[cfg(not(windows))]
+            {
+                canonical
+            }
+        };
+        assert_eq!(paths.node, expected(NODE_RELATIVE));
+        assert_eq!(paths.cli, expected(CLI_RELATIVE));
     }
 
     #[test]

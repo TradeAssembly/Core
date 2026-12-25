@@ -189,10 +189,6 @@ mod tests {
     use super::*;
     #[cfg(not(target_os = "windows"))]
     use std::ffi::OsStr;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    use std::fs;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    use tempfile::tempdir;
 
     #[cfg(not(target_os = "windows"))]
     #[test]
@@ -246,9 +242,11 @@ mod tests {
     #[cfg(target_os = "macos")]
     mod macos_seatbelt_tests {
         use super::*;
+        use std::fs;
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::os::unix::fs::PermissionsExt;
+        use tempfile::tempdir;
 
         fn make_script(dir: &Path, name: &str, body: &str) -> PathBuf {
             let p = dir.join(name);

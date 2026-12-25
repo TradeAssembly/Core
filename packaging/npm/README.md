@@ -21,8 +21,9 @@ packages are experimental builds whose installation, upgrade, and runtime
 acceptance is deferred; the launcher warns when one runs. Intel macOS is not
 distributed in this beta. macOS releases are ad-hoc signed, not Apple
 notarized. Never disable OS security globally to run a prerelease. Windows
-sandbox support is alpha and needs one-time elevated SRT setup. A missing
-runtime security prerequisite fails closed even on an experimental platform.
+sandbox support runs natively via Win32 AppContainer + WFP without separate
+admin setup. A missing runtime security prerequisite fails closed even on an
+experimental platform.
 
 No release is available merely because this source README exists. Use the exact
 published prerelease version linked from the release announcement. The `beta`

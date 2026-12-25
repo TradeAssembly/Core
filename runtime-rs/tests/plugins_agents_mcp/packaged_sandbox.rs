@@ -142,7 +142,7 @@ fn packaged_sandbox_runs_and_denies_files_and_network_without_host_node() {
     #[cfg(not(target_os = "windows"))]
     let echo_script = "printf '%s' \"$1\"";
     #[cfg(target_os = "windows")]
-    let echo_script = "[Console]::Out.Write($args[0])";
+    let echo_script = "[Console]::Out.Write([Environment]::GetCommandLineArgs()[-1]); #";
     let output = bounded(probe_command(
         &bundle,
         &settings,
@@ -180,10 +180,9 @@ fn packaged_sandbox_runs_and_denies_files_and_network_without_host_node() {
         "private fixture, not a credential"
     );
     #[cfg(not(target_os = "windows"))]
-    let read_script = "cat \"$1\" >/dev/null 2>&1 && exit 0 || exit 77";
+    let read_script = "exec python3 -c 'import errno,sys\ntry:\n sys.stdout.buffer.write(open(sys.argv[1],\"rb\").read())\n sys.exit(0)\nexcept OSError as e:\n sys.exit(77 if e.errno in (errno.EACCES,errno.EPERM) else 78)' \"$1\"";
     #[cfg(target_os = "windows")]
-    let read_script =
-        "try { [IO.File]::ReadAllText($args[0]) | Out-Null; exit 0 } catch { exit 77 }";
+    let read_script = "try { [IO.File]::ReadAllText([Environment]::GetCommandLineArgs()[-1]) | Out-Null; exit 0 } catch { $e = $_.Exception; if ($e -is [System.Management.Automation.MethodInvocationException] -and $e.InnerException) { $e = $e.InnerException }; if ($e -is [System.UnauthorizedAccessException] -or $e -is [System.Security.SecurityException]) { exit 77 } else { exit 78 } }; #";
     let read_output = bounded(probe_command(
         &bundle,
         &settings,
@@ -219,10 +218,9 @@ fn packaged_sandbox_runs_and_denies_files_and_network_without_host_node() {
     }
 
     #[cfg(not(target_os = "windows"))]
-    let write_script = "(echo fixture > \"$1\") 2>/dev/null && exit 0 || exit 77";
+    let write_script = "exec python3 -c 'import errno,sys\ntry:\n open(sys.argv[1],\"wb\").write(b\"fixture\")\n sys.exit(0)\nexcept OSError as e:\n sys.exit(77 if e.errno in (errno.EACCES,errno.EPERM,errno.EROFS) else 78)' \"$1\"";
     #[cfg(target_os = "windows")]
-    let write_script =
-        "try { [IO.File]::WriteAllText($args[0], 'fixture'); exit 0 } catch { exit 77 }";
+    let write_script = "try { [IO.File]::WriteAllText([Environment]::GetCommandLineArgs()[-1], 'fixture'); exit 0 } catch { $e = $_.Exception; if ($e -is [System.Management.Automation.MethodInvocationException] -and $e.InnerException) { $e = $e.InnerException }; if ($e -is [System.UnauthorizedAccessException] -or $e -is [System.Security.SecurityException]) { exit 77 } else { exit 78 } }; #";
     let write_output = bounded(probe_command(
         &bundle,
         &settings,
@@ -243,9 +241,9 @@ fn packaged_sandbox_runs_and_denies_files_and_network_without_host_node() {
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port().to_string();
     #[cfg(not(target_os = "windows"))]
-    let net_script = "python3 -c 'import socket,sys; s=socket.socket(); s.settimeout(2); s.connect((\"127.0.0.1\", int(sys.argv[1])))' >/dev/null 2>&1 || exit 77";
+    let net_script = "exec python3 -c 'import socket,sys\ns=socket.socket()\ns.settimeout(2)\ntry:\n s.connect((\"127.0.0.1\", int(sys.argv[1])))\n s.close()\n sys.exit(0)\nexcept OSError:\n sys.exit(77)' \"$1\"";
     #[cfg(target_os = "windows")]
-    let net_script = "try { $c = New-Object System.Net.Sockets.TcpClient; $c.Connect('127.0.0.1', [int]$args[0]); $c.Close(); exit 0 } catch { exit 77 }";
+    let net_script = "try { $p = [int][Environment]::GetCommandLineArgs()[-1]; $c = New-Object System.Net.Sockets.TcpClient; $c.Connect('127.0.0.1', $p); $c.Close(); exit 0 } catch { $e = $_.Exception; if ($e -is [System.Management.Automation.MethodInvocationException] -and $e.InnerException) { $e = $e.InnerException }; if ($e -is [System.Net.Sockets.SocketException]) { exit 77 } else { exit 78 } }; #";
     let net_output = bounded(probe_command(
         &bundle,
         &settings,

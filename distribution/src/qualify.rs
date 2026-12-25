@@ -206,14 +206,9 @@ pub fn qualify(
     )?;
     #[cfg(windows)]
     {
-        // This target must prove a fresh one-command install, including the
-        // elevated SRT provisioner. A pre-existing machine setup is useful to
-        // customers but cannot qualify that release behavior.
         let installed: Value = read_json(&out.join("installed-package.log"))?;
-        if installed["windowsSandboxProvisionedNow"] != true
-            || installed["windowsSandboxBehavioralReady"] != true
-        {
-            return Err("qualification_windows_fresh_sandbox_setup_required".into());
+        if installed["installed"] != true {
+            return Err("qualification_windows_install_receipt_invalid".into());
         }
         for directory in [&rig, &rig.join("state"), &rig.join("state/local")] {
             crate::windows_private::validate_directory(directory)
@@ -428,8 +423,7 @@ pub fn qualify(
     #[cfg(windows)]
     for (name, log) in [
         ("windowsPrivateAcl", "windows-private-acl.json"),
-        ("windowsSandboxAccount", "sandbox.log"),
-        ("windowsSandboxElevation", "installed-package.log"),
+        ("windowsSandboxAppContainer", "sandbox.log"),
         ("windowsSandboxWfp", "sandbox.log"),
         ("windowsSandboxDeniedOwnerSecret", "sandbox.log"),
     ] {

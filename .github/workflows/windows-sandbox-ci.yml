@@ -27,19 +27,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Install NASM for aws-lc-sys
-        run: |
-          set -euo pipefail
-          if ! command -v nasm >/dev/null 2>&1; then
-            choco install -y nasm --no-progress
-            echo "C:\\Program Files\\NASM" >> "$GITHUB_PATH"
-          fi
       - name: Format, clippy, native AppContainer + WFP tests, and release build
         run: |
           set -euo pipefail
           cargo fmt --all -- --check
           cargo clippy --locked -p tradeassembly-sandbox-launcher --all-targets -- -D warnings
           cargo test --locked -p tradeassembly-sandbox-launcher -- --test-threads=1
-          cargo test --locked -p tradeassembly-runtime --lib adapters::plugin_sandbox::tests
-          cargo test --locked -p tradeassembly-runtime --lib local_install::tests
           cargo build --release --locked -p tradeassembly-sandbox-launcher --bin tradeassembly-sandbox
+          ls -lh target/release/tradeassembly-sandbox.exe

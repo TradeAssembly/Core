@@ -3,7 +3,10 @@
 //! Provider-neutral OpenID Connect boundary for TradeAssembly Hub and Studio clients.
 
 use async_trait::async_trait;
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine as _,
+};
 use chrono::{DateTime, Utc};
 use openidconnect::core::{
     CoreClient, CoreIdToken, CoreIdTokenVerifier, CoreJsonWebKeySet, CoreJwsSigningAlgorithm,
@@ -753,6 +756,9 @@ where
     }
 
     fn validate_token_shape_and_algorithm(&self, encoded: &str) -> Result<String, OidcError> {
+        if encoded.len() > pq_jwt::MAX_COMPACT_JWS_BYTES {
+            return Err(OidcError::InvalidIdToken);
+        }
         let mut segments = encoded.split('.');
         let header = segments.next().ok_or(OidcError::InvalidIdToken)?;
         let payload = segments.next().ok_or(OidcError::InvalidIdToken)?;
@@ -765,12 +771,14 @@ where
             return Err(OidcError::InvalidIdToken);
         }
 
-        let header: Value = serde_json::from_slice(
-            &URL_SAFE_NO_PAD
-                .decode(header)
-                .map_err(|_| OidcError::InvalidIdToken)?,
-        )
-        .map_err(|_| OidcError::InvalidIdToken)?;
+        let header_bytes = URL_SAFE_NO_PAD
+            .decode(header)
+            .map_err(|_| OidcError::InvalidIdToken)?;
+        if header_bytes.len() > pq_jwt::MAX_JWS_HEADER_BYTES {
+            return Err(OidcError::InvalidIdToken);
+        }
+        let header: Value =
+            serde_json::from_slice(&header_bytes).map_err(|_| OidcError::InvalidIdToken)?;
         let algorithm = header
             .get("alg")
             .and_then(Value::as_str)
@@ -822,10 +830,14 @@ where
     }
 
     async fn raw_discovery(&self) -> Result<RawDiscoveryMetadata, OidcError> {
-        let issuer = parse_url("issuer", &self.config.issuer)?;
-        let discovery_url = issuer
-            .join(".well-known/openid-configuration")
-            .map_err(|_| OidcError::DiscoveryFailed)?;
+        let mut discovery_url = parse_url("issuer", &self.config.issuer)?;
+        {
+            let mut segments = discovery_url
+                .path_segments_mut()
+                .map_err(|_| OidcError::DiscoveryFailed)?;
+            segments.pop_if_empty();
+            segments.extend([".well-known", "openid-configuration"]);
+        }
         let value = self.fetch_bounded_json(discovery_url.as_str()).await?;
         let discovery: RawDiscoveryMetadata =
             serde_json::from_value(value).map_err(|_| OidcError::DiscoveryFailed)?;
@@ -853,24 +865,38 @@ where
         token_endpoint: &str,
         params: &[(&str, &str)],
     ) -> Result<RawTokenResponse, OidcError> {
+        let mut basic_auth = None;
         let body = {
             let mut form = url::form_urlencoded::Serializer::new(String::new());
             for (key, value) in params {
                 form.append_pair(key, value);
             }
-            form.append_pair("client_id", &self.config.client_id);
             if let Some(secret) = self.client_secret() {
-                form.append_pair("client_secret", secret.secret());
+                let encoded_id: String =
+                    url::form_urlencoded::byte_serialize(self.config.client_id.as_bytes())
+                        .collect();
+                let encoded_secret: String =
+                    url::form_urlencoded::byte_serialize(secret.secret().as_bytes()).collect();
+                basic_auth = Some(format!(
+                    "Basic {}",
+                    STANDARD.encode(format!("{encoded_id}:{encoded_secret}"))
+                ));
+            } else {
+                form.append_pair("client_id", &self.config.client_id);
             }
             form.finish().into_bytes()
         };
-        let request = http::Request::builder()
+        let mut builder = http::Request::builder()
             .method(http::Method::POST)
             .uri(token_endpoint)
             .header(
                 http::header::CONTENT_TYPE,
                 "application/x-www-form-urlencoded",
-            )
+            );
+        if let Some(header_value) = basic_auth {
+            builder = builder.header(http::header::AUTHORIZATION, header_value);
+        }
+        let request = builder
             .body(body)
             .map_err(|_| OidcError::TokenEndpointUnavailable)?;
         let response = self
@@ -917,37 +943,63 @@ where
             if claims.get("iss").and_then(Value::as_str) != Some(self.config.issuer.as_str()) {
                 return Err(OidcError::IdTokenVerificationFailed);
             }
-            let aud_matches = match claims.get("aud") {
-                Some(Value::String(aud)) => aud == &self.config.audience,
-                Some(Value::Array(auds)) => auds
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .any(|aud| aud == self.config.audience),
-                _ => false,
+            let aud_list: Vec<&str> = match claims.get("aud") {
+                Some(Value::String(aud)) => vec![aud.as_str()],
+                Some(Value::Array(auds)) => {
+                    let mut out = Vec::with_capacity(auds.len());
+                    for entry in auds {
+                        out.push(entry.as_str().ok_or(OidcError::InvalidIdToken)?);
+                    }
+                    out
+                }
+                _ => return Err(OidcError::InvalidIdToken),
             };
-            if !aud_matches {
+            if !aud_list.iter().any(|aud| *aud == self.config.audience) {
+                return Err(OidcError::AudienceMismatch);
+            }
+            let azp = match claims.get("azp") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) => Some(value.as_str()),
+                Some(_) => return Err(OidcError::InvalidIdToken),
+            };
+            if (aud_list.len() > 1 && azp != Some(self.config.client_id.as_str()))
+                || azp.is_some_and(|value| value != self.config.client_id)
+            {
                 return Err(OidcError::AudienceMismatch);
             }
             let exp = claims
                 .get("exp")
                 .and_then(Value::as_i64)
                 .ok_or(OidcError::InvalidIdToken)?;
-            let iat = claims.get("iat").and_then(Value::as_i64);
-            let nbf = claims.get("nbf").and_then(Value::as_i64);
-            pq_jwt::validate_timestamps(iat, nbf, exp, self.clock.now().timestamp(), None)
+            let iat = claims
+                .get("iat")
+                .and_then(Value::as_i64)
+                .ok_or(OidcError::InvalidIdToken)?;
+            let nbf = match claims.get("nbf") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(value.as_i64().ok_or(OidcError::InvalidIdToken)?),
+            };
+            pq_jwt::validate_timestamps(Some(iat), nbf, exp, self.clock.now().timestamp(), None)
                 .map_err(|_| OidcError::IdTokenVerificationFailed)?;
-            let token_nonce = claims.get("nonce").and_then(Value::as_str);
+            let token_nonce = match claims.get("nonce") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(value.as_str().ok_or(OidcError::InvalidIdToken)?),
+            };
             match (expected_nonce, token_nonce) {
                 (Some(expected), Some(actual)) if expected == actual => {}
                 (None, None) => {}
                 _ => return Err(OidcError::IdTokenVerificationFailed),
             }
-            if let Some(at_hash) = claims.get("at_hash").and_then(Value::as_str) {
-                let digest = Sha256::digest(access_token.as_bytes());
-                let expected = URL_SAFE_NO_PAD.encode(&digest[..16]);
-                if at_hash != expected {
-                    return Err(OidcError::AccessTokenSubstitution);
+            match claims.get("at_hash") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(at_hash)) => {
+                    let digest = Sha256::digest(access_token.as_bytes());
+                    let expected = URL_SAFE_NO_PAD.encode(&digest[..16]);
+                    if at_hash != &expected {
+                        return Err(OidcError::AccessTokenSubstitution);
+                    }
                 }
+                Some(_) => return Err(OidcError::InvalidIdToken),
             }
             let subject = claims
                 .get("sub")

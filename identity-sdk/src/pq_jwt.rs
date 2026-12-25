@@ -110,6 +110,20 @@ impl AkpPublicJwk {
                 return Err(PqJwtError::InvalidKey);
             }
         }
+        if let Some(key_ops) = obj.get("key_ops") {
+            let ops = key_ops.as_array().ok_or(PqJwtError::InvalidKey)?;
+            let mut has_verify = false;
+            for op in ops {
+                match op.as_str() {
+                    Some("verify") => has_verify = true,
+                    Some("sign") | None => return Err(PqJwtError::InvalidKey),
+                    Some(_) => {}
+                }
+            }
+            if !has_verify {
+                return Err(PqJwtError::InvalidKey);
+            }
+        }
         let kid = obj
             .get("kid")
             .and_then(Value::as_str)
@@ -153,15 +167,31 @@ impl AkpJwkSet {
         let mut keys = BTreeMap::new();
         for entry in entries {
             let obj = entry.as_object().ok_or(PqJwtError::InvalidJwks)?;
+            if obj.contains_key("priv") || obj.contains_key("d") {
+                return Err(PqJwtError::InvalidKey);
+            }
             let kty = obj
                 .get("kty")
                 .and_then(Value::as_str)
                 .ok_or(PqJwtError::InvalidJwks)?;
-            // Mixed JWKS documents may contain classical keys (e.g., RSA for WorkOS).
-            // Skip non-AKP entries while failing closed on malformed AKP entries or
-            // duplicate key identifiers.
+            // Mixed JWKS documents may contain classical keys (e.g., RSA for WorkOS)
+            // or non-ML-DSA-65 / non-signing AKP entries. Skip those cleanly while
+            // failing closed on key leakage or malformed ML-DSA-65 entries.
             if kty != AKP_KEY_TYPE {
                 continue;
+            }
+            let alg = obj
+                .get("alg")
+                .and_then(Value::as_str)
+                .ok_or(PqJwtError::InvalidKey)?;
+            if alg != ML_DSA_65_ALG {
+                continue;
+            }
+            if let Some(key_use) = obj.get("use") {
+                let use_str = key_use.as_str().ok_or(PqJwtError::InvalidKey)?;
+                if use_str != "sig" {
+                    continue;
+                }
             }
             let jwk = AkpPublicJwk::from_jwk_value(entry)?;
             if keys.insert(jwk.kid.clone(), jwk).is_some() {
@@ -303,6 +333,14 @@ impl MlDsa65Keyring {
         &self.active_kid
     }
 
+    pub fn revoked_kids(&self) -> &BTreeSet<String> {
+        &self.revoked_kids
+    }
+
+    pub fn revoked_jtis(&self) -> BTreeSet<String> {
+        self.revoked_jtis.keys().cloned().collect()
+    }
+
     /// Rotates the active signing key while keeping previously published public
     /// keys in the JWKS so in-flight short-lived tokens remain verifiable until
     /// `retire_key` or `revoke_key` is called.
@@ -360,7 +398,7 @@ impl MlDsa65Keyring {
 
     pub fn purge_expired_revocations(&mut self, now_unix: i64) {
         self.revoked_jtis
-            .retain(|_, expires_at| *expires_at > now_unix - MAX_CLOCK_SKEW_SECONDS);
+            .retain(|_, expires_at| *expires_at > now_unix.saturating_sub(MAX_CLOCK_SKEW_SECONDS));
     }
 
     pub fn is_jti_revoked(&self, jti: &str) -> bool {
@@ -636,9 +674,9 @@ fn valid_jti(jti: &str) -> bool {
 fn valid_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_IDENTIFIER_BYTES
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'@'))
+        && value.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'@' | b'|')
+        })
 }
 
 fn valid_permission(value: &str) -> bool {
@@ -933,5 +971,32 @@ mod tests {
             verify_hub_grant_token(&oversized, &jwks, &policy),
             Err(PqJwtError::MalformedToken)
         );
+
+        // Mixed JWKS ignores non-ML-DSA-65 AKP / enc keys and rejects key_ops: ["sign"].
+        let mixed_jwks = json!({
+            "keys": [
+                { "kty": "RSA", "alg": "RS256", "kid": "rsa-1", "n": "aa", "e": "AQAB" },
+                { "kty": "AKP", "alg": "ML-DSA-44", "kid": "pq-44", "pub": "aa" },
+                { "kty": "AKP", "alg": "ML-DSA-65", "use": "enc", "kid": "pq-enc", "pub": "aa" },
+                signer.public_jwk().unwrap().to_jwk_value()
+            ]
+        });
+        let parsed_mixed = AkpJwkSet::from_jwks_value(&mixed_jwks).unwrap();
+        assert!(parsed_mixed.get("hub-k1").is_some());
+        assert!(parsed_mixed.get("pq-44").is_none());
+
+        let mut bad_ops = signer.public_jwk().unwrap().to_jwk_value();
+        bad_ops["key_ops"] = json!(["sign"]);
+        assert_eq!(
+            AkpPublicJwk::from_jwk_value(&bad_ops),
+            Err(PqJwtError::InvalidKey)
+        );
+
+        let mut auth0_claims = sample_claims(now);
+        auth0_claims.sub = "auth0|user_99".into();
+        let auth0_token = signer
+            .sign_compact_jws(HUB_GRANT_TOKEN_TYP, &auth0_claims)
+            .unwrap();
+        assert!(verify_hub_grant_token(&auth0_token, &jwks, &policy).is_ok());
     }
 }

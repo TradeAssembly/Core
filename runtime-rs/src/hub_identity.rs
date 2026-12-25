@@ -56,6 +56,9 @@ async fn request_projection(
     if access_token.is_empty() || expected_subject.trim().is_empty() {
         return Err("hub_identity_required".to_string());
     }
+    if access_token.len() > 16_384 {
+        return Err("hub_identity_token_too_large".to_string());
+    }
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
@@ -138,10 +141,17 @@ mod tests {
         let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0; 16384];
-            let count = socket.read(&mut request).await.unwrap();
-            assert!(String::from_utf8_lossy(&request[..count])
-                .starts_with("POST /v1/identity/session "));
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") && request.len() < 32_768
+            {
+                let count = socket.read(&mut chunk).await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..count]);
+            }
+            assert!(String::from_utf8_lossy(&request).starts_with("POST /v1/identity/session "));
             socket.write_all(response.as_bytes()).await.unwrap();
         });
         Url::parse(&format!("http://{addr}/v1/identity/session")).unwrap()

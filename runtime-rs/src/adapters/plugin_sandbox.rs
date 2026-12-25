@@ -297,12 +297,17 @@ pub fn resolve_sandbox_command(configured: &str) -> PathBuf {
     if configured != "srt" {
         return PathBuf::from(configured);
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
+        let bin_name = if cfg!(windows) {
+            "tradeassembly-sandbox.exe"
+        } else {
+            "tradeassembly-sandbox"
+        };
         if let Ok(exe) = std::env::current_exe() {
             if let Some(parent) = exe.parent() {
                 for dir in [Some(parent), parent.parent()].into_iter().flatten() {
-                    let candidate = dir.join("tradeassembly-sandbox");
+                    let candidate = dir.join(bin_name);
                     if candidate.is_file() {
                         return candidate;
                     }
@@ -312,13 +317,14 @@ pub fn resolve_sandbox_command(configured: &str) -> PathBuf {
         #[cfg(debug_assertions)]
         {
             if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR") {
-                let candidate = PathBuf::from(target_dir).join("debug/tradeassembly-sandbox");
+                let candidate = PathBuf::from(target_dir).join("debug").join(bin_name);
                 if candidate.is_file() {
                     return candidate;
                 }
             }
             let workspace_debug = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../target/debug/tradeassembly-sandbox");
+                .join("../target/debug")
+                .join(bin_name);
             if workspace_debug.is_file() {
                 return workspace_debug;
             }

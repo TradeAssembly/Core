@@ -43,24 +43,11 @@ fn write_settings(dir: &std::path::Path, value: serde_json::Value) -> PathBuf {
 fn appcontainer_piped_stdio_args_and_env_scrubbing() {
     let tmp = tempdir().unwrap();
     let root = strip_verbatim(&tmp.path().canonicalize().unwrap());
-    let probe_script = root.join("probe.ps1");
-    fs::write(
-        &probe_script,
-        "Write-Output ('ARG=' + $args[0])\r\n\
-         Write-Output ('SECRET=' + $env:TRADEASSEMBLY_SECRET_LEAK)\r\n\
-         whoami /groups /fo csv /nh\r\n",
-    )
-    .unwrap();
     let settings = write_settings(
         &root,
         json!({
             "network": { "allowedDomains": [], "deniedDomains": [], "allowUnixSockets": [], "allowLocalBinding": false },
-            "filesystem": {
-                "denyRead": [],
-                "allowRead": [probe_script.display().to_string()],
-                "allowWrite": [],
-                "denyWrite": []
-            },
+            "filesystem": { "denyRead": [], "allowRead": [], "allowWrite": [], "denyWrite": [] },
             "allowAppleEvents": false
         }),
     );
@@ -72,10 +59,8 @@ fn appcontainer_piped_stdio_args_and_env_scrubbing() {
         .args([
             "-NoProfile",
             "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            &probe_script.display().to_string(),
+            "-Command",
+            "Write-Output ('LAST=' + [Environment]::GetCommandLineArgs()[-1]); Write-Output ('SECRET=' + $env:TRADEASSEMBLY_SECRET_LEAK); whoami /groups /fo csv /nh; #",
             "argument with spaces & ; intact",
         ])
         .env("TRADEASSEMBLY_SECRET_LEAK", "must-be-scrubbed")
@@ -90,7 +75,7 @@ fn appcontainer_piped_stdio_args_and_env_scrubbing() {
         output.status.code()
     );
     assert!(
-        stdout.contains("ARG=argument with spaces & ; intact"),
+        stdout.contains("LAST=argument with spaces & ; intact"),
         "stdout missing preserved argument: {stdout}"
     );
     assert!(

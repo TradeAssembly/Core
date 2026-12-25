@@ -18,7 +18,7 @@ jobs:
     timeout-minutes: 60
     env:
       RUSTUP_TOOLCHAIN: '1.98.0'
-      CARGO_BUILD_JOBS: '2'
+      CARGO_BUILD_JOBS: '4'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -51,11 +51,11 @@ jobs:
             ~/.cargo/git
             ~/.npm
             source/target
-            source/apps/broker-oauth-relay/target
-            source/apps/broker-oauth-edge/target
-            source/tools/relay-release/target
-          key: linux-core-${{ runner.os }}-${{ runner.arch }}-1.98.0-node26-debug0-${{ hashFiles('source/**/Cargo.lock', 'source/**/package-lock.json', 'source/.github/workflows/linux-ci.yml') }}
-          restore-keys: linux-core-${{ runner.os }}-${{ runner.arch }}-1.98.0-node26-debug0-
+          key: linux-core-v2-${{ runner.os }}-${{ runner.arch }}-1.98.0-node26-debug0-${{ hashFiles('source/**/Cargo.lock', 'source/**/package-lock.json', 'source/.github/workflows/linux-ci.yml') }}
+          restore-keys: linux-core-v2-${{ runner.os }}-${{ runner.arch }}-1.98.0-node26-debug0-
+      - name: Record run start timestamp
+        id: run_start
+        run: python3 -c 'import time; print(f"run-start-ns={time.time_ns()}")' >> "$GITHUB_OUTPUT"
       - name: Explicit setup
         run: |
           git config --global url."https://github.com/TradeAssembly/Core.git".insteadOf "ssh://git@github.com/TradeAssembly/Core.git"
@@ -92,7 +92,7 @@ jobs:
           done
           printf '%s\n' "$tools" > target/linux-ci/tools.json
           sha256sum target/linux-ci/{verify,contracts,build}.log target/linux-ci/tools.json target/debug/tradeassembly target/debug/tradeassembly-core-runner > target/linux-ci/SHA256SUMS
-          jq -n --arg component 'core' --arg source "$(git rev-parse HEAD)" --arg tree "$(git rev-parse HEAD^{tree})" --arg host x86_64-unknown-linux-gnu --arg workflow "$GITHUB_WORKFLOW_REF" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" --arg rust '1.98.0' --arg node '26.0.0' '{schema_version:1,component:$component,source:$source,tree:$tree,host:$host,workflow:$workflow,run:$run,attempt:$attempt,rust:$rust,node:$node,debug:"0",incremental:"0",jobs:"2",artifact_class:"development"}' > target/linux-ci/owner.json
+          jq -n --arg component 'core' --arg source "$(git rev-parse HEAD)" --arg tree "$(git rev-parse HEAD^{tree})" --arg host x86_64-unknown-linux-gnu --arg workflow "$GITHUB_WORKFLOW_REF" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" --arg rust '1.98.0' --arg node '26.0.0' --arg jobs "$CARGO_BUILD_JOBS" '{schema_version:1,component:$component,source:$source,tree:$tree,host:$host,workflow:$workflow,run:$run,attempt:$attempt,rust:$rust,node:$node,debug:"0",incremental:"0",jobs:$jobs,artifact_class:"development"}' > target/linux-ci/owner.json
           tar -czf target/linux-ci/participant.tar.gz target/debug/tradeassembly target/debug/tradeassembly-core-runner
       - name: Retain evidence including failures
         if: always()
@@ -103,6 +103,76 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
+      - name: Prune stale target artifacts before cache save
+        if: always() && !cancelled() && steps.compiler-cache.outputs.cache-hit != 'true'
+        env:
+          RUN_START_NS: ${{ steps.run_start.outputs.run-start-ns }}
+        run: |
+          rm -rf target/linux-ci
+          python3 - <<'PY'
+          import os, re
+          from collections import defaultdict
+          from pathlib import Path
+
+          deps = Path("target/debug/deps")
+          if deps.is_dir():
+              run_start_ns = int(os.environ.get("RUN_START_NS") or "0")
+              cogen_ns = 600 * 1_000_000_000
+              live_inodes = set()
+              top = Path("target/debug")
+              for entry in top.iterdir():
+                  if not entry.is_symlink() and entry.is_file():
+                      st = entry.stat()
+                      live_inodes.add((st.st_dev, st.st_ino))
+
+              pat = re.compile(r"^(.+)-([0-9a-f]{16})(\.(?:rlib|rmeta|d|dylib|so|a))?$")
+              groups = defaultdict(list)
+              for entry in deps.iterdir():
+                  if entry.is_symlink() or not entry.is_file():
+                      continue
+                  m = pat.match(entry.name)
+                  if not m:
+                      continue
+                  st = entry.stat()
+                  groups[(m.group(1), m.group(3) or "")].append((st.st_mtime_ns, m.group(2), entry.name, st.st_dev, st.st_ino, st.st_size, entry))
+
+              kept_rlib_hashes = set()
+              to_unlink = []
+
+              def handle_group(stem, suffix, entries):
+                  entries.sort(key=lambda item: (item[0], item[2]), reverse=True)
+                  newest_mtime = entries[0][0]
+                  has_current_run = run_start_ns > 0 and any(item[0] >= run_start_ns for item in entries)
+                  for idx, (mtime, hsh, _name, dev, ino, size, path) in enumerate(entries):
+                      keep = (
+                          idx == 0
+                          or (dev, ino) in live_inodes
+                          or (run_start_ns > 0 and mtime >= run_start_ns)
+                          or (not has_current_run and newest_mtime - mtime <= cogen_ns)
+                          or (suffix in (".rmeta", ".d") and (stem, hsh) in kept_rlib_hashes)
+                      )
+                      if keep:
+                          if suffix == ".rlib":
+                              kept_rlib_hashes.add((stem, hsh))
+                      else:
+                          to_unlink.append((size, path))
+
+              for (stem, suffix), entries in groups.items():
+                  if suffix not in (".rmeta", ".d"):
+                      handle_group(stem, suffix, entries)
+              for (stem, suffix), entries in groups.items():
+                  if suffix in (".rmeta", ".d"):
+                      handle_group(stem, suffix, entries)
+
+              removed = 0
+              reclaimed = 0
+              for size, path in to_unlink:
+                  path.unlink()
+                  removed += 1
+                  reclaimed += size
+              print(f"Pruned {removed} stale target/debug/deps artifacts ({reclaimed / 1_000_000:.2f} MB)")
+          PY
+
       - name: Preserve compiler caches after completed or failed checks
         if: always() && !cancelled() && steps.compiler-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
@@ -112,7 +182,4 @@ jobs:
             ~/.cargo/git
             ~/.npm
             source/target
-            source/apps/broker-oauth-relay/target
-            source/apps/broker-oauth-edge/target
-            source/tools/relay-release/target
-          key: linux-core-${{ runner.os }}-${{ runner.arch }}-1.98.0-node26-debug0-${{ hashFiles('source/**/Cargo.lock', 'source/**/package-lock.json', 'source/.github/workflows/linux-ci.yml') }}
+          key: linux-core-v2-${{ runner.os }}-${{ runner.arch }}-1.98.0-node26-debug0-${{ hashFiles('source/**/Cargo.lock', 'source/**/package-lock.json', 'source/.github/workflows/linux-ci.yml') }}

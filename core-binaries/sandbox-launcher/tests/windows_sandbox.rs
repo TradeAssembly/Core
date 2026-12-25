@@ -83,8 +83,8 @@ fn appcontainer_piped_stdio_args_and_env_scrubbing() {
         "leaked env var in child: {stdout}"
     );
     assert!(
-        stdout.contains("S-1-15-2-"),
-        "child process did not run with AppContainer SID: {stdout}"
+        stdout.contains("S-1-16-4096"),
+        "child process did not run at AppContainer Low Mandatory Level: {stdout}"
     );
 }
 

@@ -1300,9 +1300,10 @@ mod runtime {
 
         let env_entries = collect_scrubbed_windows_env(proxy_port)?;
         let env_block = build_unicode_environment_block(&env_entries)?;
-        let app_name = to_wide_null(resolved_exe.as_os_str());
+        let launch_exe = strip_verbatim_prefix(&resolved_exe);
+        let app_name = to_wide_null(launch_exe.as_os_str());
         let mut cmd_line = to_wide_null(OsStr::new(&build_windows_command_line(
-            &resolved_exe,
+            &launch_exe,
             &invocation.args,
         )?));
 

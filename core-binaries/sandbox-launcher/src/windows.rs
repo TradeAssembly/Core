@@ -109,12 +109,37 @@ pub(crate) fn build_unicode_environment_block(
     Ok(block)
 }
 
+fn anchor_relative_path(raw: &str, cwd: &Path) -> PathBuf {
+    let path = Path::new(raw);
+    if path.is_relative() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// Fail closed if any `deny_read` or `deny_write` entry points to a non-existent
 /// path nested beneath an existing `allow_read` / `allow_write` directory, since
 /// Windows NTFS DACLs cannot be attached to a path before its inode exists.
 pub(crate) fn check_nested_missing_denies(policy: &ValidatedPolicy) -> Result<(), String> {
-    check_missing_denies_against_allows(&policy.deny_read, &policy.allow_read, "deny_read")?;
-    check_missing_denies_against_allows(&policy.deny_write, &policy.allow_write, "deny_write")?;
+    let cwd = std::env::current_dir()
+        .map_err(|e| format!("failed to resolve current working directory: {e}"))?;
+    let mut read_or_write_allows: Vec<String> =
+        Vec::with_capacity(policy.allow_read.len() + policy.allow_write.len());
+    read_or_write_allows.extend(policy.allow_read.iter().cloned());
+    read_or_write_allows.extend(policy.allow_write.iter().cloned());
+    check_missing_denies_against_allows(
+        &policy.deny_read,
+        &read_or_write_allows,
+        "deny_read",
+        &cwd,
+    )?;
+    check_missing_denies_against_allows(
+        &policy.deny_write,
+        &policy.allow_write,
+        "deny_write",
+        &cwd,
+    )?;
     Ok(())
 }
 
@@ -122,35 +147,38 @@ fn check_missing_denies_against_allows(
     denies: &[String],
     allows: &[String],
     label: &str,
+    cwd: &Path,
 ) -> Result<(), String> {
     if denies.is_empty() || allows.is_empty() {
         return Ok(());
     }
     let resolved_allows: Vec<PathBuf> = allows
         .iter()
-        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .filter_map(|p| std::fs::canonicalize(anchor_relative_path(p, cwd)).ok())
         .collect();
     if resolved_allows.is_empty() {
         return Ok(());
     }
     for raw_deny in denies {
-        let deny_path = Path::new(raw_deny);
-        if std::fs::symlink_metadata(deny_path).is_ok() {
+        let deny_path = anchor_relative_path(raw_deny, cwd);
+        if std::fs::symlink_metadata(&deny_path).is_ok() {
             continue;
         }
         let mut cursor = deny_path.parent();
         while let Some(ancestor) = cursor {
-            if let Ok(resolved_ancestor) = std::fs::canonicalize(ancestor) {
-                if resolved_allows
-                    .iter()
-                    .any(|allow| resolved_ancestor.starts_with(allow))
-                {
-                    return Err(format!(
-                        "{label} target '{raw_deny}' does not exist under allowed directory '{}'",
-                        resolved_ancestor.display()
-                    ));
+            if !ancestor.as_os_str().is_empty() {
+                if let Ok(resolved_ancestor) = std::fs::canonicalize(ancestor) {
+                    if resolved_allows
+                        .iter()
+                        .any(|allow| resolved_ancestor.starts_with(allow))
+                    {
+                        return Err(format!(
+                            "{label} target '{raw_deny}' does not exist under allowed directory '{}'",
+                            resolved_ancestor.display()
+                        ));
+                    }
+                    break;
                 }
-                break;
             }
             cursor = ancestor.parent();
         }
@@ -229,22 +257,23 @@ mod runtime {
     use std::os::windows::ffi::OsStrExt;
     use std::process::ExitCode;
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
     use windows_sys::core::{GUID, PWSTR};
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetHandleInformation, GetLastError, LocalFree, SetHandleInformation,
-        ERROR_ALREADY_EXISTS, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_FAILED,
-        WAIT_OBJECT_0,
+        ERROR_ALREADY_EXISTS, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_ABANDONED,
+        WAIT_FAILED, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
         FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmSubLayerAdd0, FWPM_ACTION0,
         FWPM_CONDITION_ALE_PACKAGE_ID, FWPM_CONDITION_IP_PROTOCOL,
         FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
         FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-        FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0,
-        FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_CONDITION_VALUE0, FWP_MATCH_EQUAL, FWP_SID,
-        FWP_UINT16, FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_VALUE0,
+        FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_LISTEN_V4,
+        FWPM_LAYER_ALE_AUTH_LISTEN_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+        FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC,
+        FWPM_SUBLAYER0, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_CONDITION_VALUE0, FWP_MATCH_EQUAL,
+        FWP_SID, FWP_UINT16, FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_VALUE0,
     };
     use windows_sys::Win32::NetworkManagement::WindowsFirewall::{
         NetworkIsolationGetAppContainerConfig, NetworkIsolationSetAppContainerConfig,
@@ -270,32 +299,107 @@ mod runtime {
         DELETE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     };
     use windows_sys::Win32::System::Console::{
-        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        GetStdHandle, SetConsoleCtrlHandler, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapFree};
-    use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_DEFAULT;
+    use windows_sys::Win32::System::Rpc::{UuidCreate, RPC_C_AUTHN_DEFAULT};
     use windows_sys::Win32::System::SystemServices::{
         ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, SE_GROUP_ENABLED,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcessId, GetExitCodeProcess,
-        InitializeProcThreadAttributeList, ResumeThread, TerminateProcess,
-        UpdateProcThreadAttribute, WaitForSingleObject, CREATE_SUSPENDED,
+        CreateMutexW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcessId,
+        GetExitCodeProcess, InitializeProcThreadAttributeList, ReleaseMutex, ResumeThread,
+        TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_SUSPENDED,
         CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
         LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
         PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES, STARTUPINFOEXW,
     };
 
     static PROFILE_SEQ: AtomicU64 = AtomicU64::new(1);
+    static ACTIVE_JOB: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
-    fn loopback_config_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
+    struct NamedMutexGuard {
+        handle: HANDLE,
+        locked: bool,
+    }
+
+    impl NamedMutexGuard {
+        fn acquire(name: &str) -> Result<Self, String> {
+            let wide = to_wide_null(OsStr::new(name));
+            let handle = unsafe { CreateMutexW(null(), 0, wide.as_ptr()) };
+            if handle.is_null() {
+                return Err(format!("CreateMutexW({name}) failed (win32={})", unsafe {
+                    GetLastError()
+                }));
+            }
+            let mut guard = Self {
+                handle,
+                locked: false,
+            };
+            let wait = unsafe { WaitForSingleObject(handle, INFINITE) };
+            if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+                guard.locked = true;
+                Ok(guard)
+            } else {
+                Err(format!(
+                    "WaitForSingleObject({name}) failed (status={wait}, win32={})",
+                    unsafe { GetLastError() }
+                ))
+            }
+        }
+    }
+
+    impl Drop for NamedMutexGuard {
+        fn drop(&mut self) {
+            if self.locked {
+                unsafe {
+                    let _ = ReleaseMutex(self.handle);
+                }
+                self.locked = false;
+            }
+            if !self.handle.is_null() {
+                unsafe { CloseHandle(self.handle) };
+                self.handle = null_mut();
+            }
+        }
+    }
+
+    unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> i32 {
+        let job = ACTIVE_JOB.load(Ordering::Acquire);
+        if !job.is_null() {
+            unsafe {
+                let _ = TerminateJobObject(job as HANDLE, 1);
+            }
+            1
+        } else {
+            0
+        }
+    }
+
+    struct ConsoleCtrlGuard;
+
+    impl ConsoleCtrlGuard {
+        fn install(job: HANDLE) -> Self {
+            ACTIVE_JOB.store(job as *mut c_void, Ordering::Release);
+            unsafe {
+                let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
+            }
+            Self
+        }
+    }
+
+    impl Drop for ConsoleCtrlGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), 0);
+            }
+            ACTIVE_JOB.store(null_mut(), Ordering::Release);
+        }
     }
 
     fn to_wide_null(value: &OsStr) -> Vec<u16> {
@@ -341,13 +445,37 @@ mod runtime {
                 )
             };
             if hr == hresult_from_win32(ERROR_ALREADY_EXISTS) {
-                let derive_hr = unsafe {
-                    DeriveAppContainerSidFromAppContainerName(profile_name.as_ptr(), &mut app_sid)
+                // Re-create cleanly in case an abruptly terminated prior PID reused this profile name.
+                unsafe {
+                    let _ = DeleteAppContainerProfile(profile_name.as_ptr());
+                }
+                let retry_hr = unsafe {
+                    CreateAppContainerProfile(
+                        profile_name.as_ptr(),
+                        display.as_ptr(),
+                        description.as_ptr(),
+                        null(),
+                        0,
+                        &mut app_sid,
+                    )
                 };
-                if derive_hr < 0 || app_sid.is_null() {
+                if retry_hr == hresult_from_win32(ERROR_ALREADY_EXISTS) {
+                    let derive_hr = unsafe {
+                        DeriveAppContainerSidFromAppContainerName(
+                            profile_name.as_ptr(),
+                            &mut app_sid,
+                        )
+                    };
+                    if derive_hr < 0 || app_sid.is_null() {
+                        return Err(format!(
+                            "DeriveAppContainerSidFromAppContainerName failed: 0x{:08x}",
+                            derive_hr as u32
+                        ));
+                    }
+                } else if retry_hr < 0 || app_sid.is_null() {
                     return Err(format!(
-                        "DeriveAppContainerSidFromAppContainerName failed: 0x{:08x}",
-                        derive_hr as u32
+                        "CreateAppContainerProfile (recreate) failed: 0x{:08x}",
+                        retry_hr as u32
                     ));
                 }
             } else if hr < 0 || app_sid.is_null() {
@@ -380,7 +508,7 @@ mod runtime {
     }
 
     struct LoopbackExemptionGuard {
-        sid_bytes: Vec<u8>,
+        sid_words: Vec<u32>,
         active: bool,
     }
 
@@ -390,15 +518,13 @@ mod runtime {
             if sid_len == 0 {
                 return Err("GetLengthSid returned 0".to_string());
             }
-            let mut sid_bytes = vec![0u8; sid_len as usize];
-            let copied = unsafe { CopySid(sid_len, sid_bytes.as_mut_ptr() as PSID, app_sid) };
+            let mut sid_words = vec![0u32; (sid_len as usize).div_ceil(4)];
+            let copied = unsafe { CopySid(sid_len, sid_words.as_mut_ptr() as PSID, app_sid) };
             if copied == 0 {
                 return Err("CopySid failed".to_string());
             }
 
-            let _lock = loopback_config_lock()
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let _lock = NamedMutexGuard::acquire(r"Local\TradeAssembly.Sandbox.LoopbackConfig")?;
             let mut count: u32 = 0;
             let mut existing: *mut SID_AND_ATTRIBUTES = null_mut();
             let err = unsafe { NetworkIsolationGetAppContainerConfig(&mut count, &mut existing) };
@@ -413,14 +539,14 @@ mod runtime {
                 let slice = unsafe { std::slice::from_raw_parts(existing, count as usize) };
                 for item in slice {
                     if !item.Sid.is_null()
-                        && unsafe { EqualSid(item.Sid, sid_bytes.as_ptr() as PSID) } == 0
+                        && unsafe { EqualSid(item.Sid, sid_words.as_ptr() as PSID) } == 0
                     {
                         entries.push(*item);
                     }
                 }
             }
             entries.push(SID_AND_ATTRIBUTES {
-                Sid: sid_bytes.as_mut_ptr() as PSID,
+                Sid: sid_words.as_mut_ptr() as PSID,
                 Attributes: 0,
             });
             let set_err = unsafe {
@@ -433,7 +559,7 @@ mod runtime {
                 ));
             }
             Ok(Self {
-                sid_bytes,
+                sid_words,
                 active: true,
             })
         }
@@ -444,9 +570,11 @@ mod runtime {
             if !self.active {
                 return;
             }
-            let _lock = loopback_config_lock()
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let Ok(_lock) = NamedMutexGuard::acquire(r"Local\TradeAssembly.Sandbox.LoopbackConfig")
+            else {
+                self.active = false;
+                return;
+            };
             let mut count: u32 = 0;
             let mut existing: *mut SID_AND_ATTRIBUTES = null_mut();
             let err = unsafe { NetworkIsolationGetAppContainerConfig(&mut count, &mut existing) };
@@ -458,7 +586,7 @@ mod runtime {
                 let slice = unsafe { std::slice::from_raw_parts(existing, count as usize) };
                 for item in slice {
                     if !item.Sid.is_null()
-                        && unsafe { EqualSid(item.Sid, self.sid_bytes.as_ptr() as PSID) } == 0
+                        && unsafe { EqualSid(item.Sid, self.sid_words.as_ptr() as PSID) } == 0
                     {
                         remaining.push(*item);
                     }
@@ -495,12 +623,21 @@ mod runtime {
         }
     }
 
+    fn new_wfp_guid() -> Result<GUID, String> {
+        let mut guid = GUID::from_u128(0);
+        let status = unsafe { UuidCreate(&mut guid) };
+        if status != 0 && status != 1824 {
+            return Err(format!("UuidCreate failed (rpc_status={status})"));
+        }
+        Ok(guid)
+    }
+
     struct WfpFenceGuard {
         engine: HANDLE,
     }
 
     impl WfpFenceGuard {
-        fn install(app_sid: PSID, proxy_port: u16, seq: u64) -> Result<Self, String> {
+        fn install(app_sid: PSID, proxy_port: u16) -> Result<Self, String> {
             let mut session_name = to_wide_null(OsStr::new("TradeAssembly Sandbox WFP Session"));
             let session = FWPM_SESSION0 {
                 flags: FWPM_SESSION_FLAG_DYNAMIC,
@@ -525,10 +662,7 @@ mod runtime {
             }
             let guard = Self { engine };
 
-            let pid = unsafe { GetCurrentProcessId() };
-            let sublayer_u128 = 0x7e4c_91b2_0000_4000_8000_0000_0000_0000_u128
-                ^ ((u128::from(pid) << 64) | (u128::from(seq) << 4));
-            let sublayer_key = GUID::from_u128(sublayer_u128);
+            let sublayer_key = new_wfp_guid()?;
             let mut sublayer_name = to_wide_null(OsStr::new("TradeAssembly Sandbox Sublayer"));
             let sublayer = FWPM_SUBLAYER0 {
                 subLayerKey: sublayer_key,
@@ -566,7 +700,7 @@ mod runtime {
             };
             permit_weight.Anonymous.uint8 = 10;
             let permit_filter = FWPM_FILTER0 {
-                filterKey: GUID::from_u128(sublayer_u128 ^ 1),
+                filterKey: new_wfp_guid()?,
                 displayData: FWPM_DISPLAY_DATA0 {
                     name: permit_name.as_mut_ptr(),
                     description: null_mut(),
@@ -591,25 +725,35 @@ mod runtime {
                 ));
             }
 
-            // 2. Block all other outbound IPv4 connections from this AppContainer (weight = 1).
-            add_block_filter(
-                engine,
-                FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-                sublayer_key,
-                GUID::from_u128(sublayer_u128 ^ 2),
-                "TradeAssembly Block Direct IPv4",
-                app_sid,
-            )?;
-
-            // 3. Block all outbound IPv6 connections from this AppContainer (weight = 1).
-            add_block_filter(
-                engine,
-                FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-                sublayer_key,
-                GUID::from_u128(sublayer_u128 ^ 3),
-                "TradeAssembly Block Direct IPv6",
-                app_sid,
-            )?;
+            // 2. Block all other outbound connections and all inbound listen/accept from app_sid.
+            for (layer, label) in [
+                (
+                    FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                    "TradeAssembly Block Direct Outbound IPv4",
+                ),
+                (
+                    FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                    "TradeAssembly Block Direct Outbound IPv6",
+                ),
+                (
+                    FWPM_LAYER_ALE_AUTH_LISTEN_V4,
+                    "TradeAssembly Block Listen IPv4",
+                ),
+                (
+                    FWPM_LAYER_ALE_AUTH_LISTEN_V6,
+                    "TradeAssembly Block Listen IPv6",
+                ),
+                (
+                    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+                    "TradeAssembly Block Accept IPv4",
+                ),
+                (
+                    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+                    "TradeAssembly Block Accept IPv6",
+                ),
+            ] {
+                add_block_filter(engine, layer, sublayer_key, new_wfp_guid()?, label, app_sid)?;
+            }
 
             Ok(guard)
         }
@@ -724,7 +868,7 @@ mod runtime {
     }
 
     struct AclCleanupGuard {
-        sid_bytes: Vec<u8>,
+        sid_words: Vec<u32>,
         modified_paths: Vec<PathBuf>,
     }
 
@@ -734,12 +878,12 @@ mod runtime {
             if sid_len == 0 {
                 return Err("GetLengthSid returned 0".to_string());
             }
-            let mut sid_bytes = vec![0u8; sid_len as usize];
-            if unsafe { CopySid(sid_len, sid_bytes.as_mut_ptr() as PSID, app_sid) } == 0 {
+            let mut sid_words = vec![0u32; (sid_len as usize).div_ceil(4)];
+            if unsafe { CopySid(sid_len, sid_words.as_mut_ptr() as PSID, app_sid) } == 0 {
                 return Err("CopySid failed".to_string());
             }
             Ok(Self {
-                sid_bytes,
+                sid_words,
                 modified_paths: Vec::new(),
             })
         }
@@ -752,10 +896,11 @@ mod runtime {
                 )
             })?;
             let is_dir = resolved.is_dir();
-            let clean = strip_verbatim_prefix(&resolved);
-            let wide = to_wide_null(clean.as_os_str());
-            let app_sid = self.sid_bytes.as_ptr() as PSID;
+            // Pass canonical verbatim (\\?\) paths directly to Security APIs so > MAX_PATH works.
+            let wide = to_wide_null(resolved.as_os_str());
+            let app_sid = self.sid_words.as_ptr() as PSID;
 
+            let _lock = NamedMutexGuard::acquire(r"Local\TradeAssembly.Sandbox.Acl")?;
             let mut old_dacl: *mut ACL = null_mut();
             let mut sd: *mut c_void = null_mut();
             let get_err = unsafe {
@@ -773,10 +918,16 @@ mod runtime {
             if get_err != 0 {
                 return Err(format!(
                     "GetNamedSecurityInfoW failed on '{}': win32={get_err}",
-                    clean.display()
+                    resolved.display()
                 ));
             }
             let _sd_guard = LocalFreeGuard(sd);
+            if old_dacl.is_null() {
+                return Err(format!(
+                    "refusing to mutate NULL DACL on '{}'",
+                    resolved.display()
+                ));
+            }
 
             let inheritance = if is_dir {
                 CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
@@ -800,7 +951,7 @@ mod runtime {
             if acl_err != 0 || new_dacl.is_null() {
                 return Err(format!(
                     "SetEntriesInAclW failed on '{}': win32={acl_err}",
-                    clean.display()
+                    resolved.display()
                 ));
             }
             let _new_dacl_guard = LocalFreeGuard(new_dacl as *mut c_void);
@@ -819,15 +970,15 @@ mod runtime {
             if set_err != 0 {
                 return Err(format!(
                     "SetNamedSecurityInfoW failed on '{}': win32={set_err}",
-                    clean.display()
+                    resolved.display()
                 ));
             }
             if !self
                 .modified_paths
                 .iter()
-                .any(|existing| existing == &clean)
+                .any(|existing| existing == &resolved)
             {
-                self.modified_paths.push(clean);
+                self.modified_paths.push(resolved);
             }
             Ok(())
         }
@@ -835,7 +986,10 @@ mod runtime {
 
     impl Drop for AclCleanupGuard {
         fn drop(&mut self) {
-            let app_sid = self.sid_bytes.as_ptr() as PSID;
+            let Ok(_lock) = NamedMutexGuard::acquire(r"Local\TradeAssembly.Sandbox.Acl") else {
+                return;
+            };
+            let app_sid = self.sid_words.as_ptr() as PSID;
             for path in self.modified_paths.iter().rev() {
                 let wide = to_wide_null(path.as_os_str());
                 let mut dacl: *mut ACL = null_mut();
@@ -923,7 +1077,7 @@ mod runtime {
     }
 
     struct ProcThreadAttrListGuard {
-        buf: Vec<u8>,
+        buf: Vec<usize>,
         initialized: bool,
     }
 
@@ -941,7 +1095,7 @@ mod runtime {
             if size == 0 {
                 return Err("InitializeProcThreadAttributeList size query failed".to_string());
             }
-            let mut buf = vec![0u8; size];
+            let mut buf = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
             let ok = unsafe {
                 InitializeProcThreadAttributeList(
                     buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST,
@@ -1028,7 +1182,7 @@ mod runtime {
 
         let mut _loopback_guard = None;
         let mut _wfp_guard = None;
-        let mut cap_sid_buf = [0u8; SECURITY_MAX_SID_SIZE as usize];
+        let mut cap_sid_buf = [0u32; (SECURITY_MAX_SID_SIZE as usize).div_ceil(4)];
         let mut capability = SID_AND_ATTRIBUTES::default();
         let cap_ptr: *mut SID_AND_ATTRIBUTES;
         let cap_count: u32;
@@ -1055,15 +1209,28 @@ mod runtime {
             cap_count = 1;
 
             _loopback_guard = Some(LoopbackExemptionGuard::enable(app_container.sid())?);
-            _wfp_guard = Some(WfpFenceGuard::install(app_container.sid(), port, seq)?);
+            _wfp_guard = Some(WfpFenceGuard::install(app_container.sid(), port)?);
         } else {
             cap_ptr = null_mut();
             cap_count = 0;
         }
 
+        let resolved_exe = std::fs::canonicalize(&invocation.executable).map_err(|e| {
+            format!(
+                "sandbox executable '{}' unavailable: {e}",
+                invocation.executable.display()
+            )
+        })?;
+        if !resolved_exe.is_file() {
+            return Err(format!(
+                "sandbox executable '{}' is not a regular file",
+                resolved_exe.display()
+            ));
+        }
+
         let mut acl_guard = AclCleanupGuard::new(app_container.sid())?;
         acl_guard.apply_rule(
-            &invocation.executable,
+            &resolved_exe,
             FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
             false,
         )?;
@@ -1083,15 +1250,27 @@ mod runtime {
         }
         for path in &policy.deny_read {
             if std::fs::symlink_metadata(path).is_ok() {
+                if let Err(err) = std::fs::canonicalize(path) {
+                    return Err(format!(
+                        "dangling symlink/reparse point in deny_read '{}' cannot be ACL-fenced safely: {err}",
+                        path
+                    ));
+                }
                 acl_guard.apply_rule(
                     Path::new(path),
-                    FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+                    FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE,
                     true,
                 )?;
             }
         }
         for path in &policy.deny_write {
             if std::fs::symlink_metadata(path).is_ok() {
+                if let Err(err) = std::fs::canonicalize(path) {
+                    return Err(format!(
+                        "dangling symlink/reparse point in deny_write '{}' cannot be ACL-fenced safely: {err}",
+                        path
+                    ));
+                }
                 acl_guard.apply_rule(Path::new(path), FILE_GENERIC_WRITE | DELETE, true)?;
             }
         }
@@ -1121,21 +1300,24 @@ mod runtime {
 
         let env_entries = collect_scrubbed_windows_env(proxy_port)?;
         let env_block = build_unicode_environment_block(&env_entries)?;
+        let app_name = to_wide_null(resolved_exe.as_os_str());
         let mut cmd_line = to_wide_null(OsStr::new(&build_windows_command_line(
-            &invocation.executable,
+            &resolved_exe,
             &invocation.args,
         )?));
 
+        // Declare attribute payload values before `attr_list` so `DeleteProcThreadAttributeList`
+        // runs first on unwind/return while the backing buffers remain valid.
         let (stdin_h, stdout_h, stderr_h, mut handle_list) = collect_inheritable_stdio();
-        let attr_count = if handle_list.is_empty() { 1 } else { 2 };
-        let mut attr_list = ProcThreadAttrListGuard::create(attr_count)?;
-
         let mut sec_caps = SECURITY_CAPABILITIES {
             AppContainerSid: app_container.sid(),
             Capabilities: cap_ptr,
             CapabilityCount: cap_count,
             Reserved: 0,
         };
+        let attr_count = if handle_list.is_empty() { 1 } else { 2 };
+        let mut attr_list = ProcThreadAttrListGuard::create(attr_count)?;
+
         if unsafe {
             UpdateProcThreadAttribute(
                 attr_list.as_mut_ptr(),
@@ -1185,7 +1367,7 @@ mod runtime {
         let mut pi = PROCESS_INFORMATION::default();
         let created = unsafe {
             CreateProcessW(
-                null(),
+                app_name.as_ptr(),
                 cmd_line.as_mut_ptr(),
                 null(),
                 null(),
@@ -1210,6 +1392,7 @@ mod runtime {
             unsafe { TerminateProcess(process_handle.0, 1) };
             return Err(format!("AssignProcessToJobObject failed (win32={err})"));
         }
+        let _ctrl_guard = ConsoleCtrlGuard::install(job.0);
         if unsafe { ResumeThread(thread_handle.0) } == u32::MAX {
             let err = unsafe { GetLastError() };
             unsafe { TerminateProcess(process_handle.0, 1) };
@@ -1217,6 +1400,7 @@ mod runtime {
         }
 
         let wait_status = unsafe { WaitForSingleObject(process_handle.0, INFINITE) };
+        drop(_ctrl_guard);
         if wait_status != WAIT_OBJECT_0 || wait_status == WAIT_FAILED {
             unsafe { TerminateProcess(process_handle.0, 1) };
             return Err("WaitForSingleObject failed".to_string());
@@ -1302,6 +1486,41 @@ mod tests {
                     .display()
                     .to_string()],
                 allow_read: vec![allowed.display().to_string()],
+                allow_write: Vec::new(),
+                deny_write: Vec::new(),
+            },
+            allow_apple_events: false,
+        })
+        .unwrap();
+        assert!(check_nested_missing_denies(&policy).is_err());
+    }
+
+    #[test]
+    fn missing_nested_deny_read_under_allow_write_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let allowed = dir.path().canonicalize().unwrap();
+        let policy = ValidatedPolicy::from_settings(SandboxSettings {
+            network: NetworkPolicy::default(),
+            filesystem: FilesystemPolicy {
+                deny_read: vec![allowed.join("missing-secret.txt").display().to_string()],
+                allow_read: Vec::new(),
+                allow_write: vec![allowed.display().to_string()],
+                deny_write: Vec::new(),
+            },
+            allow_apple_events: false,
+        })
+        .unwrap();
+        assert!(check_nested_missing_denies(&policy).is_err());
+    }
+
+    #[test]
+    fn relative_missing_deny_under_allowed_cwd_fails_closed() {
+        let cwd = std::env::current_dir().unwrap();
+        let policy = ValidatedPolicy::from_settings(SandboxSettings {
+            network: NetworkPolicy::default(),
+            filesystem: FilesystemPolicy {
+                deny_read: vec![".tradeassembly-missing-relative-secret.txt".to_string()],
+                allow_read: vec![cwd.display().to_string()],
                 allow_write: Vec::new(),
                 deny_write: Vec::new(),
             },

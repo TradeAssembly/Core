@@ -85,15 +85,24 @@ impl SandboxRuntimePluginSandbox {
         check_domain_bounds(&request.allowed_domains)?;
         let allowed_domains =
             normalized_domains(&request.allowed_domains, self.allow_local_egress)?;
-        let home = std::env::var("HOME").ok().filter(|value| !value.is_empty());
-        if home
-            .as_ref()
-            .is_some_and(|value| value.len() > MAX_SANDBOX_PATH_BYTES)
-            || request.install_root.as_os_str().len() > MAX_SANDBOX_PATH_BYTES
-        {
+        let mut deny_read = Vec::new();
+        #[cfg(windows)]
+        let home_vars = ["USERPROFILE", "HOME"];
+        #[cfg(not(windows))]
+        let home_vars = ["HOME"];
+        for var in home_vars {
+            if let Some(value) = std::env::var(var).ok().filter(|v| !v.is_empty()) {
+                if value.len() > MAX_SANDBOX_PATH_BYTES {
+                    return Err("plugin_sandbox_policy_invalid".into());
+                }
+                if !deny_read.iter().any(|existing| existing == &value) {
+                    deny_read.push(value);
+                }
+            }
+        }
+        if request.install_root.as_os_str().len() > MAX_SANDBOX_PATH_BYTES {
             return Err("plugin_sandbox_policy_invalid".into());
         }
-        let deny_read = home.into_iter().collect::<Vec<_>>();
         let settings = json!({
             "network": {
                 "allowedDomains": allowed_domains,

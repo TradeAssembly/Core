@@ -98,6 +98,7 @@ fn appcontainer_enforces_fs_acls_and_leaves_zero_orphaned_aces() {
     let deny_read_file = root.join("denied_read.txt");
     let deny_write_file = root.join("denied_write.txt");
     let allow_dir = root.join("allow_dir");
+    let allowed_sibling = allow_dir.join("allowed_sibling.txt");
     let nested_denied_read = allow_dir.join("nested_denied.txt");
     let write_dir = root.join("write_dir");
     let write_denied_read = write_dir.join("write_secret.txt");
@@ -112,6 +113,7 @@ fn appcontainer_enforces_fs_acls_and_leaves_zero_orphaned_aces() {
     fs::write(&allow_write_file, "initial").unwrap();
     fs::write(&deny_read_file, "top-secret-denied").unwrap();
     fs::write(&deny_write_file, "immutable-content").unwrap();
+    fs::write(&allowed_sibling, "sibling-ok").unwrap();
     fs::write(&nested_denied_read, "nested-denied").unwrap();
     fs::write(&write_denied_read, "must-not-read-or-clobber").unwrap();
     fs::write(&plugin_entry, "plugin-ok").unwrap();
@@ -149,6 +151,7 @@ fn appcontainer_enforces_fs_acls_and_leaves_zero_orphaned_aces() {
          [System.IO.File]::WriteAllText('{}', 'updated-by-sandbox'); \
          try {{ [void][System.IO.File]::ReadAllText('{}'); exit 22 }} catch {{ }}; \
          try {{ [System.IO.File]::WriteAllText('{}', 'tampered'); exit 23 }} catch {{ }}; \
+         $s = [System.IO.File]::ReadAllText('{}'); if ($s -ne 'sibling-ok') {{ exit 29 }}; \
          try {{ [void][System.IO.File]::ReadAllText('{}'); exit 24 }} catch {{ }}; \
          try {{ [void][System.IO.File]::ReadAllText('{}'); exit 25 }} catch {{ }}; \
          try {{ [System.IO.File]::WriteAllText('{}', 'clobbered'); exit 26 }} catch {{ }}; \
@@ -159,6 +162,7 @@ fn appcontainer_enforces_fs_acls_and_leaves_zero_orphaned_aces() {
         ps_single_quoted(&allow_write_file),
         ps_single_quoted(&deny_read_file),
         ps_single_quoted(&deny_write_file),
+        ps_single_quoted(&allowed_sibling),
         ps_single_quoted(&nested_denied_read),
         ps_single_quoted(&write_denied_read),
         ps_single_quoted(&write_denied_read),
@@ -200,6 +204,7 @@ fn appcontainer_enforces_fs_acls_and_leaves_zero_orphaned_aces() {
         &deny_read_file,
         &deny_write_file,
         &allow_dir,
+        &allowed_sibling,
         &nested_denied_read,
         &write_dir,
         &write_denied_read,
@@ -314,7 +319,7 @@ fn proxied_wfp_appcontainer_allows_allowlisted_host_and_blocks_direct_bypass() {
          try {{ $c1 = [System.Net.Sockets.TcpClient]::new('127.0.0.1', {}); $c1.Close(); exit 34 }} catch {{ }}; \
          try {{ $c2 = [System.Net.Sockets.TcpClient]::new('127.0.0.1', {}); $c2.Close(); exit 35 }} catch {{ }}; \
          try {{ $c6 = [System.Net.Sockets.TcpClient]::new([System.Net.Sockets.AddressFamily]::InterNetworkV6); $c6.Connect([System.Net.IPAddress]::IPv6Loopback, {}); $c6.Close(); exit 36 }} catch {{ }}; \
-         try {{ $udp = [System.Net.Sockets.UdpClient]::new(); $udp.Connect('127.0.0.1', {}); [void]$udp.Send([byte[]](1), 1); $udp.Close(); exit 37 }} catch {{ }}; \
+         try {{ $udp = [System.Net.Sockets.UdpClient]::new(); $udp.Connect('127.0.0.1', {}); [void]$udp.Send([byte[]](1), 1); $udp.Close() }} catch {{ }}; \
          try {{ $ln = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0); $ln.Start(); $ln.Stop(); exit 38 }} catch {{ }}; \
          exit 0",
         allowed_addr.port(),

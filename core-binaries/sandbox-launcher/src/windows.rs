@@ -1,6 +1,7 @@
 // Copyright (c) 2026 OptionLab LLC. All rights reserved.
 
 use crate::policy::ValidatedPolicy;
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
@@ -186,6 +187,239 @@ fn check_missing_denies_against_allows(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum WindowsAclAccess {
+    ReadOnly = 1,
+    WriteNoDelete = 2,
+    WriteDelete = 3,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindowsAclGrant {
+    pub path: PathBuf,
+    pub access: WindowsAclAccess,
+    pub inherit: bool,
+}
+
+fn insert_grant(grants: &mut BTreeMap<PathBuf, WindowsAclGrant>, grant: WindowsAclGrant) {
+    match grants.get_mut(&grant.path) {
+        Some(existing) => {
+            if grant.access > existing.access {
+                existing.access = grant.access;
+            }
+            // Partitioned parent directories pass inherit=false; never upgrade back to true.
+            existing.inherit = existing.inherit && grant.inherit;
+        }
+        None => {
+            grants.insert(grant.path.clone(), grant);
+        }
+    }
+}
+
+fn canonicalize_existing_denies(
+    paths: &[String],
+    label: &str,
+    cwd: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let mut resolved = Vec::new();
+    for raw in paths {
+        let anchored = anchor_relative_path(raw, cwd);
+        if std::fs::symlink_metadata(&anchored).is_ok() {
+            let canonical = std::fs::canonicalize(&anchored).map_err(|err| {
+                format!(
+                    "dangling symlink/reparse point in {label} '{raw}' cannot be fenced safely: {err}"
+                )
+            })?;
+            resolved.push(canonical);
+        }
+    }
+    Ok(resolved)
+}
+
+fn partition_read_dir(
+    dir: &Path,
+    deny_reads: &[PathBuf],
+    grants: &mut BTreeMap<PathBuf, WindowsAclGrant>,
+) -> Result<(), String> {
+    let nested: Vec<PathBuf> = deny_reads
+        .iter()
+        .filter(|d| d.starts_with(dir))
+        .cloned()
+        .collect();
+    if nested.iter().any(|d| d == dir) {
+        return Ok(());
+    }
+    if nested.is_empty() || !dir.is_dir() {
+        insert_grant(
+            grants,
+            WindowsAclGrant {
+                path: dir.to_path_buf(),
+                access: WindowsAclAccess::ReadOnly,
+                inherit: dir.is_dir(),
+            },
+        );
+        return Ok(());
+    }
+
+    insert_grant(
+        grants,
+        WindowsAclGrant {
+            path: dir.to_path_buf(),
+            access: WindowsAclAccess::ReadOnly,
+            inherit: false,
+        },
+    );
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory '{}': {e}", dir.display()))?;
+    for entry_res in entries {
+        let entry = entry_res
+            .map_err(|e| format!("failed to iterate directory '{}': {e}", dir.display()))?;
+        let Ok(canonical) = std::fs::canonicalize(entry.path()) else {
+            continue;
+        };
+        if nested
+            .iter()
+            .any(|d| canonical == *d || canonical.starts_with(d))
+        {
+            continue;
+        }
+        if nested.iter().any(|d| d.starts_with(&canonical)) {
+            partition_read_dir(&canonical, &nested, grants)?;
+        } else {
+            insert_grant(
+                grants,
+                WindowsAclGrant {
+                    path: canonical.clone(),
+                    access: WindowsAclAccess::ReadOnly,
+                    inherit: canonical.is_dir(),
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+fn partition_write_dir(
+    dir: &Path,
+    deny_reads: &[PathBuf],
+    deny_writes: &[PathBuf],
+    grants: &mut BTreeMap<PathBuf, WindowsAclGrant>,
+) -> Result<(), String> {
+    let nested_reads: Vec<PathBuf> = deny_reads
+        .iter()
+        .filter(|d| d.starts_with(dir))
+        .cloned()
+        .collect();
+    let nested_writes: Vec<PathBuf> = deny_writes
+        .iter()
+        .filter(|d| d.starts_with(dir))
+        .cloned()
+        .collect();
+    if nested_reads.iter().any(|d| d == dir) {
+        return Ok(());
+    }
+    if nested_writes.iter().any(|d| d == dir) {
+        return partition_read_dir(dir, &nested_reads, grants);
+    }
+    if (nested_reads.is_empty() && nested_writes.is_empty()) || !dir.is_dir() {
+        insert_grant(
+            grants,
+            WindowsAclGrant {
+                path: dir.to_path_buf(),
+                access: WindowsAclAccess::WriteDelete,
+                inherit: dir.is_dir(),
+            },
+        );
+        return Ok(());
+    }
+
+    insert_grant(
+        grants,
+        WindowsAclGrant {
+            path: dir.to_path_buf(),
+            access: WindowsAclAccess::WriteNoDelete,
+            inherit: false,
+        },
+    );
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory '{}': {e}", dir.display()))?;
+    for entry_res in entries {
+        let entry = entry_res
+            .map_err(|e| format!("failed to iterate directory '{}': {e}", dir.display()))?;
+        let Ok(canonical) = std::fs::canonicalize(entry.path()) else {
+            continue;
+        };
+        if nested_reads
+            .iter()
+            .any(|d| canonical == *d || canonical.starts_with(d))
+        {
+            continue;
+        }
+        if nested_writes
+            .iter()
+            .any(|d| canonical == *d || canonical.starts_with(d))
+        {
+            partition_read_dir(&canonical, &nested_reads, grants)?;
+            continue;
+        }
+        if nested_reads.iter().any(|d| d.starts_with(&canonical))
+            || nested_writes.iter().any(|d| d.starts_with(&canonical))
+        {
+            partition_write_dir(&canonical, &nested_reads, &nested_writes, grants)?;
+        } else {
+            insert_grant(
+                grants,
+                WindowsAclGrant {
+                    path: canonical.clone(),
+                    access: WindowsAclAccess::WriteDelete,
+                    inherit: canonical.is_dir(),
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Plan minimal AppContainer allowlist ACL grants by partitioning allowed
+/// directories around any nested `deny_read` or `deny_write` entries. Because
+/// Windows AppContainer tokens are default-deny, omitted targets are denied
+/// without needing `DENY` ACEs to override inherited `ALLOW` ACEs.
+pub(crate) fn plan_windows_acl_grants(
+    resolved_exe: &Path,
+    policy: &ValidatedPolicy,
+) -> Result<Vec<WindowsAclGrant>, String> {
+    let cwd = std::env::current_dir()
+        .map_err(|e| format!("failed to resolve current working directory: {e}"))?;
+    let deny_reads = canonicalize_existing_denies(&policy.deny_read, "deny_read", &cwd)?;
+    let deny_writes = canonicalize_existing_denies(&policy.deny_write, "deny_write", &cwd)?;
+
+    let mut grants: BTreeMap<PathBuf, WindowsAclGrant> = BTreeMap::new();
+    insert_grant(
+        &mut grants,
+        WindowsAclGrant {
+            path: resolved_exe.to_path_buf(),
+            access: WindowsAclAccess::ReadOnly,
+            inherit: false,
+        },
+    );
+
+    for raw in &policy.allow_read {
+        let anchored = anchor_relative_path(raw, &cwd);
+        let canonical = std::fs::canonicalize(&anchored)
+            .map_err(|e| format!("sandbox allow_read target '{raw}' unavailable: {e}"))?;
+        partition_read_dir(&canonical, &deny_reads, &mut grants)?;
+    }
+
+    for raw in &policy.allow_write {
+        let anchored = anchor_relative_path(raw, &cwd);
+        let canonical = std::fs::canonicalize(&anchored)
+            .map_err(|e| format!("sandbox allow_write target '{raw}' unavailable: {e}"))?;
+        partition_write_dir(&canonical, &deny_reads, &deny_writes, &mut grants)?;
+    }
+
+    Ok(grants.into_values().collect())
+}
+
 pub(crate) fn collect_scrubbed_windows_env(
     proxy_port: Option<u16>,
 ) -> Result<Vec<(OsString, OsString)>, String> {
@@ -280,9 +514,8 @@ mod runtime {
     };
     use windows_sys::Win32::Networking::WinSock::IPPROTO_TCP;
     use windows_sys::Win32::Security::Authorization::{
-        GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, DENY_ACCESS,
-        EXPLICIT_ACCESS_W, GRANT_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID,
-        TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+        GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
+        GRANT_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::Isolation::{
         CreateAppContainerProfile, DeleteAppContainerProfile,
@@ -888,17 +1121,20 @@ mod runtime {
             })
         }
 
-        fn apply_rule(&mut self, path: &Path, access_mask: u32, deny: bool) -> Result<(), String> {
-            let resolved = std::fs::canonicalize(path).map_err(|e| {
-                format!(
-                    "sandbox filesystem target '{}' unavailable: {e}",
-                    path.display()
-                )
-            })?;
-            let is_dir = resolved.is_dir();
+        fn apply_grant(&mut self, grant: &WindowsAclGrant) -> Result<(), String> {
+            let resolved = &grant.path;
             // Pass canonical verbatim (\\?\) paths directly to Security APIs so > MAX_PATH works.
             let wide = to_wide_null(resolved.as_os_str());
             let app_sid = self.sid_words.as_ptr() as PSID;
+            let access_mask = match grant.access {
+                WindowsAclAccess::ReadOnly => FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+                WindowsAclAccess::WriteNoDelete => {
+                    FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE
+                }
+                WindowsAclAccess::WriteDelete => {
+                    FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE
+                }
+            };
 
             let _lock = NamedMutexGuard::acquire(r"Local\TradeAssembly.Sandbox.Acl")?;
             let mut old_dacl: *mut ACL = null_mut();
@@ -929,14 +1165,14 @@ mod runtime {
                 ));
             }
 
-            let inheritance = if is_dir {
+            let inheritance = if grant.inherit {
                 CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
             } else {
                 NO_INHERITANCE
             };
             let ea = EXPLICIT_ACCESS_W {
                 grfAccessPermissions: access_mask,
-                grfAccessMode: if deny { DENY_ACCESS } else { GRANT_ACCESS },
+                grfAccessMode: GRANT_ACCESS,
                 grfInheritance: inheritance,
                 Trustee: TRUSTEE_W {
                     pMultipleTrustee: null_mut(),
@@ -976,9 +1212,9 @@ mod runtime {
             if !self
                 .modified_paths
                 .iter()
-                .any(|existing| existing == &resolved)
+                .any(|existing| existing == resolved)
             {
-                self.modified_paths.push(resolved);
+                self.modified_paths.push(resolved.clone());
             }
             Ok(())
         }
@@ -1228,51 +1464,10 @@ mod runtime {
             ));
         }
 
+        let grants = plan_windows_acl_grants(&resolved_exe, &policy)?;
         let mut acl_guard = AclCleanupGuard::new(app_container.sid())?;
-        acl_guard.apply_rule(
-            &resolved_exe,
-            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
-            false,
-        )?;
-        for path in &policy.allow_read {
-            acl_guard.apply_rule(
-                Path::new(path),
-                FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
-                false,
-            )?;
-        }
-        for path in &policy.allow_write {
-            acl_guard.apply_rule(
-                Path::new(path),
-                FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE,
-                false,
-            )?;
-        }
-        for path in &policy.deny_read {
-            if std::fs::symlink_metadata(path).is_ok() {
-                if let Err(err) = std::fs::canonicalize(path) {
-                    return Err(format!(
-                        "dangling symlink/reparse point in deny_read '{}' cannot be ACL-fenced safely: {err}",
-                        path
-                    ));
-                }
-                acl_guard.apply_rule(
-                    Path::new(path),
-                    FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE,
-                    true,
-                )?;
-            }
-        }
-        for path in &policy.deny_write {
-            if std::fs::symlink_metadata(path).is_ok() {
-                if let Err(err) = std::fs::canonicalize(path) {
-                    return Err(format!(
-                        "dangling symlink/reparse point in deny_write '{}' cannot be ACL-fenced safely: {err}",
-                        path
-                    ));
-                }
-                acl_guard.apply_rule(Path::new(path), FILE_GENERIC_WRITE | DELETE, true)?;
-            }
+        for grant in &grants {
+            acl_guard.apply_grant(grant)?;
         }
 
         let job = HandleGuard(unsafe { CreateJobObjectW(null(), null()) });
@@ -1529,5 +1724,83 @@ mod tests {
         })
         .unwrap();
         assert!(check_nested_missing_denies(&policy).is_err());
+    }
+
+    #[test]
+    fn acl_planner_partitions_nested_denies_and_preserves_deeper_allow() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let exe = root.join("tool.exe");
+        let allow_dir = root.join("allow_dir");
+        let sibling_ok = allow_dir.join("sibling_ok.txt");
+        let nested_denied = allow_dir.join("nested_denied.txt");
+        let write_dir = root.join("write_dir");
+        let write_secret = write_dir.join("write_secret.txt");
+        let write_readonly = write_dir.join("write_readonly.txt");
+        let write_mutable = write_dir.join("write_mutable.txt");
+        let deny_dir = root.join("deny_dir");
+        let plugin_dir = deny_dir.join("plugin_dir");
+        let plugin_entry = plugin_dir.join("entry.txt");
+
+        std::fs::create_dir_all(&allow_dir).unwrap();
+        std::fs::create_dir_all(&write_dir).unwrap();
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(&exe, b"exe").unwrap();
+        std::fs::write(&sibling_ok, b"ok").unwrap();
+        std::fs::write(&nested_denied, b"no").unwrap();
+        std::fs::write(&write_secret, b"secret").unwrap();
+        std::fs::write(&write_readonly, b"ro").unwrap();
+        std::fs::write(&write_mutable, b"rw").unwrap();
+        std::fs::write(&plugin_entry, b"plugin").unwrap();
+
+        let policy = ValidatedPolicy::from_settings(SandboxSettings {
+            network: NetworkPolicy::default(),
+            filesystem: FilesystemPolicy {
+                deny_read: vec![
+                    nested_denied.display().to_string(),
+                    write_secret.display().to_string(),
+                    deny_dir.display().to_string(),
+                ],
+                allow_read: vec![
+                    allow_dir.display().to_string(),
+                    plugin_dir.display().to_string(),
+                ],
+                allow_write: vec![write_dir.display().to_string()],
+                deny_write: vec![write_readonly.display().to_string()],
+            },
+            allow_apple_events: false,
+        })
+        .unwrap();
+
+        let grants = plan_windows_acl_grants(&exe, &policy).unwrap();
+        let find = |p: &Path| grants.iter().find(|g| g.path == p);
+
+        assert!(!grants.iter().any(|g| g.path == nested_denied));
+        assert!(!grants.iter().any(|g| g.path == write_secret));
+        assert!(!grants.iter().any(|g| g.path == deny_dir));
+
+        let g_allow_dir = find(&allow_dir).unwrap();
+        assert_eq!(g_allow_dir.access, WindowsAclAccess::ReadOnly);
+        assert!(!g_allow_dir.inherit);
+        assert_eq!(
+            find(&sibling_ok).unwrap().access,
+            WindowsAclAccess::ReadOnly
+        );
+
+        let g_write_dir = find(&write_dir).unwrap();
+        assert_eq!(g_write_dir.access, WindowsAclAccess::WriteNoDelete);
+        assert!(!g_write_dir.inherit);
+        assert_eq!(
+            find(&write_readonly).unwrap().access,
+            WindowsAclAccess::ReadOnly
+        );
+        assert_eq!(
+            find(&write_mutable).unwrap().access,
+            WindowsAclAccess::WriteDelete
+        );
+
+        let g_plugin_dir = find(&plugin_dir).unwrap();
+        assert_eq!(g_plugin_dir.access, WindowsAclAccess::ReadOnly);
+        assert!(g_plugin_dir.inherit);
     }
 }

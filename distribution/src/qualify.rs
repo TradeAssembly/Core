@@ -354,13 +354,10 @@ pub fn qualify(
         "F2_TEST_CONTROLLED_BROKER_BINARY",
         controlled_broker.display().to_string(),
     );
-    env.insert(
-        "F2_TEST_NODE_BINARY",
-        payload
-            .join(executable("runtime/node/bin/node"))
-            .display()
-            .to_string(),
-    );
+    let legacy_node = payload.join(executable("runtime/node/bin/node"));
+    if legacy_node.is_file() {
+        env.insert("F2_TEST_NODE_BINARY", legacy_node.display().to_string());
+    }
     env.insert(
         "F2_TEST_SRT_CLI",
         payload

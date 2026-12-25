@@ -117,14 +117,16 @@ pub(crate) fn verify_delivery_artifacts(
                 &release.target,
             )?;
         }
-        let node = if release.target == TARGETS[4] {
-            "runtime/node/bin/node.exe"
-        } else {
-            "runtime/node/bin/node"
-        };
-        crate::native::binary_target(&candidate_stage.path().join(node), &release.target)?;
         let candidate_descriptor = payload.join(crate::candidate::NAME);
         let described: Value = read_json(&candidate_descriptor)?;
+        if described["nativeInputs"].get("nodeSha256").is_some() {
+            let node = if release.target == TARGETS[4] {
+                "runtime/node/bin/node.exe"
+            } else {
+                "runtime/node/bin/node"
+            };
+            crate::native::binary_target(&candidate_stage.path().join(node), &release.target)?;
+        }
         if receipt["candidateDescriptorSha256"] != digest(&candidate_descriptor)?
             || receipt["sourceRevisions"]["core"] != described["nativeInputs"]["coreRevision"]
             || receipt["sourceRevisions"]["warden"] != described["nativeInputs"]["wardenRevision"]
@@ -971,7 +973,6 @@ fn verify_experimental_target(root: &Path, target: &str, version: &str) -> Resul
         ("core", "coreSha256"),
         ("warden", "wardenSha256"),
         ("sandbox", "launcherSha256"),
-        ("node", "nodeSha256"),
         ("alpaca", "alpacaPackageSha256"),
     ] {
         let output = evidence_file(&target_root, &receipt["buildOutputs"][name])?;
@@ -979,6 +980,14 @@ fn verify_experimental_target(root: &Path, target: &str, version: &str) -> Resul
             return Err(format!(
                 "experimental_build_output_mismatch:{target}:{name}"
             ));
+        }
+    }
+    if descriptor["nativeInputs"].get("nodeSha256").is_some()
+        || !receipt["buildOutputs"]["node"].is_null()
+    {
+        let output = evidence_file(&target_root, &receipt["buildOutputs"]["node"])?;
+        if descriptor["nativeInputs"]["nodeSha256"] != digest(&output)? {
+            return Err(format!("experimental_build_output_mismatch:{target}:node"));
         }
     }
     Ok(())

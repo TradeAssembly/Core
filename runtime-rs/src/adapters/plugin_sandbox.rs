@@ -339,14 +339,6 @@ pub fn resolve_sandbox_command(configured: &str) -> PathBuf {
             }
         }
     }
-    #[cfg(debug_assertions)]
-    {
-        let source_tree = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../packaging/sandbox/node_modules/.bin/srt");
-        if source_tree.is_file() {
-            return source_tree;
-        }
-    }
     PathBuf::from(configured)
 }
 

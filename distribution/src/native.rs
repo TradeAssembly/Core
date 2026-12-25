@@ -3,7 +3,7 @@
 
 use crate::{
     atomic_json, digest, executable, portable_name, read_json, verify_bundle, Release, Result,
-    PARENT_SHA, TARGETS,
+    PARENT_SHA,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -16,8 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const NODE_VERSION: &str = "v22.23.2";
-const SANDBOX_VERSION: &str = "0.0.67";
+const NATIVE_SANDBOX_VERSION: &str = "native-rust-v1";
 pub(crate) const LOCAL_POLICY_PREPARE_V1: &str = "tradeassembly.local-policy-prepare.v1";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -31,7 +30,8 @@ pub struct NativeInputs {
     pub core_sha256: String,
     pub warden_sha256: String,
     pub launcher_sha256: String,
-    pub node_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_sha256: Option<String>,
     pub alpaca_package: String,
     pub alpaca_package_sha256: String,
     pub alpaca_manifest_sha256: String,
@@ -89,11 +89,6 @@ pub fn describe_inputs(
     let alpaca_manifest_sha256 = alpaca["manifestSha256"]
         .as_str()
         .ok_or("native_plugin_metadata_invalid")?;
-    let node = if target == TARGETS[4] {
-        "runtime/node/bin/node.exe"
-    } else {
-        "runtime/node/bin/node"
-    };
     let spec = NativeInputs {
         schema_version: 1,
         target: target.into(),
@@ -103,7 +98,7 @@ pub fn describe_inputs(
         core_sha256: digest(&input.join(executable("bin/tradeassembly")))?,
         warden_sha256: digest(&input.join(executable("bin/warden")))?,
         launcher_sha256: digest(&input.join(executable("bin/tradeassembly-sandbox")))?,
-        node_sha256: digest(&input.join(node))?,
+        node_sha256: None,
         alpaca_package: alpaca_package.into(),
         alpaca_package_sha256: digest(&input.join("plugins").join(alpaca_package))?,
         alpaca_manifest_sha256: alpaca_manifest_sha256.into(),
@@ -159,18 +154,6 @@ pub(crate) fn binary_target(path: &Path, target: &str) -> Result<()> {
     Ok(())
 }
 
-fn sandbox_pin(root: &Path) -> Result<()> {
-    let lock: serde_json::Value = read_json(&root.join("runtime/package-lock.json"))?;
-    let installed: serde_json::Value =
-        read_json(&root.join("runtime/node_modules/@anthropic-ai/sandbox-runtime/package.json"))?;
-    if lock["packages"]["node_modules/@anthropic-ai/sandbox-runtime"]["version"] != SANDBOX_VERSION
-        || installed["version"] != SANDBOX_VERSION
-    {
-        return Err("native_sandbox_pin_invalid".into());
-    }
-    Ok(())
-}
-
 pub(crate) fn plugin_pin(root: &Path, spec: &NativeInputs) -> Result<()> {
     let lock: serde_json::Value = read_json(&root.join("plugins/alpaca.json"))?;
     if crate::plugin::package_file(&lock, &spec.target).is_err()
@@ -191,59 +174,9 @@ pub(crate) fn plugin_pin(root: &Path, spec: &NativeInputs) -> Result<()> {
     Ok(())
 }
 
-fn node_pin(binary: &Path) -> Result<()> {
-    use std::io::{Seek, SeekFrom};
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-
-    let mut output = tempfile::tempfile().map_err(|_| "native_node_version_unavailable")?;
-    let mut child = Command::new(binary)
-        .arg("--version")
-        .env_remove("NODE_OPTIONS")
-        .env_remove("NODE_PATH")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(
-            output
-                .try_clone()
-                .map_err(|_| "native_node_version_unavailable")?,
-        )
-        .spawn()
-        .map_err(|_| "native_node_version_unavailable")?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("native_node_version_timeout".into());
-            }
-        }
-    };
-    output
-        .seek(SeekFrom::Start(0))
-        .map_err(|_| "native_node_version_unavailable")?;
-    let mut bytes = Vec::new();
-    output
-        .take(129)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "native_node_version_unavailable")?;
-    if !status.success()
-        || bytes.len() > 128
-        || std::str::from_utf8(&bytes).map(str::trim) != Ok(NODE_VERSION)
-    {
-        return Err("native_node_pin_invalid".into());
-    }
-    Ok(())
-}
-
 pub fn freeze(input: &Path, metadata: &Path, parent: &Path, out: &Path) -> Result<()> {
     let spec: NativeInputs = read_json(metadata)?;
-    if digest(parent)? != PARENT_SHA || spec.schema_version != 1 {
+    if digest(parent)? != PARENT_SHA || spec.schema_version != 1 || spec.node_sha256.is_some() {
         return Err("native_input_contract_invalid".into());
     }
     if spec.target != crate::install::host_target()? {
@@ -285,10 +218,7 @@ pub fn freeze(input: &Path, metadata: &Path, parent: &Path, out: &Path) -> Resul
             .map_err(|_| "native_staging_invalid")?;
         let name = portable_name(relative)?;
         let top = name.split('/').next().unwrap_or_default();
-        if !matches!(
-            top,
-            "bin" | "runtime" | "plugins" | "LICENSE" | "NOTICE" | "SETUP.md"
-        ) {
+        if !matches!(top, "bin" | "plugins" | "LICENSE" | "NOTICE" | "SETUP.md") {
             return Err("native_staging_unexpected_surface".into());
         }
         let destination = stage.path().join(relative);
@@ -320,11 +250,6 @@ pub fn freeze(input: &Path, metadata: &Path, parent: &Path, out: &Path) -> Resul
             return Err("native_special_file_forbidden".into());
         }
     }
-    let node = if cfg!(windows) {
-        "runtime/node/bin/node.exe"
-    } else {
-        "runtime/node/bin/node"
-    };
     for (name, expected) in [
         (executable("bin/tradeassembly"), &spec.core_sha256),
         (executable("bin/warden"), &spec.warden_sha256),
@@ -332,7 +257,6 @@ pub fn freeze(input: &Path, metadata: &Path, parent: &Path, out: &Path) -> Resul
             executable("bin/tradeassembly-sandbox"),
             &spec.launcher_sha256,
         ),
-        (node.to_string(), &spec.node_sha256),
     ] {
         if !crate::is_digest(expected) || digest(&stage.path().join(&name))? != *expected {
             return Err("native_input_digest_mismatch".into());
@@ -344,9 +268,8 @@ pub fn freeze(input: &Path, metadata: &Path, parent: &Path, out: &Path) -> Resul
     {
         return Err("native_core_policy_capability_mismatch".into());
     }
-    node_pin(&stage.path().join(node))?;
     plugin_pin(stage.path(), &spec)?;
-    for name in ["LICENSE", "NOTICE", "SETUP.md", "runtime/node/LICENSE"] {
+    for name in ["LICENSE", "NOTICE", "SETUP.md"] {
         if fs::metadata(stage.path().join(name))
             .map_err(|_| "native_notice_missing")?
             .len()
@@ -355,7 +278,6 @@ pub fn freeze(input: &Path, metadata: &Path, parent: &Path, out: &Path) -> Resul
             return Err("native_notice_empty".into());
         }
     }
-    sandbox_pin(stage.path())?;
     let mut files = BTreeMap::new();
     for entry in walkdir::WalkDir::new(stage.path())
         .min_depth(1)
@@ -377,7 +299,8 @@ pub fn freeze(input: &Path, metadata: &Path, parent: &Path, out: &Path) -> Resul
         &json!({
             "schemaVersion":"tradeassembly.local-bundle.v1", "target":spec.target,
             "releaseReady":false, "signed":false, "notarized":false,
-            "sandboxVersion":"0.0.67", "sourceBuildRequiredForCustomer":false,
+            "sandboxMode":"native", "sandboxVersion":NATIVE_SANDBOX_VERSION,
+            "sourceBuildRequiredForCustomer":false,
             "nativeInputs":spec, "files":files
         }),
     )?;
@@ -402,6 +325,7 @@ pub fn freeze(input: &Path, metadata: &Path, parent: &Path, out: &Path) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TARGETS;
 
     #[test]
     fn native_plugin_lock_must_bind_every_input_not_a_copied_mac_lock() {
@@ -428,7 +352,7 @@ mod tests {
             core_sha256: "d".repeat(64),
             warden_sha256: "e".repeat(64),
             launcher_sha256: "f".repeat(64),
-            node_sha256: "0".repeat(64),
+            node_sha256: None,
             alpaca_package: package.clone(),
             alpaca_package_sha256: digest(&temp.path().join("plugins").join(&package)).unwrap(),
             alpaca_manifest_sha256: "1".repeat(64),
@@ -520,21 +444,30 @@ mod tests {
     }
 
     #[test]
-    fn installed_sandbox_must_match_locked_version() {
-        let temp = tempfile::tempdir().unwrap();
-        let package = temp
-            .path()
-            .join("runtime/node_modules/@anthropic-ai/sandbox-runtime/package.json");
-        fs::create_dir_all(package.parent().unwrap()).unwrap();
-        atomic_json(&temp.path().join("runtime/package-lock.json"), &json!({
-            "packages":{"node_modules/@anthropic-ai/sandbox-runtime":{"version":SANDBOX_VERSION}}
-        })).unwrap();
-        atomic_json(&package, &json!({"version":SANDBOX_VERSION})).unwrap();
-        assert!(sandbox_pin(temp.path()).is_ok());
-        atomic_json(&package, &json!({"version":"0.0.66"})).unwrap();
-        assert_eq!(
-            sandbox_pin(temp.path()).unwrap_err(),
-            "native_sandbox_pin_invalid"
-        );
+    fn native_inputs_omit_node_sha256_for_native_sandbox_and_preserve_legacy_compat() {
+        let native = NativeInputs {
+            schema_version: 1,
+            target: TARGETS[0].into(),
+            core_revision: "a".repeat(40),
+            warden_revision: "b".repeat(40),
+            alpaca_revision: "c".repeat(40),
+            core_sha256: "d".repeat(64),
+            warden_sha256: "e".repeat(64),
+            launcher_sha256: "f".repeat(64),
+            node_sha256: None,
+            alpaca_package: "tradeassembly-plugin-alpaca-0.1.18.tar.gz".into(),
+            alpaca_package_sha256: "0".repeat(64),
+            alpaca_manifest_sha256: "1".repeat(64),
+            local_policy_preparation: None,
+        };
+        let encoded = serde_json::to_value(&native).unwrap();
+        assert!(encoded.get("nodeSha256").is_none());
+        let roundtrip: NativeInputs = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(roundtrip, native);
+
+        let mut legacy = encoded;
+        legacy["nodeSha256"] = json!("2".repeat(64));
+        let parsed_legacy: NativeInputs = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed_legacy.node_sha256, Some("2".repeat(64)));
     }
 }

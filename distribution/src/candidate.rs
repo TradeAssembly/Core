@@ -133,11 +133,6 @@ pub fn verify(package: &Path, bundle: &Path, release: &Release) -> Result<()> {
             name.to_owned()
         }
     };
-    let node = if release.target == TARGETS[4] {
-        "runtime/node/bin/node.exe"
-    } else {
-        "runtime/node/bin/node"
-    };
     for (name, expected) in [
         (binary("bin/tradeassembly"), &manifest_inputs.core_sha256),
         (binary("bin/warden"), &manifest_inputs.warden_sha256),
@@ -145,9 +140,18 @@ pub fn verify(package: &Path, bundle: &Path, release: &Release) -> Result<()> {
             binary("bin/tradeassembly-sandbox"),
             &manifest_inputs.launcher_sha256,
         ),
-        (node.to_owned(), &manifest_inputs.node_sha256),
     ] {
         if !crate::is_digest(expected) || digest(&bundle.join(name))? != *expected {
+            return Err("candidate_native_binary_mismatch".into());
+        }
+    }
+    if let Some(ref expected) = manifest_inputs.node_sha256 {
+        let node = if release.target == TARGETS[4] {
+            "runtime/node/bin/node.exe"
+        } else {
+            "runtime/node/bin/node"
+        };
+        if !crate::is_digest(expected) || digest(&bundle.join(node))? != *expected {
             return Err("candidate_native_binary_mismatch".into());
         }
     }
@@ -185,14 +189,13 @@ mod tests {
     fn assert_replacement_descriptor(version: &str) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        for directory in ["bin", "runtime/node/bin", "plugins"] {
+        for directory in ["bin", "plugins"] {
             fs::create_dir_all(root.join(directory)).unwrap();
         }
         for (name, bytes) in [
             ("bin/tradeassembly", b"core".as_slice()),
             ("bin/warden", b"warden".as_slice()),
             ("bin/tradeassembly-sandbox", b"sandbox".as_slice()),
-            ("runtime/node/bin/node", b"node".as_slice()),
             (
                 &format!("plugins/tradeassembly-plugin-alpaca-{version}.tar.gz"),
                 b"alpaca".as_slice(),
@@ -209,7 +212,7 @@ mod tests {
             core_sha256: digest(&root.join("bin/tradeassembly")).unwrap(),
             warden_sha256: digest(&root.join("bin/warden")).unwrap(),
             launcher_sha256: digest(&root.join("bin/tradeassembly-sandbox")).unwrap(),
-            node_sha256: digest(&root.join("runtime/node/bin/node")).unwrap(),
+            node_sha256: None,
             alpaca_package: format!("tradeassembly-plugin-alpaca-{version}.tar.gz"),
             alpaca_package_sha256: digest(&root.join(format!(
                 "plugins/tradeassembly-plugin-alpaca-{version}.tar.gz"

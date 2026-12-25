@@ -18,7 +18,7 @@ jobs:
     timeout-minutes: 60
     env:
       RUSTUP_TOOLCHAIN: '1.98.0'
-      CARGO_BUILD_JOBS: '2'
+      CARGO_BUILD_JOBS: '4'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -35,15 +35,54 @@ jobs:
           fetch-depth: 0
           path: source
           persist-credentials: false
+      - name: Classify Linux gate scope
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || '' }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          run_full=true
+          if [[ "$EVENT_NAME" == pull_request ]] && [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            mapfile -t changed < <(git diff --name-only --no-renames "$BASE" "$HEAD")
+            if ((${#changed[@]} > 0)); then
+              all_docs_or_non_linux=true
+              for path in "${changed[@]}"; do
+                case "$path" in
+                  docs/*|*.md|.github/workflows/native-windows-srt-probe.yml|.github/workflows/native-core.yml|.github/workflows/customer-release-publication.yml|.github/workflows/private-customer-update-input.yml)
+                    if [[ "$path" == *.yml || "$path" == *.yaml ]] && test -e "$path"; then
+                      ruby -ryaml -e 'YAML.load_file(ARGV[0])' "$path"
+                    fi
+                    ;;
+                  *)
+                    all_docs_or_non_linux=false
+                    break
+                    ;;
+                esac
+              done
+              if [[ "$all_docs_or_non_linux" == true ]]; then
+                run_full=false
+              fi
+            fi
+          fi
+          echo "run-full=$run_full" >> "$GITHUB_OUTPUT"
+          if [[ "$run_full" == false ]]; then
+            echo 'Fast path: PR modifies only docs/markdown or non-Linux workflows (YAML syntax verified).' >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        if: steps.scope.outputs.run-full == 'true'
         with:
           node-version: '26.0.0'
       - name: Compiler
+        if: steps.scope.outputs.run-full == 'true'
         run: rustup toolchain install 1.98.0 --profile minimal --component rustfmt,clippy --no-self-update
       - uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad
+        if: steps.scope.outputs.run-full == 'true'
         with:
           tool: just@1.54.0,cargo-nextest@0.9.138,cargo-deny@0.19.9,cargo-audit@0.22.2,cargo-machete@0.9.2
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        if: steps.scope.outputs.run-full == 'true'
         id: compiler-cache
         with:
           path: |
@@ -51,31 +90,33 @@ jobs:
             ~/.cargo/git
             ~/.npm
             source/target
-            source/apps/broker-oauth-relay/target
-            source/apps/broker-oauth-edge/target
-            source/tools/relay-release/target
-          key: linux-core-${{ runner.os }}-${{ runner.arch }}-1.98.0-node26-debug0-${{ hashFiles('source/**/Cargo.lock', 'source/**/package-lock.json', 'source/.github/workflows/linux-ci.yml') }}
-          restore-keys: linux-core-${{ runner.os }}-${{ runner.arch }}-1.98.0-node26-debug0-
+          key: linux-core-v2-${{ runner.os }}-${{ runner.arch }}-1.98.0-node26-debug0-${{ hashFiles('source/**/Cargo.lock', 'source/**/package-lock.json', 'source/.github/workflows/linux-ci.yml') }}
+          restore-keys: linux-core-v2-${{ runner.os }}-${{ runner.arch }}-1.98.0-node26-debug0-
       - name: Explicit setup
+        if: steps.scope.outputs.run-full == 'true'
         run: |
           git config --global url."https://github.com/TradeAssembly/Core.git".insteadOf "ssh://git@github.com/TradeAssembly/Core.git"
           mkdir -p target/linux-ci
           just setup 2>&1 | tee target/linux-ci/setup.log
       - name: Owning gate
+        if: steps.scope.outputs.run-full == 'true'
         env:
           CARGO_NET_OFFLINE: 'true'
           npm_config_offline: 'true'
         run: '{ time just verify; } 2>&1 | tee target/linux-ci/verify.log'
       - name: Contract tests
+        if: steps.scope.outputs.run-full == 'true'
         env:
           CARGO_NET_OFFLINE: 'true'
           npm_config_offline: 'true'
         run: '{ time just contract-test; } 2>&1 | tee target/linux-ci/contracts.log'
       - name: Development participant artifacts
+        if: steps.scope.outputs.run-full == 'true'
         env:
           CARGO_NET_OFFLINE: 'true'
         run: '{ time just build-artifacts; } 2>&1 | tee target/linux-ci/build.log'
       - name: Bind source, toolchain, logs and participant bytes
+        if: steps.scope.outputs.run-full == 'true'
         run: |
           set -euo pipefail
           git status --porcelain --untracked-files=all > target/linux-ci/source-status.log
@@ -92,10 +133,10 @@ jobs:
           done
           printf '%s\n' "$tools" > target/linux-ci/tools.json
           sha256sum target/linux-ci/{verify,contracts,build}.log target/linux-ci/tools.json target/debug/tradeassembly target/debug/tradeassembly-core-runner > target/linux-ci/SHA256SUMS
-          jq -n --arg component 'core' --arg source "$(git rev-parse HEAD)" --arg tree "$(git rev-parse HEAD^{tree})" --arg host x86_64-unknown-linux-gnu --arg workflow "$GITHUB_WORKFLOW_REF" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" --arg rust '1.98.0' --arg node '26.0.0' '{schema_version:1,component:$component,source:$source,tree:$tree,host:$host,workflow:$workflow,run:$run,attempt:$attempt,rust:$rust,node:$node,debug:"0",incremental:"0",jobs:"2",artifact_class:"development"}' > target/linux-ci/owner.json
+          jq -n --arg component 'core' --arg source "$(git rev-parse HEAD)" --arg tree "$(git rev-parse HEAD^{tree})" --arg host x86_64-unknown-linux-gnu --arg workflow "$GITHUB_WORKFLOW_REF" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" --arg rust '1.98.0' --arg node '26.0.0' --arg jobs "$CARGO_BUILD_JOBS" '{schema_version:1,component:$component,source:$source,tree:$tree,host:$host,workflow:$workflow,run:$run,attempt:$attempt,rust:$rust,node:$node,debug:"0",incremental:"0",jobs:$jobs,artifact_class:"development"}' > target/linux-ci/owner.json
           tar -czf target/linux-ci/participant.tar.gz target/debug/tradeassembly target/debug/tradeassembly-core-runner
       - name: Retain evidence including failures
-        if: always()
+        if: always() && steps.scope.outputs.run-full == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: linux-owner-core-${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_attempt }}
@@ -103,8 +144,52 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
+      - name: Prune stale target artifacts before cache save
+        if: always() && !cancelled() && steps.scope.outputs.run-full == 'true' && steps.compiler-cache.outputs.cache-hit != 'true'
+        run: |
+          rm -rf target/linux-ci
+          python3 - <<'PY'
+          import os, re
+          from collections import defaultdict
+          from pathlib import Path
+
+          deps = Path("target/debug/deps")
+          if deps.is_dir():
+              live_inodes = set()
+              top = Path("target/debug")
+              for entry in top.iterdir():
+                  if not entry.is_symlink() and entry.is_file():
+                      st = entry.stat()
+                      live_inodes.add((st.st_dev, st.st_ino))
+
+              pat = re.compile(r"^(.+)-([0-9a-f]{16})(\.(?:rlib|rmeta|d|dylib|so|a))?$")
+              groups = defaultdict(list)
+              for entry in deps.iterdir():
+                  if entry.is_symlink() or not entry.is_file():
+                      continue
+                  m = pat.match(entry.name)
+                  if not m:
+                      continue
+                  st = entry.stat()
+                  groups[(m.group(1), m.group(3) or "")].append((st.st_mtime_ns, entry.name, st.st_dev, st.st_ino, st.st_size, entry))
+
+              removed = 0
+              reclaimed = 0
+              for entries in groups.values():
+                  if len(entries) <= 1:
+                      continue
+                  entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                  for _mtime, _name, dev, ino, size, path in entries[1:]:
+                      if (dev, ino) in live_inodes:
+                          continue
+                      path.unlink()
+                      removed += 1
+                      reclaimed += size
+              print(f"Pruned {removed} stale target/debug/deps artifacts ({reclaimed / 1_000_000:.2f} MB)")
+          PY
+
       - name: Preserve compiler caches after completed or failed checks
-        if: always() && !cancelled() && steps.compiler-cache.outputs.cache-hit != 'true'
+        if: always() && !cancelled() && steps.scope.outputs.run-full == 'true' && steps.compiler-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
@@ -112,7 +197,4 @@ jobs:
             ~/.cargo/git
             ~/.npm
             source/target
-            source/apps/broker-oauth-relay/target
-            source/apps/broker-oauth-edge/target
-            source/tools/relay-release/target
-          key: linux-core-${{ runner.os }}-${{ runner.arch }}-1.98.0-node26-debug0-${{ hashFiles('source/**/Cargo.lock', 'source/**/package-lock.json', 'source/.github/workflows/linux-ci.yml') }}
+          key: linux-core-v2-${{ runner.os }}-${{ runner.arch }}-1.98.0-node26-debug0-${{ hashFiles('source/**/Cargo.lock', 'source/**/package-lock.json', 'source/.github/workflows/linux-ci.yml') }}

@@ -2,10 +2,8 @@
 xtask = "run --package tradeassembly-xtask --"
 
 # Low-disk development defaults matching coordinator configuration.
-# Release/distribution profiles remain explicitly controlled.
-[build]
-jobs = 2
-
+# Uses all available CPU cores by default; set CARGO_BUILD_JOBS explicitly on
+# memory-constrained hosts. Release/distribution profiles remain explicit.
 [profile.dev]
 debug = 0
 incremental = false

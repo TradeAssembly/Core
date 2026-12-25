@@ -164,13 +164,15 @@ pub(crate) fn collect_scrubbed_windows_env(
     let system_root = std::env::var_os("SystemRoot")
         .ok_or_else(|| "SystemRoot environment variable missing".to_string())?;
     let system = PathBuf::from(&system_root);
-    let cmd_exe = system.join("System32/cmd.exe");
+    let system32 = system.join("System32");
+    let cmd_exe = system32.join("cmd.exe");
     if !system.is_absolute() || !cmd_exe.is_file() {
         return Err("invalid SystemRoot directory".to_string());
     }
     let mut entries: Vec<(OsString, OsString)> = Vec::new();
     for name in [
         "SystemRoot",
+        "SystemDrive",
         "WINDIR",
         "ProgramData",
         "LOCALAPPDATA",
@@ -186,12 +188,16 @@ pub(crate) fn collect_scrubbed_windows_env(
             entries.push((OsString::from(name), value));
         }
     }
+    entries.push((
+        OsString::from("PATHEXT"),
+        std::env::var_os("PATHEXT").unwrap_or_else(|| OsString::from(".COM;.EXE;.BAT;.CMD")),
+    ));
     entries.push((OsString::from("ComSpec"), cmd_exe.into_os_string()));
     let path_val = std::env::join_paths([
-        system.join("System32"),
+        system32.clone(),
         system.clone(),
-        system.join("System32/Wbem"),
-        system.join("System32/WindowsPowerShell/v1.0"),
+        system32.join("Wbem"),
+        system32.join("WindowsPowerShell").join("v1.0"),
     ])
     .map_err(|_| "failed to construct scrubbed PATH".to_string())?;
     entries.push((OsString::from("PATH"), path_val));

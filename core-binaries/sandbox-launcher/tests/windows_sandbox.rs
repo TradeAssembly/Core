@@ -60,7 +60,7 @@ fn appcontainer_piped_stdio_args_and_env_scrubbing() {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "Write-Output ('LAST=' + [Environment]::GetCommandLineArgs()[-1]); Write-Output ('SECRET=' + $env:TRADEASSEMBLY_SECRET_LEAK); whoami /groups /fo csv /nh; #",
+            "[Console]::WriteLine('LAST=' + [Environment]::GetCommandLineArgs()[-1]); [Console]::WriteLine('SECRET=' + $env:TRADEASSEMBLY_SECRET_LEAK); whoami.exe /groups /fo csv /nh; #",
             "argument with spaces & ; intact",
         ])
         .env("TRADEASSEMBLY_SECRET_LEAK", "must-be-scrubbed")

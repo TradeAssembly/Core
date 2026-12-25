@@ -3,29 +3,36 @@
 //! Provider-neutral OpenID Connect boundary for TradeAssembly Hub and Studio clients.
 
 use async_trait::async_trait;
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine as _,
+};
 use chrono::{DateTime, Utc};
 use openidconnect::core::{
-    CoreAuthenticationFlow, CoreClient, CoreJwsSigningAlgorithm, CoreProviderMetadata,
+    CoreClient, CoreIdToken, CoreIdTokenVerifier, CoreJsonWebKeySet, CoreJwsSigningAlgorithm,
+    CoreProviderMetadata,
 };
 use openidconnect::reqwest;
 use openidconnect::{
-    AccessTokenHash, AsyncHttpClient, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
-    HttpRequest, HttpResponse, IssuerUrl, Nonce, OAuth2TokenResponse, PkceCodeChallenge,
-    PkceCodeVerifier, RedirectUrl, RefreshToken, Scope, TokenResponse,
+    AccessToken, AccessTokenHash, AsyncHttpClient, AuthorizationCode, ClientId, ClientSecret,
+    CsrfToken, HttpRequest, HttpResponse, IssuerUrl, Nonce, OAuth2TokenResponse, PkceCodeChallenge,
+    PkceCodeVerifier, RedirectUrl, RefreshToken, TokenResponse,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::RwLock;
 use url::Url;
+
+pub mod pq_jwt;
 
 pub const HUB_PRODUCTION_ISSUER: &str = "https://id.tradeassembly.org";
 pub const HUB_STAGING_ISSUER: &str = "https://id.staging.tradeassembly.org";
@@ -254,10 +261,10 @@ impl OidcClientConfig {
             || self
                 .allowed_signing_algorithms
                 .iter()
-                .any(|algorithm| algorithm != "RS256")
+                .any(|algorithm| algorithm != "RS256" && algorithm != pq_jwt::ML_DSA_65_ALG)
         {
             return Err(OidcError::Configuration(
-                "only RS256 is supported in this release",
+                "only RS256 and ML-DSA-65 are supported in this release",
             ));
         }
 
@@ -748,7 +755,10 @@ where
             .map(|value| ClientSecret::new(value.expose().to_string()))
     }
 
-    fn validate_token_shape_and_algorithm(&self, encoded: &str) -> Result<(), OidcError> {
+    fn validate_token_shape_and_algorithm(&self, encoded: &str) -> Result<String, OidcError> {
+        if encoded.len() > pq_jwt::MAX_COMPACT_JWS_BYTES {
+            return Err(OidcError::InvalidIdToken);
+        }
         let mut segments = encoded.split('.');
         let header = segments.next().ok_or(OidcError::InvalidIdToken)?;
         let payload = segments.next().ok_or(OidcError::InvalidIdToken)?;
@@ -761,12 +771,14 @@ where
             return Err(OidcError::InvalidIdToken);
         }
 
-        let header: Value = serde_json::from_slice(
-            &URL_SAFE_NO_PAD
-                .decode(header)
-                .map_err(|_| OidcError::InvalidIdToken)?,
-        )
-        .map_err(|_| OidcError::InvalidIdToken)?;
+        let header_bytes = URL_SAFE_NO_PAD
+            .decode(header)
+            .map_err(|_| OidcError::InvalidIdToken)?;
+        if header_bytes.len() > pq_jwt::MAX_JWS_HEADER_BYTES {
+            return Err(OidcError::InvalidIdToken);
+        }
+        let header: Value =
+            serde_json::from_slice(&header_bytes).map_err(|_| OidcError::InvalidIdToken)?;
         let algorithm = header
             .get("alg")
             .and_then(Value::as_str)
@@ -780,7 +792,305 @@ where
             return Err(OidcError::UnsupportedSigningAlgorithm);
         }
 
-        Ok(())
+        Ok(algorithm.to_string())
+    }
+
+    fn allows_ml_dsa_65(&self) -> bool {
+        self.config
+            .allowed_signing_algorithms
+            .iter()
+            .any(|algorithm| algorithm == pq_jwt::ML_DSA_65_ALG)
+    }
+
+    async fn fetch_bounded_json(&self, endpoint: &str) -> Result<Value, OidcError> {
+        let url = Url::parse(endpoint).map_err(|_| OidcError::DiscoveryFailed)?;
+        validate_secure_url(
+            "jwks_uri",
+            &url,
+            self.config.allow_insecure_loopback_issuer
+                && matches!(
+                    self.config.profile,
+                    OidcProfile::KeycloakLocalDev | OidcProfile::OidcServerMockTest
+                ),
+        )?;
+        let request = http::Request::builder()
+            .method(http::Method::GET)
+            .uri(url.as_str())
+            .body(Vec::new())
+            .map_err(|_| OidcError::DiscoveryFailed)?;
+        let response = self
+            .http_client
+            .call(request)
+            .await
+            .map_err(|_| OidcError::DiscoveryFailed)?;
+        if !response.status().is_success() {
+            return Err(OidcError::DiscoveryFailed);
+        }
+        serde_json::from_slice(response.body()).map_err(|_| OidcError::DiscoveryFailed)
+    }
+
+    async fn raw_discovery(&self) -> Result<RawDiscoveryMetadata, OidcError> {
+        let mut discovery_url = parse_url("issuer", &self.config.issuer)?;
+        {
+            let mut segments = discovery_url
+                .path_segments_mut()
+                .map_err(|_| OidcError::DiscoveryFailed)?;
+            segments.pop_if_empty();
+            segments.extend([".well-known", "openid-configuration"]);
+        }
+        let value = self.fetch_bounded_json(discovery_url.as_str()).await?;
+        let discovery: RawDiscoveryMetadata =
+            serde_json::from_value(value).map_err(|_| OidcError::DiscoveryFailed)?;
+        if discovery.issuer != self.config.issuer {
+            return Err(OidcError::IssuerMismatch);
+        }
+        let allow_loopback = self.config.allow_insecure_loopback_issuer
+            && matches!(
+                self.config.profile,
+                OidcProfile::KeycloakLocalDev | OidcProfile::OidcServerMockTest
+            );
+        for (label, raw) in [
+            ("authorization_endpoint", &discovery.authorization_endpoint),
+            ("token_endpoint", &discovery.token_endpoint),
+            ("jwks_uri", &discovery.jwks_uri),
+        ] {
+            let parsed = Url::parse(raw).map_err(|_| OidcError::DiscoveryFailed)?;
+            validate_secure_url(label, &parsed, allow_loopback)?;
+        }
+        Ok(discovery)
+    }
+
+    async fn post_token_raw(
+        &self,
+        token_endpoint: &str,
+        params: &[(&str, &str)],
+    ) -> Result<RawTokenResponse, OidcError> {
+        let mut basic_auth = None;
+        let body = {
+            let mut form = url::form_urlencoded::Serializer::new(String::new());
+            for (key, value) in params {
+                form.append_pair(key, value);
+            }
+            if let Some(secret) = self.client_secret() {
+                let encoded_id: String =
+                    url::form_urlencoded::byte_serialize(self.config.client_id.as_bytes())
+                        .collect();
+                let encoded_secret: String =
+                    url::form_urlencoded::byte_serialize(secret.secret().as_bytes()).collect();
+                basic_auth = Some(format!(
+                    "Basic {}",
+                    STANDARD.encode(format!("{encoded_id}:{encoded_secret}"))
+                ));
+            } else {
+                form.append_pair("client_id", &self.config.client_id);
+            }
+            form.finish().into_bytes()
+        };
+        let mut builder = http::Request::builder()
+            .method(http::Method::POST)
+            .uri(token_endpoint)
+            .header(
+                http::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            );
+        if let Some(header_value) = basic_auth {
+            builder = builder.header(http::header::AUTHORIZATION, header_value);
+        }
+        let request = builder
+            .body(body)
+            .map_err(|_| OidcError::TokenEndpointUnavailable)?;
+        let response = self
+            .http_client
+            .call(request)
+            .await
+            .map_err(|_| OidcError::TokenExchangeFailed)?;
+        if !response.status().is_success() {
+            return Err(OidcError::TokenExchangeFailed);
+        }
+        serde_json::from_slice(response.body()).map_err(|_| OidcError::TokenExchangeFailed)
+    }
+
+    async fn verify_raw_id_token(
+        &self,
+        discovery: &RawDiscoveryMetadata,
+        id_token: &str,
+        access_token: &str,
+        expected_nonce: Option<&str>,
+    ) -> Result<NormalizedIdentity, OidcError> {
+        let alg = self.validate_token_shape_and_algorithm(id_token)?;
+        if alg == pq_jwt::ML_DSA_65_ALG {
+            let mut active_discovery = discovery.clone();
+            let jwks_val = self.fetch_bounded_json(&active_discovery.jwks_uri).await?;
+            let mut jwks = pq_jwt::AkpJwkSet::from_jwks_value(&jwks_val)
+                .map_err(|_| OidcError::IdTokenVerificationFailed)?;
+            let empty_revoked = BTreeSet::new();
+            let payload =
+                match pq_jwt::verify_ml_dsa_65_jws_payload(id_token, &jwks, None, &empty_revoked) {
+                    Ok((_, payload)) => payload,
+                    Err(pq_jwt::PqJwtError::UnknownKeyId) => {
+                        active_discovery = self.raw_discovery().await?;
+                        let refreshed_jwks =
+                            self.fetch_bounded_json(&active_discovery.jwks_uri).await?;
+                        jwks = pq_jwt::AkpJwkSet::from_jwks_value(&refreshed_jwks)
+                            .map_err(|_| OidcError::IdTokenVerificationFailed)?;
+                        pq_jwt::verify_ml_dsa_65_jws_payload(id_token, &jwks, None, &empty_revoked)
+                            .map_err(|_| OidcError::IdTokenVerificationFailed)?
+                            .1
+                    }
+                    Err(_) => return Err(OidcError::IdTokenVerificationFailed),
+                };
+            let claims = payload.as_object().ok_or(OidcError::InvalidIdToken)?;
+            if claims.get("iss").and_then(Value::as_str) != Some(self.config.issuer.as_str()) {
+                return Err(OidcError::IdTokenVerificationFailed);
+            }
+            let aud_list: Vec<&str> = match claims.get("aud") {
+                Some(Value::String(aud)) => vec![aud.as_str()],
+                Some(Value::Array(auds)) => {
+                    let mut out = Vec::with_capacity(auds.len());
+                    for entry in auds {
+                        out.push(entry.as_str().ok_or(OidcError::InvalidIdToken)?);
+                    }
+                    out
+                }
+                _ => return Err(OidcError::InvalidIdToken),
+            };
+            if !aud_list.iter().any(|aud| *aud == self.config.audience) {
+                return Err(OidcError::AudienceMismatch);
+            }
+            let azp = match claims.get("azp") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) => Some(value.as_str()),
+                Some(_) => return Err(OidcError::InvalidIdToken),
+            };
+            if (aud_list.len() > 1 && azp != Some(self.config.client_id.as_str()))
+                || azp.is_some_and(|value| value != self.config.client_id)
+            {
+                return Err(OidcError::AudienceMismatch);
+            }
+            let exp = claims
+                .get("exp")
+                .and_then(Value::as_i64)
+                .ok_or(OidcError::InvalidIdToken)?;
+            let iat = claims
+                .get("iat")
+                .and_then(Value::as_i64)
+                .ok_or(OidcError::InvalidIdToken)?;
+            let nbf = match claims.get("nbf") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(value.as_i64().ok_or(OidcError::InvalidIdToken)?),
+            };
+            pq_jwt::validate_timestamps(Some(iat), nbf, exp, self.clock.now().timestamp(), None)
+                .map_err(|_| OidcError::IdTokenVerificationFailed)?;
+            let token_nonce = match claims.get("nonce") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(value.as_str().ok_or(OidcError::InvalidIdToken)?),
+            };
+            match (expected_nonce, token_nonce) {
+                (Some(expected), Some(actual)) if expected == actual => {}
+                (None, None) => {}
+                _ => return Err(OidcError::IdTokenVerificationFailed),
+            }
+            match claims.get("at_hash") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(at_hash)) => {
+                    let digest = Sha256::digest(access_token.as_bytes());
+                    let expected = URL_SAFE_NO_PAD.encode(&digest[..16]);
+                    if at_hash != &expected {
+                        return Err(OidcError::AccessTokenSubstitution);
+                    }
+                }
+                Some(_) => return Err(OidcError::InvalidIdToken),
+            }
+            let subject = claims
+                .get("sub")
+                .and_then(Value::as_str)
+                .ok_or(OidcError::InvalidIdentityClaims)?;
+            return self.projector.project(
+                self.config.issuer.as_str(),
+                subject,
+                &payload,
+                &self.config.claim_mapping,
+            );
+        }
+
+        // Fallback for RS256 tokens when ML-DSA-65 is also enabled in allowed_signing_algorithms.
+        let id_token_parsed =
+            CoreIdToken::from_str(id_token).map_err(|_| OidcError::InvalidIdToken)?;
+        let issuer_url =
+            IssuerUrl::new(self.config.issuer.clone()).map_err(|_| OidcError::IssuerMismatch)?;
+        let client_id = ClientId::new(self.config.client_id.clone());
+        let nonce_verifier = |candidate: Option<&Nonce>| -> Result<(), String> {
+            match (expected_nonce, candidate) {
+                (Some(expected), Some(actual)) if actual.secret() == expected => Ok(()),
+                (None, None) => Ok(()),
+                _ => Err("nonce mismatch".to_string()),
+            }
+        };
+        let mut active_discovery = discovery.clone();
+        let mut jwks: CoreJsonWebKeySet =
+            serde_json::from_value(self.fetch_bounded_json(&active_discovery.jwks_uri).await?)
+                .map_err(|_| OidcError::IdTokenVerificationFailed)?;
+        for attempt in 0..2 {
+            let validation_time = self.clock.now();
+            let issue_time_limit =
+                validation_time + chrono::Duration::seconds(MAX_TOKEN_CLOCK_SKEW_SECONDS);
+            let verifier: CoreIdTokenVerifier<'_> = CoreIdTokenVerifier::new_public_client(
+                client_id.clone(),
+                issuer_url.clone(),
+                jwks.clone(),
+            )
+            .set_allowed_algs([CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256])
+            .set_time_fn(move || validation_time)
+            .set_issue_time_verifier_fn(move |issued_at| {
+                if issued_at <= issue_time_limit {
+                    Ok(())
+                } else {
+                    Err("ID token issue time is in the future".to_string())
+                }
+            });
+            match id_token_parsed.claims(&verifier, &nonce_verifier) {
+                Ok(verified) => {
+                    if !verified
+                        .audiences()
+                        .iter()
+                        .any(|audience| audience.as_str() == self.config.audience)
+                    {
+                        return Err(OidcError::AudienceMismatch);
+                    }
+                    if let Some(expected_hash) = verified.access_token_hash() {
+                        let actual_hash = AccessTokenHash::from_token(
+                            &AccessToken::new(access_token.to_string()),
+                            id_token_parsed
+                                .signing_alg()
+                                .map_err(|_| OidcError::InvalidIdToken)?,
+                            id_token_parsed
+                                .signing_key(&verifier)
+                                .map_err(|_| OidcError::IdTokenVerificationFailed)?,
+                        )
+                        .map_err(|_| OidcError::InvalidIdToken)?;
+                        if actual_hash != *expected_hash {
+                            return Err(OidcError::AccessTokenSubstitution);
+                        }
+                    }
+                    let raw_claims = self.verified_payload(id_token)?;
+                    return self.projector.project(
+                        self.config.issuer.as_str(),
+                        verified.subject().as_str(),
+                        &raw_claims,
+                        &self.config.claim_mapping,
+                    );
+                }
+                Err(_) if attempt == 0 => {
+                    active_discovery = self.raw_discovery().await?;
+                    jwks = serde_json::from_value(
+                        self.fetch_bounded_json(&active_discovery.jwks_uri).await?,
+                    )
+                    .map_err(|_| OidcError::IdTokenVerificationFailed)?;
+                }
+                Err(_) => return Err(OidcError::IdTokenVerificationFailed),
+            }
+        }
+        Err(OidcError::IdTokenVerificationFailed)
     }
 
     fn verified_payload(&self, encoded: &str) -> Result<Value, OidcError> {
@@ -852,29 +1162,32 @@ where
     P: IdentityProjector,
 {
     async fn begin_authorization(&self) -> Result<AuthorizationRequest, OidcError> {
-        let metadata = self.provider_metadata(false).await?;
-        let client = CoreClient::from_provider_metadata(
-            metadata,
-            ClientId::new(self.config.client_id.clone()),
-            self.client_secret(),
-        )
-        .set_redirect_uri(
-            RedirectUrl::new(self.config.redirect_uri.clone())
-                .map_err(|_| OidcError::Configuration("redirect_uri must be an absolute URL"))?,
-        );
-
+        let authorization_endpoint = if self.allows_ml_dsa_65() {
+            self.raw_discovery().await?.authorization_endpoint
+        } else {
+            self.provider_metadata(false)
+                .await?
+                .authorization_endpoint()
+                .url()
+                .to_string()
+        };
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
-        let mut request = client
-            .authorize_url(
-                CoreAuthenticationFlow::AuthorizationCode,
-                CsrfToken::new_random,
-                Nonce::new_random,
-            )
-            .set_pkce_challenge(challenge);
-        for scope in &self.config.scopes {
-            request = request.add_scope(Scope::new(scope.clone()));
+        let state = CsrfToken::new_random();
+        let nonce = Nonce::new_random();
+        let mut authorization_url =
+            Url::parse(&authorization_endpoint).map_err(|_| OidcError::DiscoveryFailed)?;
+        {
+            let mut query = authorization_url.query_pairs_mut();
+            query
+                .append_pair("response_type", "code")
+                .append_pair("client_id", &self.config.client_id)
+                .append_pair("redirect_uri", &self.config.redirect_uri)
+                .append_pair("scope", &self.config.scopes.join(" "))
+                .append_pair("state", state.secret())
+                .append_pair("nonce", nonce.secret())
+                .append_pair("code_challenge", challenge.as_str())
+                .append_pair("code_challenge_method", "S256");
         }
-        let (authorization_url, state, nonce) = request.url();
         let expires_at = self.clock.now()
             + chrono::Duration::from_std(self.config.authorization_ttl)
                 .map_err(|_| OidcError::Configuration("authorization_ttl is too large"))?;
@@ -901,6 +1214,9 @@ where
         &self,
         callback: AuthorizationCallback,
     ) -> Result<NormalizedIdentity, OidcError> {
+        if self.allows_ml_dsa_65() {
+            return Ok(self.complete_authorization_grant(callback).await?.identity);
+        }
         let pending = self
             .store
             .consume(state_digest(callback.state.expose()))
@@ -1042,6 +1358,44 @@ where
         &self,
         callback: AuthorizationCallback,
     ) -> Result<AuthorizationGrant, OidcError> {
+        if self.allows_ml_dsa_65() {
+            let pending = self
+                .store
+                .consume(state_digest(callback.state.expose()))
+                .await?
+                .ok_or(OidcError::AuthorizationStateInvalid)?;
+            if pending.expires_at <= self.clock.now() {
+                return Err(OidcError::AuthorizationStateExpired);
+            }
+            if pending.redirect_uri != self.config.redirect_uri {
+                return Err(OidcError::RedirectMismatch);
+            }
+            let discovery = self.raw_discovery().await?;
+            let token_response = self
+                .post_token_raw(
+                    &discovery.token_endpoint,
+                    &[
+                        ("grant_type", "authorization_code"),
+                        ("code", callback.code.expose()),
+                        ("redirect_uri", &self.config.redirect_uri),
+                        ("code_verifier", pending.pkce_verifier.expose()),
+                    ],
+                )
+                .await?;
+            let id_token = token_response.id_token.ok_or(OidcError::MissingIdToken)?;
+            let identity = self
+                .verify_raw_id_token(
+                    &discovery,
+                    &id_token,
+                    &token_response.access_token,
+                    Some(pending.nonce.expose()),
+                )
+                .await?;
+            return Ok(AuthorizationGrant {
+                identity,
+                refresh_token: token_response.refresh_token.map(SecretString::new),
+            });
+        }
         let pending = self
             .store
             .consume(state_digest(callback.state.expose()))
@@ -1182,6 +1536,32 @@ where
         expected_issuer: &str,
         expected_subject: &str,
     ) -> Result<AuthorizationGrant, OidcError> {
+        if self.allows_ml_dsa_65() {
+            let discovery = self.raw_discovery().await?;
+            let token_response = self
+                .post_token_raw(
+                    &discovery.token_endpoint,
+                    &[
+                        ("grant_type", "refresh_token"),
+                        ("refresh_token", refresh_token.expose_secret()),
+                    ],
+                )
+                .await?;
+            let id_token = token_response.id_token.ok_or(OidcError::MissingIdToken)?;
+            let identity = self
+                .verify_raw_id_token(&discovery, &id_token, &token_response.access_token, None)
+                .await?;
+            if identity.issuer != expected_issuer || identity.subject != expected_subject {
+                return Err(OidcError::IdentityChanged);
+            }
+            return Ok(AuthorizationGrant {
+                identity,
+                refresh_token: token_response
+                    .refresh_token
+                    .map(SecretString::new)
+                    .or_else(|| Some(refresh_token.clone())),
+            });
+        }
         let metadata = self.provider_metadata(true).await?;
         let client = CoreClient::from_provider_metadata(
             metadata,
@@ -1271,6 +1651,23 @@ where
 
 fn state_digest(state: &str) -> [u8; 32] {
     Sha256::digest(state.as_bytes()).into()
+}
+
+#[derive(Clone, Deserialize)]
+struct RawDiscoveryMetadata {
+    issuer: String,
+    authorization_endpoint: String,
+    token_endpoint: String,
+    jwks_uri: String,
+}
+
+#[derive(Deserialize)]
+struct RawTokenResponse {
+    access_token: String,
+    #[serde(default)]
+    id_token: Option<String>,
+    #[serde(default)]
+    refresh_token: Option<String>,
 }
 
 #[derive(Debug, Error, Eq, PartialEq)]

@@ -56,6 +56,9 @@ async fn request_projection(
     if access_token.is_empty() || expected_subject.trim().is_empty() {
         return Err("hub_identity_required".to_string());
     }
+    if access_token.len() > 16_384 {
+        return Err("hub_identity_token_too_large".to_string());
+    }
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
@@ -138,10 +141,17 @@ mod tests {
         let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0; 4096];
-            let count = socket.read(&mut request).await.unwrap();
-            assert!(String::from_utf8_lossy(&request[..count])
-                .starts_with("POST /v1/identity/session "));
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") && request.len() < 32_768
+            {
+                let count = socket.read(&mut chunk).await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..count]);
+            }
+            assert!(String::from_utf8_lossy(&request).starts_with("POST /v1/identity/session "));
             socket.write_all(response.as_bytes()).await.unwrap();
         });
         Url::parse(&format!("http://{addr}/v1/identity/session")).unwrap()
@@ -161,6 +171,45 @@ mod tests {
                 .tenant_id,
             "user:user_test"
         );
+        #[cfg(feature = "hosted-identity")]
+        {
+            let pq_signer = tradeassembly_identity_sdk::pq_jwt::MlDsa65TokenSigner::from_seed(
+                "hub-pq-test",
+                &[11u8; 32],
+            )
+            .unwrap();
+            let now = chrono::Utc::now().timestamp();
+            let pq_bearer = pq_signer
+                .sign_compact_jws(
+                    tradeassembly_identity_sdk::pq_jwt::HUB_GRANT_TOKEN_TYP,
+                    &tradeassembly_identity_sdk::pq_jwt::HubAccessGrantClaims {
+                        iss: "https://hub.tradeassembly.ai".into(),
+                        sub: "user_test".into(),
+                        aud: "tradeassembly-core".into(),
+                        client_id: "client_test".into(),
+                        org_id: Some("org_pq".into()),
+                        permissions: vec!["hub:identity:read".into()],
+                        jti: "jti-pq-test".into(),
+                        iat: now,
+                        nbf: now,
+                        exp: now + 300,
+                    },
+                )
+                .unwrap();
+            assert!(pq_bearer.len() > 4_400);
+            let endpoint = respond(
+                "200 OK",
+                r#"{"subject_id":"user_test","tenant_id":"org_pq"}"#,
+            )
+            .await;
+            assert_eq!(
+                request_projection(endpoint, &pq_bearer, "user_test")
+                    .await
+                    .unwrap()
+                    .tenant_id,
+                "org_pq"
+            );
+        }
         let endpoint = respond("200 OK", r#"{"subject_id":"other","tenant_id":"tenant"}"#).await;
         assert_eq!(
             request_projection(endpoint, "synthetic-test-token", "user_test")

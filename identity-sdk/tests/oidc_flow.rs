@@ -1,11 +1,14 @@
 // Copyright (c) 2026 OptionLab LLC. All rights reserved.
 
 use axum::extract::{Form, State};
-use axum::http::StatusCode;
+use axum::http::{header::AUTHORIZATION, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine as _,
+};
 use chrono::Utc;
 use openidconnect::core::{CoreJsonWebKeySet, CoreRsaPrivateSigningKey};
 use openidconnect::{JsonWebKeyId, PrivateSigningKey};
@@ -559,4 +562,446 @@ async fn external_oidc_server_mock_uses_the_same_provider_port_when_configured()
         .complete_authorization(AuthorizationCallback::new(code, state))
         .await
         .unwrap();
+}
+
+struct PqIssuerState {
+    issuer: String,
+    keyring: tradeassembly_identity_sdk::pq_jwt::MlDsa65Keyring,
+    expected_nonce: Option<String>,
+    expected_challenge: Option<String>,
+    expected_client_secret: Option<String>,
+    force_rs256_token: bool,
+    force_bad_at_hash: bool,
+    omit_jwks: bool,
+    mixed_jwks: bool,
+    omit_iat: bool,
+    bad_at_hash_type: bool,
+    multi_aud_missing_azp: bool,
+    force_at_jwt_typ: bool,
+    override_subject: Option<String>,
+}
+
+#[derive(Clone)]
+struct SharedPqIssuer(Arc<Mutex<PqIssuerState>>);
+
+struct PqTestIssuer {
+    issuer: String,
+    state: SharedPqIssuer,
+}
+
+impl PqTestIssuer {
+    async fn start() -> Self {
+        Self::start_with_path("").await
+    }
+
+    async fn start_with_path(path_prefix: &str) -> Self {
+        let _ = test_keys();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind pq test issuer");
+        let address = listener.local_addr().expect("pq issuer address");
+        let trimmed_prefix = path_prefix.trim_end_matches('/');
+        let issuer = format!("http://{address}{trimmed_prefix}");
+        let signer =
+            tradeassembly_identity_sdk::pq_jwt::MlDsa65TokenSigner::from_seed("pq-k1", &[31u8; 32])
+                .unwrap();
+        let state = SharedPqIssuer(Arc::new(Mutex::new(PqIssuerState {
+            issuer: issuer.clone(),
+            keyring: tradeassembly_identity_sdk::pq_jwt::MlDsa65Keyring::new(signer).unwrap(),
+            expected_nonce: None,
+            expected_challenge: None,
+            expected_client_secret: None,
+            force_rs256_token: false,
+            force_bad_at_hash: false,
+            omit_jwks: false,
+            mixed_jwks: false,
+            omit_iat: false,
+            bad_at_hash_type: false,
+            multi_aud_missing_azp: false,
+            force_at_jwt_typ: false,
+            override_subject: None,
+        })));
+        let inner = Router::new()
+            .route("/.well-known/openid-configuration", get(pq_discovery))
+            .route("/token", post(pq_token))
+            .route("/jwks", get(pq_jwks))
+            .with_state(state.clone());
+        let app = if trimmed_prefix.is_empty() {
+            inner
+        } else {
+            Router::new().nest(trimmed_prefix, inner)
+        };
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve pq issuer");
+        });
+        Self { issuer, state }
+    }
+
+    fn arm_auth(&self, authorization_url: &str) {
+        let url = Url::parse(authorization_url).unwrap();
+        let pairs: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        let mut guard = self.state.0.lock().unwrap();
+        guard.expected_nonce = Some(pairs["nonce"].clone());
+        guard.expected_challenge = Some(pairs["code_challenge"].clone());
+    }
+
+    fn state_param(authorization_url: &str) -> String {
+        let url = Url::parse(authorization_url).unwrap();
+        url.query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned()
+    }
+
+    fn service(
+        &self,
+        allowed_signing_algorithms: Vec<String>,
+    ) -> OidcService<MemoryPendingAuthorizationStore, SystemClock> {
+        let mut config = OidcClientConfig::oidc_server_mock(&self.issuer, CLIENT_ID, REDIRECT_URI);
+        config.allowed_signing_algorithms = allowed_signing_algorithms;
+        OidcService::new(
+            config,
+            Arc::new(MemoryPendingAuthorizationStore::new(16).unwrap()),
+            Arc::new(SystemClock),
+        )
+        .unwrap()
+    }
+}
+
+async fn pq_discovery(State(state): State<SharedPqIssuer>) -> Json<Value> {
+    let issuer = state.0.lock().unwrap().issuer.clone();
+    Json(json!({
+        "issuer": issuer,
+        "authorization_endpoint": format!("{issuer}/authorize"),
+        "token_endpoint": format!("{issuer}/token"),
+        "jwks_uri": format!("{issuer}/jwks"),
+        "response_types_supported": ["code"],
+        "subject_types_supported": ["public"],
+        "id_token_signing_alg_values_supported": ["ML-DSA-65"],
+    }))
+}
+
+async fn pq_jwks(State(state): State<SharedPqIssuer>) -> Json<Value> {
+    let guard = state.0.lock().unwrap();
+    if guard.omit_jwks {
+        return Json(json!({ "keys": [] }));
+    }
+    let mut jwks = guard.keyring.jwks_value();
+    if guard.mixed_jwks {
+        let (first, _) = test_keys();
+        let rsa_pub = CoreRsaPrivateSigningKey::from_pem(
+            &first.pem,
+            Some(JsonWebKeyId::new(first.kid.clone())),
+        )
+        .unwrap()
+        .as_verification_key();
+        let mut keys = jwks["keys"].as_array().unwrap().clone();
+        keys.push(serde_json::to_value(rsa_pub).unwrap());
+        keys.push(json!({ "kty": "AKP", "alg": "ML-DSA-44", "kid": "pq-44", "pub": "aa" }));
+        jwks["keys"] = Value::Array(keys);
+    }
+    Json(jwks)
+}
+
+async fn pq_token(
+    State(state): State<SharedPqIssuer>,
+    headers: HeaderMap,
+    Form(form): Form<std::collections::HashMap<String, String>>,
+) -> Response {
+    let guard = state.0.lock().unwrap();
+    let grant_type = form.get("grant_type").map(String::as_str);
+    if let Some(expected_secret) = guard.expected_client_secret.as_deref() {
+        let expected_auth = format!(
+            "Basic {}",
+            STANDARD.encode(format!("{CLIENT_ID}:{expected_secret}"))
+        );
+        if headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) != Some(expected_auth.as_str())
+        {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "invalid_client"})),
+            )
+                .into_response();
+        }
+    } else if form.get("client_id").map(String::as_str) != Some(CLIENT_ID) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_client"})),
+        )
+            .into_response();
+    }
+    if grant_type == Some("authorization_code") {
+        let Some(verifier) = form.get("code_verifier").map(String::as_str) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        if form.get("redirect_uri").map(String::as_str) != Some(REDIRECT_URI)
+            || form.get("code").is_none_or(|c| c.trim().is_empty())
+            || guard.expected_challenge.as_deref() != Some(challenge.as_str())
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "invalid_grant"})),
+            )
+                .into_response();
+        }
+    } else if grant_type != Some("refresh_token")
+        || form.get("refresh_token").map(String::as_str) != Some("pq-refresh-1")
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_grant"})),
+        )
+            .into_response();
+    }
+    let at_hash_source = if guard.force_bad_at_hash {
+        "wrong-access-token"
+    } else {
+        ACCESS_TOKEN
+    };
+    let at_hash = URL_SAFE_NO_PAD.encode(&Sha256::digest(at_hash_source.as_bytes())[..16]);
+    let now = Utc::now().timestamp();
+    let mut claims = json!({
+        "iss": guard.issuer,
+        "sub": guard.override_subject.as_deref().unwrap_or("pq-user-1"),
+        "aud": if guard.multi_aud_missing_azp {
+            json!([CLIENT_ID, "other-aud"])
+        } else {
+            json!(CLIENT_ID)
+        },
+        "exp": now + 300,
+        "nbf": now,
+        "at_hash": if guard.bad_at_hash_type { json!(12345) } else { json!(at_hash) },
+        "email": "pq-user@example.com",
+        "email_verified": true,
+    });
+    if !guard.omit_iat {
+        claims["iat"] = json!(now);
+    }
+    if grant_type == Some("authorization_code") {
+        claims["nonce"] = json!(guard.expected_nonce.clone().expect("nonce"));
+    }
+    let typ = if guard.force_at_jwt_typ {
+        "at+jwt"
+    } else {
+        "JWT"
+    };
+    let id_token = if guard.force_rs256_token {
+        let (first, _) = test_keys();
+        encode_id_token(first, "RS256", &claims)
+    } else {
+        guard
+            .keyring
+            .active_signer()
+            .sign_compact_jws(typ, &claims)
+            .unwrap()
+    };
+    Json(json!({
+        "access_token": ACCESS_TOKEN,
+        "token_type": "Bearer",
+        "expires_in": 300,
+        "refresh_token": "pq-refresh-1",
+        "id_token": id_token,
+    }))
+    .into_response()
+}
+
+#[tokio::test]
+async fn ml_dsa_65_oidc_login_refresh_rotation_revocation_and_alg_pinning() {
+    let issuer = PqTestIssuer::start().await;
+    let pq_service = issuer.service(vec!["ML-DSA-65".into()]);
+
+    // Login + grant + refresh happy path
+    let req = pq_service.begin_authorization().await.unwrap();
+    issuer.arm_auth(&req.authorization_url);
+
+    let grant = pq_service
+        .complete_authorization_grant(AuthorizationCallback::new(
+            "pq-code-1",
+            PqTestIssuer::state_param(&req.authorization_url),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(grant.identity.subject, "pq-user-1");
+
+    let refreshed = pq_service
+        .refresh_authorization_grant(
+            grant.refresh_token.as_ref().unwrap(),
+            &issuer.issuer,
+            "pq-user-1",
+        )
+        .await
+        .unwrap();
+    assert_eq!(refreshed.identity.subject, "pq-user-1");
+
+    // Key rotation succeeds
+    let next_signer =
+        tradeassembly_identity_sdk::pq_jwt::MlDsa65TokenSigner::from_seed("pq-k2", &[32u8; 32])
+            .unwrap();
+    {
+        let mut guard = issuer.state.0.lock().unwrap();
+        guard.keyring.rotate(next_signer).unwrap();
+        guard.keyring.retire_key("pq-k1").unwrap();
+    }
+    let rotated = pq_service
+        .refresh_authorization_grant(
+            refreshed.refresh_token.as_ref().unwrap(),
+            &issuer.issuer,
+            "pq-user-1",
+        )
+        .await
+        .unwrap();
+    assert_eq!(rotated.identity.subject, "pq-user-1");
+
+    // Algorithm pinning: RS256 token is rejected when only ML-DSA-65 is allowed
+    issuer.state.0.lock().unwrap().force_rs256_token = true;
+    assert!(matches!(
+        pq_service
+            .refresh_authorization_grant(
+                rotated.refresh_token.as_ref().unwrap(),
+                &issuer.issuer,
+                "pq-user-1",
+            )
+            .await,
+        Err(OidcError::UnsupportedSigningAlgorithm)
+    ));
+    issuer.state.0.lock().unwrap().force_rs256_token = false;
+
+    // Access token substitution detected via at_hash mismatch
+    issuer.state.0.lock().unwrap().force_bad_at_hash = true;
+    assert!(matches!(
+        pq_service
+            .refresh_authorization_grant(
+                rotated.refresh_token.as_ref().unwrap(),
+                &issuer.issuer,
+                "pq-user-1",
+            )
+            .await,
+        Err(OidcError::AccessTokenSubstitution)
+    ));
+    issuer.state.0.lock().unwrap().force_bad_at_hash = false;
+
+    // Revoked key (removed from JWKS) is rejected
+    issuer.state.0.lock().unwrap().omit_jwks = true;
+    assert!(matches!(
+        pq_service
+            .refresh_authorization_grant(
+                rotated.refresh_token.as_ref().unwrap(),
+                &issuer.issuer,
+                "pq-user-1",
+            )
+            .await,
+        Err(OidcError::IdTokenVerificationFailed)
+    ));
+    issuer.state.0.lock().unwrap().omit_jwks = false;
+
+    // Verify RS256-only config fails closed when completing auth against an ML-DSA-65 issuer
+    let rs256_only_service = issuer.service(vec!["RS256".into()]);
+    let rs256_req = rs256_only_service.begin_authorization().await.unwrap();
+    issuer.arm_auth(&rs256_req.authorization_url);
+    assert!(matches!(
+        rs256_only_service
+            .complete_authorization_grant(AuthorizationCallback::new(
+                "pq-code-rs256-fail",
+                PqTestIssuer::state_param(&rs256_req.authorization_url),
+            ))
+            .await,
+        Err(OidcError::UnsupportedSigningAlgorithm | OidcError::TokenExchangeFailed)
+    ));
+}
+
+#[tokio::test]
+async fn ml_dsa_65_supports_path_issuer_confidential_dual_alg_and_rejects_malformed_claims() {
+    let issuer = PqTestIssuer::start_with_path("/realms/pq-dev").await;
+    {
+        let mut guard = issuer.state.0.lock().unwrap();
+        guard.expected_client_secret = Some("secret-123".into());
+        guard.mixed_jwks = true;
+    }
+    let mut config = OidcClientConfig::oidc_server_mock(&issuer.issuer, CLIENT_ID, REDIRECT_URI);
+    config.client_secret = Some(SecretString::new("secret-123"));
+    config.allowed_signing_algorithms = vec!["RS256".into(), "ML-DSA-65".into()];
+    let dual_service = OidcService::new(
+        config,
+        Arc::new(MemoryPendingAuthorizationStore::new(16).unwrap()),
+        Arc::new(SystemClock),
+    )
+    .unwrap();
+
+    // ML-DSA-65 login over path-scoped issuer with client_secret_basic & mixed JWKS
+    let req1 = dual_service.begin_authorization().await.unwrap();
+    issuer.arm_auth(&req1.authorization_url);
+    let grant = dual_service
+        .complete_authorization_grant(AuthorizationCallback::new(
+            "pq-path-code",
+            PqTestIssuer::state_param(&req1.authorization_url),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(grant.identity.subject, "pq-user-1");
+
+    // RS256 fallback in dual-alg mode succeeds using mixed JWKS + client_secret_basic
+    issuer.state.0.lock().unwrap().force_rs256_token = true;
+    let refreshed_rs256 = dual_service
+        .refresh_authorization_grant(
+            grant.refresh_token.as_ref().unwrap(),
+            &issuer.issuer,
+            "pq-user-1",
+        )
+        .await
+        .unwrap();
+    assert_eq!(refreshed_rs256.identity.subject, "pq-user-1");
+    issuer.state.0.lock().unwrap().force_rs256_token = false;
+
+    let refresh_tok = grant.refresh_token.as_ref().unwrap();
+
+    // Missing iat fails closed
+    issuer.state.0.lock().unwrap().omit_iat = true;
+    assert!(matches!(
+        dual_service
+            .refresh_authorization_grant(refresh_tok, &issuer.issuer, "pq-user-1")
+            .await,
+        Err(OidcError::InvalidIdToken)
+    ));
+    issuer.state.0.lock().unwrap().omit_iat = false;
+
+    // Non-string at_hash fails closed
+    issuer.state.0.lock().unwrap().bad_at_hash_type = true;
+    assert!(matches!(
+        dual_service
+            .refresh_authorization_grant(refresh_tok, &issuer.issuer, "pq-user-1")
+            .await,
+        Err(OidcError::InvalidIdToken)
+    ));
+    issuer.state.0.lock().unwrap().bad_at_hash_type = false;
+
+    // Multi-audience without matching azp fails closed
+    issuer.state.0.lock().unwrap().multi_aud_missing_azp = true;
+    assert!(matches!(
+        dual_service
+            .refresh_authorization_grant(refresh_tok, &issuer.issuer, "pq-user-1")
+            .await,
+        Err(OidcError::AudienceMismatch)
+    ));
+    issuer.state.0.lock().unwrap().multi_aud_missing_azp = false;
+
+    // Access grant typ "at+jwt" cannot substitute for OIDC ID token
+    issuer.state.0.lock().unwrap().force_at_jwt_typ = true;
+    assert!(matches!(
+        dual_service
+            .refresh_authorization_grant(refresh_tok, &issuer.issuer, "pq-user-1")
+            .await,
+        Err(OidcError::IdTokenVerificationFailed)
+    ));
+    issuer.state.0.lock().unwrap().force_at_jwt_typ = false;
+
+    // Subject change on refresh fails closed
+    issuer.state.0.lock().unwrap().override_subject = Some("pq-user-other".into());
+    assert!(matches!(
+        dual_service
+            .refresh_authorization_grant(refresh_tok, &issuer.issuer, "pq-user-1")
+            .await,
+        Err(OidcError::IdentityChanged)
+    ));
 }

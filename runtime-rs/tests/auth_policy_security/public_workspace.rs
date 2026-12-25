@@ -324,7 +324,11 @@ fn mcp_parameters_advertise_preassigned_ids_and_bounded_scheduler_interval() {
 
 #[test]
 fn advertised_mcp_ids_reach_real_durable_activation_and_one_bounded_paper_tick() {
-    let (_file, service) = service();
+    let file = NamedTempFile::new().unwrap();
+    let service = TradeAssemblyService::test_local_with_explicit_execution_driver(
+        file.path().to_str().unwrap(),
+    )
+    .for_authenticated_invocation("local-owner", "owner", None, None);
     let saved=service.call_mcp_tool("tradeassembly.execution.config.save",json!({
         "strategy_id":"strat_local_btc_demo","provider_ref":"sim","mode":"paper",
         "config_id":"cfg_bounded-public","scheduler_interval_seconds":86400,

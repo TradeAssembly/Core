@@ -496,7 +496,7 @@ mod runtime {
     impl WfpFenceGuard {
         fn install(app_sid: PSID, proxy_port: u16, seq: u64) -> Result<Self, String> {
             let mut session_name = to_wide_null(OsStr::new("TradeAssembly Sandbox WFP Session"));
-            let mut session = FWPM_SESSION0 {
+            let session = FWPM_SESSION0 {
                 flags: FWPM_SESSION_FLAG_DYNAMIC,
                 displayData: FWPM_DISPLAY_DATA0 {
                     name: session_name.as_mut_ptr(),

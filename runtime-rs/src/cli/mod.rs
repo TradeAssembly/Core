@@ -313,6 +313,9 @@ pub enum PolicyCommand {
     Serve {
         #[arg(long)]
         state_dir: PathBuf,
+        /// Optional explicitly admitted Warden executable path for relocated installs.
+        #[arg(long)]
+        warden_binary: Option<PathBuf>,
     },
     /// Manage only the local policy sidecar, not trading or agent activation.
     Launchd {
@@ -375,28 +378,33 @@ pub fn run_installation_command(cli: &Cli) -> Option<i32> {
             command: PolicyCommand::Launchd { command },
         } => run_policy_launchd(command),
         Command::Policy {
-            command: PolicyCommand::Serve { state_dir },
-        } => crate::local_install::policy_command(state_dir).and_then(|mut command| {
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                let _error = command.exec();
-                Err("local_policy_start_failed".to_string())
-            }
-            #[cfg(not(unix))]
-            {
-                command
-                    .status()
-                    .map_err(|_| "local_policy_start_failed".to_string())
-                    .and_then(|status| {
-                        if status.success() {
-                            Ok(json!({"ok":true}))
-                        } else {
-                            Err("local_policy_failed".to_string())
-                        }
-                    })
-            }
-        }),
+            command:
+                PolicyCommand::Serve {
+                    state_dir,
+                    warden_binary,
+                },
+        } => crate::local_install::policy_command_for(state_dir, warden_binary.as_deref())
+            .and_then(|mut command| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    let _error = command.exec();
+                    Err("local_policy_start_failed".to_string())
+                }
+                #[cfg(not(unix))]
+                {
+                    command
+                        .status()
+                        .map_err(|_| "local_policy_start_failed".to_string())
+                        .and_then(|status| {
+                            if status.success() {
+                                Ok(json!({"ok":true}))
+                            } else {
+                                Err("local_policy_failed".to_string())
+                            }
+                        })
+                }
+            }),
         Command::ContractMetadata => Ok(json!({
             "graphqlOperations": crate::service::GRAPHQL_OPERATIONS,
             "routes": crate::http::documented_routes(),

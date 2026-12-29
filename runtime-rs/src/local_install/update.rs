@@ -9,6 +9,8 @@ struct Admission {
     schema: String,
     enrollment: Installation,
     candidate_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    candidate_executable: Option<String>,
     compatibility: RuntimeCompatibility,
 }
 
@@ -26,6 +28,24 @@ fn receipt(state: &Path, candidate: &str) -> Result<PathBuf, String> {
     Ok(state
         .join("auth/warden-admissions")
         .join(format!("{candidate}.json")))
+}
+
+fn receipt_for(
+    state: &Path,
+    saved: &Installation,
+    candidate: &str,
+    binary: &str,
+) -> Result<PathBuf, String> {
+    if saved.executable == binary {
+        return receipt(state, candidate);
+    }
+    if !digest(candidate) {
+        return Err("local_install_update_digest_invalid".into());
+    }
+    let path_hash = hex_encode(&Sha256::digest(binary.as_bytes()));
+    Ok(state
+        .join("auth/warden-admissions")
+        .join(format!("{candidate}-{path_hash}.json")))
 }
 
 fn private_directory(path: &Path) -> Result<(), String> {
@@ -66,11 +86,13 @@ pub(super) fn admit(
     }
     let state = validate_state_root(state_dir)?;
     let binary = absolute_binary(binary)?;
+    let binary_str = binary
+        .to_str()
+        .ok_or("local_install_update_binding_failed")?;
     let saved = read_installation(&state.join("installation.json"))?;
     if saved.schema_version != SCHEMA
         || saved.service_version != REQUIRED_WARDEN_SERVICE_VERSION
         || saved.sha256 != enrolled
-        || saved.executable != binary.display().to_string()
         || saved.port != port
         || port == 0
         || sha256_file(&binary)? != candidate
@@ -83,14 +105,17 @@ pub(super) fn admit(
     if sha256_file(&binary)? != candidate {
         return Err("local_install_update_binding_failed".into());
     }
+    let candidate_executable = (saved.executable != binary_str).then(|| binary_str.to_owned());
+    let path = receipt_for(&state, &saved, candidate, binary_str)?;
     private_directory(&state.join("auth"))?;
     private_directory(&state.join("auth/warden-admissions"))?;
     publish_json(
-        &receipt(&state, candidate)?,
+        &path,
         &Admission {
             schema: "tradeassembly.warden-admission.v1".into(),
             enrollment: saved,
             candidate_sha256: candidate.into(),
+            candidate_executable,
             compatibility,
         },
     )
@@ -102,10 +127,13 @@ pub(super) fn verify(
     binary: &Path,
     actual: &str,
 ) -> Result<(), String> {
-    if saved.sha256 == actual {
+    let binary_str = binary
+        .to_str()
+        .ok_or("local_installation_integrity_failed")?;
+    if saved.executable == binary_str && saved.sha256 == actual {
         return verify_version(binary);
     }
-    let path = receipt(state, actual)?;
+    let path = receipt_for(state, saved, actual, binary_str)?;
     reject_symlinks(&path).map_err(|_| "local_installation_integrity_failed")?;
     let file = symlink_metadata(&path).map_err(|_| "local_installation_integrity_failed")?;
     if file.len() > 8192 {
@@ -116,9 +144,11 @@ pub(super) fn verify(
         &read_private_bytes(&path).map_err(|_| "local_install_update_record_invalid")?,
     )
     .map_err(|_| "local_install_update_record_invalid")?;
+    let expected_executable = (saved.executable != binary_str).then_some(binary_str);
     if admission.schema != "tradeassembly.warden-admission.v1"
         || admission.enrollment != *saved
         || admission.candidate_sha256 != actual
+        || admission.candidate_executable.as_deref() != expected_executable
         || admission.compatibility != metadata(binary)?
         || sha256_file(binary)? != actual
     {
@@ -252,5 +282,89 @@ printf '%s\n' '{{"schema":"warden.runtime-compatibility.v1","component":"warden"
         executable(&binary, "2.2.0");
         assert!(verify(&state, &saved, &binary, &candidate).is_err());
         assert!(receipt(&state, "../../unsafe").is_err());
+    }
+
+    #[test]
+    fn relocated_upgrade_is_admitted_without_rewriting_enrollment_and_preserves_rollback() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let state = prepare_state_root(&root.join("state")).unwrap();
+        let old_dir = root.join("old-app");
+        let new_dir = root.join("new-app");
+        let other_dir = root.join("other-app");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+        fs::create_dir_all(&other_dir).unwrap();
+        let old_binary = old_dir.join("warden");
+        let new_binary = new_dir.join("warden");
+        let other_binary = other_dir.join("warden");
+        executable(&old_binary, "2.0.0");
+        let saved = enrollment(&old_binary);
+        publish_json(&state.join("installation.json"), &saved).unwrap();
+        publish_bytes(&state.join("signing.seed"), &[9; 32]).unwrap();
+        let original_record = fs::read(state.join("installation.json")).unwrap();
+        // Simulate prior CI/app directory removed before upgrade launch.
+        fs::remove_dir_all(&old_dir).unwrap();
+        executable(&new_binary, "2.1.0");
+        fs::copy(&new_binary, &other_binary).unwrap();
+        let candidate = sha256_file(&new_binary).unwrap();
+
+        assert!(verify(&state, &saved, &new_binary, &candidate).is_err());
+        assert!(admit(&state, &new_binary, 8182, &saved.sha256, &candidate).is_err());
+        assert!(admit(&state, &new_binary, 8181, &"0".repeat(64), &candidate).is_err());
+        assert!(admit(&state, &new_binary, 8181, &saved.sha256, &"0".repeat(64)).is_err());
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope
+                    .spawn(|| admit(&state, &new_binary, 8181, &saved.sha256, &candidate).unwrap());
+            }
+        });
+        verify(&state, &saved, &new_binary, &candidate).unwrap();
+        // Admission is bound to the exact relocated executable path.
+        assert!(verify(&state, &saved, &other_binary, &candidate).is_err());
+        // Original enrollment and signing key are preserved intact.
+        assert_eq!(
+            fs::read(state.join("installation.json")).unwrap(),
+            original_record
+        );
+        assert_eq!(fs::read(state.join("signing.seed")).unwrap(), vec![9; 32]);
+        // Tampering with the relocated candidate fails verification.
+        executable(&new_binary, "2.2.0");
+        assert!(verify(&state, &saved, &new_binary, &candidate).is_err());
+        // Restoring the original app at the enrolled path still verifies without a receipt.
+        fs::create_dir_all(&old_dir).unwrap();
+        executable(&old_binary, "2.0.0");
+        verify(&state, &saved, &old_binary, &saved.sha256).unwrap();
+    }
+
+    #[test]
+    fn relocated_same_bytes_requires_admission_and_supports_multiple_moves() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let state = prepare_state_root(&root.join("state")).unwrap();
+        let first = root.join("downloads/warden");
+        let second = root.join("applications/warden");
+        let third = root.join("custom/warden");
+        for binary in [&first, &second, &third] {
+            fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        }
+        executable(&first, "2.0.0");
+        let saved = enrollment(&first);
+        publish_json(&state.join("installation.json"), &saved).unwrap();
+        let original_record = fs::read(state.join("installation.json")).unwrap();
+        fs::copy(&first, &second).unwrap();
+        fs::copy(&first, &third).unwrap();
+        assert!(verify(&state, &saved, &second, &saved.sha256).is_err());
+        admit(&state, &second, 8181, &saved.sha256, &saved.sha256).unwrap();
+        verify(&state, &saved, &second, &saved.sha256).unwrap();
+        assert!(verify(&state, &saved, &third, &saved.sha256).is_err());
+        admit(&state, &third, 8181, &saved.sha256, &saved.sha256).unwrap();
+        verify(&state, &saved, &third, &saved.sha256).unwrap();
+        verify(&state, &saved, &second, &saved.sha256).unwrap();
+        verify(&state, &saved, &first, &saved.sha256).unwrap();
+        assert_eq!(
+            fs::read(state.join("installation.json")).unwrap(),
+            original_record
+        );
     }
 }

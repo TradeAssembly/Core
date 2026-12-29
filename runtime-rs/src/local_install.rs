@@ -71,15 +71,16 @@ pub fn prepare(state_dir: &Path, warden_binary: &Path, port: u16) -> Result<Valu
 
     let installation_path = state.join("installation.json");
     let digest = sha256_file(&binary)?;
+    let mut relocated = false;
     let installation = if installation_path.exists() {
         let saved = read_installation(&installation_path)?;
         if saved.schema_version != SCHEMA
             || saved.service_version != REQUIRED_WARDEN_SERVICE_VERSION
-            || saved.executable != binary.display().to_string()
             || saved.port != port
         {
             return Err("local_installation_integrity_failed".into());
         }
+        relocated = saved.executable != binary.display().to_string();
         update::verify(&state, &saved, &binary, &digest)?;
         saved
     } else {
@@ -179,7 +180,7 @@ pub fn prepare(state_dir: &Path, warden_binary: &Path, port: u16) -> Result<Valu
         plugin_sandbox_command: bundled_sandbox_command(),
         ..RuntimeConfigLayer::default()
     };
-    publish_json(&runtime, &config)?;
+    publish_or_relocate_runtime_config(&runtime, &config, relocated)?;
     publish_json(&installation_path, &installation)?;
 
     Ok(json!({
@@ -238,7 +239,10 @@ fn install_policy(
     Ok(())
 }
 
-fn verified_policy_installation(state: &Path) -> Result<Installation, String> {
+fn verified_policy_installation(
+    state: &Path,
+    candidate_binary: Option<&Path>,
+) -> Result<(Installation, PathBuf), String> {
     let installation = read_installation(&state.join("installation.json"))?;
     if installation.schema_version != SCHEMA
         || installation.service_version != REQUIRED_WARDEN_SERVICE_VERSION
@@ -246,10 +250,16 @@ fn verified_policy_installation(state: &Path) -> Result<Installation, String> {
     {
         return Err("local_installation_record_invalid".into());
     }
-    let binary = PathBuf::from(&installation.executable);
-    if !binary.is_absolute() {
-        return Err("local_installation_integrity_failed".into());
-    }
+    let binary = match candidate_binary {
+        Some(path) => absolute_binary(path)?,
+        None => {
+            let path = PathBuf::from(&installation.executable);
+            if !path.is_absolute() {
+                return Err("local_installation_integrity_failed".into());
+            }
+            path
+        }
+    };
     update::verify(state, &installation, &binary, &sha256_file(&binary)?)?;
     let database = state.join("warden.sqlite");
     reject_symlinks(&database)?;
@@ -259,7 +269,7 @@ fn verified_policy_installation(state: &Path) -> Result<Installation, String> {
     }
     validate_private_file(&key, 32)?;
     validate_private_file(&state.join("warden.token"), 64)?;
-    Ok(installation)
+    Ok((installation, binary))
 }
 
 /// Admit an authenticated compatible replacement without changing enrollment.
@@ -277,7 +287,7 @@ pub fn authorize_update(
 /// Stage this runtime's policy without rewriting runtime configuration.
 pub fn prepare_existing_policy(state_dir: &Path) -> Result<Value, String> {
     let state = validate_state_root(state_dir)?;
-    let installation = verified_policy_installation(&state)?;
+    let (installation, binary) = verified_policy_installation(&state, None)?;
     let _reservation = std::net::TcpListener::bind(("127.0.0.1", installation.port))
         .map_err(|_| "local_policy_port_in_use")?;
     let database = state.join("warden.sqlite");
@@ -286,13 +296,7 @@ pub fn prepare_existing_policy(state_dir: &Path) -> Result<Value, String> {
     }
     let (policy, peps) = policy_files(&state, true)?;
     let key = state.join("signing.seed");
-    install_policy(
-        Path::new(&installation.executable),
-        &database,
-        &key,
-        &policy,
-        &peps,
-    )?;
+    install_policy(&binary, &database, &key, &policy, &peps)?;
     let relative_peps = peps
         .strip_prefix(&state)
         .map_err(|_| "local_install_state_invalid")?;
@@ -305,11 +309,20 @@ pub fn prepare_existing_policy(state_dir: &Path) -> Result<Value, String> {
 
 /// Build the foreground Warden command after validating the persisted install.
 pub fn policy_command(state_dir: &Path) -> Result<Command, String> {
+    policy_command_for(state_dir, None)
+}
+
+/// Build the foreground Warden command for either the enrolled executable or
+/// an explicitly admitted relocated executable.
+pub fn policy_command_for(
+    state_dir: &Path,
+    warden_binary: Option<&Path>,
+) -> Result<Command, String> {
     let state = validate_state_root(state_dir)?;
-    let installation = verified_policy_installation(&state)?;
+    let (installation, binary) = verified_policy_installation(&state, warden_binary)?;
     let (_, peps) = policy_files(&state, false)?;
     let mut command = base_command(
-        Path::new(&installation.executable),
+        &binary,
         &state.join("warden.sqlite"),
         &state.join("signing.seed"),
         &peps,
@@ -747,6 +760,84 @@ fn publish_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     publish_bytes(path, &bytes)
 }
 
+fn publish_or_relocate_runtime_config(
+    path: &Path,
+    config: &RuntimeConfigLayer,
+    relocated: bool,
+) -> Result<(), String> {
+    if !relocated || !path.exists() {
+        return publish_json(path, config);
+    }
+    let bytes = serde_json::to_vec_pretty(config).map_err(|_| "local_install_encode_failed")?;
+    let meta = symlink_metadata(path)?;
+    if meta.len() > 65_536 {
+        return Err("local_install_state_integrity_failed".into());
+    }
+    validate_private_file(path, meta.len())?;
+    let existing_bytes =
+        read_private_bytes(path).map_err(|_| "local_install_state_write_failed")?;
+    if existing_bytes == bytes {
+        return Ok(());
+    }
+    let mut existing: Value = serde_json::from_slice(&existing_bytes)
+        .map_err(|_| "local_install_state_integrity_failed")?;
+    let mut desired: Value =
+        serde_json::from_slice(&bytes).map_err(|_| "local_install_state_integrity_failed")?;
+    if let (Some(existing_map), Some(desired_map)) =
+        (existing.as_object_mut(), desired.as_object_mut())
+    {
+        existing_map.remove("pluginSandboxCommand");
+        desired_map.remove("pluginSandboxCommand");
+        if existing_map == desired_map {
+            return replace_bytes(path, &bytes);
+        }
+    }
+    Err("local_install_state_integrity_failed".into())
+}
+
+fn replace_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        crate::windows_private::write_atomic(path, bytes)
+            .map_err(|_| "local_install_state_write_failed".into())
+    }
+    #[cfg(not(windows))]
+    {
+        let mut nonce = [0_u8; 16];
+        OsRng.fill_bytes(&mut nonce);
+        let temp = path.with_file_name(format!(
+            ".{}.{}.tmp",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            hex_encode(&nonce)
+        ));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&temp)
+            .map_err(|_| "local_install_state_write_failed")?;
+        let result = (|| {
+            file.write_all(bytes)
+                .map_err(|_| "local_install_state_write_failed")?;
+            file.sync_all()
+                .map_err(|_| "local_install_state_write_failed")?;
+            fs::rename(&temp, path).map_err(|_| "local_install_state_write_failed")?;
+            if let Some(parent) = path.parent() {
+                File::open(parent)
+                    .and_then(|f| f.sync_all())
+                    .map_err(|_| "local_install_state_write_failed")?;
+            }
+            Ok(())
+        })();
+        let _ = fs::remove_file(temp);
+        result
+    }
+}
+
 fn publish_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -1155,6 +1246,82 @@ mod tests {
         assert_eq!(
             policy_command(&state).unwrap_err(),
             "local_installation_integrity_failed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_install_relocated_prepare_and_policy_command_preserve_enrollment() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn write_mock_warden(path: &Path, storage: &str) {
+            let script = format!(
+                r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo 'warden 0.1.0'; exit 0; fi
+if [ "$1" = "--compatibility" ]; then
+  printf '%s
+' '{{"schema":"warden.runtime-compatibility.v1","component":"warden","releaseVersion":"0.2.0","contracts":{{"localPolicy":"1.0.0","sqliteState":"{storage}","receiptVerification":"1.0.0"}}}}'
+  exit 0
+fi
+exit 0
+"#
+            );
+            fs::write(path, script).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let state = root.join("state");
+        let old_warden = root.join("old/warden");
+        let new_warden = root.join("new/warden");
+        fs::create_dir_all(old_warden.parent().unwrap()).unwrap();
+        fs::create_dir_all(new_warden.parent().unwrap()).unwrap();
+        write_mock_warden(&old_warden, "2.0.0");
+        prepare(&state, &old_warden, 8181).unwrap();
+        fs::write(state.join("warden.sqlite"), b"sqlite").unwrap();
+        let original_installation = fs::read(state.join("installation.json")).unwrap();
+        let enrolled_sha = sha256_file(&old_warden).unwrap();
+
+        // Runtime config relocation updates only pluginSandboxCommand and fails closed on other edits.
+        let runtime_path = state.join("runtime.json");
+        let mut relocated_config: RuntimeConfigLayer =
+            serde_json::from_slice(&fs::read(&runtime_path).unwrap()).unwrap();
+        relocated_config.plugin_sandbox_command = Some("/new/tradeassembly-sandbox".into());
+        publish_or_relocate_runtime_config(&runtime_path, &relocated_config, true).unwrap();
+        let updated: RuntimeConfigLayer =
+            serde_json::from_slice(&fs::read(&runtime_path).unwrap()).unwrap();
+        assert_eq!(
+            updated.plugin_sandbox_command.as_deref(),
+            Some("/new/tradeassembly-sandbox")
+        );
+        let mut tampered_config = updated;
+        tampered_config.warden_sidecar_url = Some("http://127.0.0.1:9999".into());
+        assert_eq!(
+            publish_or_relocate_runtime_config(&runtime_path, &tampered_config, true).unwrap_err(),
+            "local_install_state_integrity_failed"
+        );
+
+        // Unauthorized relocation fails before executing the new binary.
+        write_mock_warden(&new_warden, "2.1.0");
+        let new_sha = sha256_file(&new_warden).unwrap();
+        assert_eq!(
+            prepare(&state, &new_warden, 8181).unwrap_err(),
+            "local_installation_integrity_failed"
+        );
+        assert_eq!(
+            policy_command_for(&state, Some(&new_warden)).unwrap_err(),
+            "local_installation_integrity_failed"
+        );
+
+        // Explicit admission allows relocated prepare and policy_command_for without altering enrollment.
+        authorize_update(&state, &new_warden, 8181, &enrolled_sha, &new_sha).unwrap();
+        prepare(&state, &new_warden, 8181).unwrap();
+        let command = policy_command_for(&state, Some(&new_warden)).unwrap();
+        assert_eq!(command.get_program(), new_warden.as_os_str());
+        assert_eq!(
+            fs::read(state.join("installation.json")).unwrap(),
+            original_installation
         );
     }
 }
